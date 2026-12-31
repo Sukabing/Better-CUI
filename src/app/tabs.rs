@@ -211,7 +211,7 @@ impl App {
             .filter(|(i, _)| self.unsaved(*i))
             .map(|(i, _)| self.tab_name(i))
             .collect();
-        if changed.is_empty() {
+        if changed.is_empty() && !self.mux.running() {
             return true;
         }
         let shown = changed
@@ -220,12 +220,17 @@ impl App {
             .cloned()
             .collect::<Vec<_>>()
             .join("\n");
+        let mut warning = if changed.is_empty() {
+            String::new()
+        } else {
+            format!("有 {} 份工作流尚未保存，退出将放弃修改。\n", changed.len())
+        };
+        if self.mux.running() {
+            warning.push_str("音视频正在混流，退出将取消导出。\n");
+        }
         rfd::MessageDialog::new()
             .set_title("退出 Better-CUI")
-            .set_description(format!(
-                "有 {} 份工作流尚未保存，确定放弃这些修改并退出？\n\n{shown}",
-                changed.len()
-            ))
+            .set_description(format!("{warning}确定退出？\n\n{shown}"))
             .set_buttons(rfd::MessageButtons::YesNo)
             .show()
             == rfd::MessageDialogResult::Yes

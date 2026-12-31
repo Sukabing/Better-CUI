@@ -472,6 +472,7 @@ impl Draft {
         }
         ui.weak("请检查源视频长度。每块独立生成，按帧率取整。未启用画面遮蔽，启用采样后卸载。");
         ui.weak("不含定制节点的淡入淡出、上下文、时段报告或原片混流，接缝与成品时长可能不同。");
+        ui.weak("运行后可在音频查看器里点「音视频混流」，选择从同一时刻开始的本地视频。");
     }
 
     pub(super) fn window(mut self, ctx: &egui::Context, mut e: Editor, app: &mut App) {

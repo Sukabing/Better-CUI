@@ -8,6 +8,7 @@ pub(crate) use audio::samples as test_pcm;
 mod avc;
 pub(crate) use avc::scan_avc;
 mod decode;
+pub(crate) use decode::mux;
 mod stretch;
 use stretch::Speed;
 mod timeline;

@@ -1,4 +1,4 @@
-//! FFmpeg 只作为软件编解码器，向 Rust 输出 RGB 或 PCM。禁止硬件设备、
+//! FFmpeg 只使用软件编解码器，提供预览和本地混流。禁止硬件设备、
 //! 网络协议和播放列表，不启动播放器窗口，所有用户路径作为单独参数传递。
 use super::*;
 use anyhow::Context;
@@ -12,6 +12,18 @@ use std::{
 };
 const FORMATS: &str =
     "mov,mp4,m4a,3gp,3g2,mj2,matroska,webm,avi,gif,apng,ogg,wav,mp3,flac,aac,asf,mpegts";
+// FFmpeg 在每个 -i 后重置输入选项，多个输入需要各自限制协议和解封装器。
+const INPUT_OPTIONS: &[&str] = &[
+    "-protocol_whitelist",
+    "file,pipe",
+    "-format_whitelist",
+    FORMATS,
+    "-threads",
+    "2",
+    "-max_pixels",
+    "33554432",
+];
+
 fn tool(name: &str) -> Command {
     let mut cmd = Command::new(match std::env::var_os("BETTER_CUI_FFMPEG_DIR") {
         Some(dir) => Path::new(&dir).join(format!("{name}{}", std::env::consts::EXE_SUFFIX)),
@@ -25,21 +37,11 @@ fn tool(name: &str) -> Command {
     cmd.stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::null());
-    cmd.args([
-        "-v",
-        "error",
-        "-protocol_whitelist",
-        "file,pipe",
-        "-format_whitelist",
-        FORMATS,
-        "-threads",
-        "2",
-        "-max_pixels",
-        "33554432",
-    ]);
+    cmd.args(["-v", "error"]).args(INPUT_OPTIONS);
     cmd
 }
 
+pub(crate) mod mux;
 mod packets;
 mod startup;
 pub(super) use startup::Startup;

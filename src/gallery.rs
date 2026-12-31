@@ -20,6 +20,7 @@ pub(crate) enum ViewerAction {
     Workflow(Arc<Original>),
     Execution(Arc<Original>),
     Upload(Still, Destination),
+    Mux(Arc<Original>, crate::media::mux::Container),
 }
 
 /// 在用户点击时固定原件和缩略图。批次切换、清缓存或迟到的输出都不能换掉上传内容。
@@ -84,6 +85,7 @@ impl Original {
 }
 mod batch_grid;
 pub(crate) mod history;
+pub(crate) mod mux;
 pub use batch_grid::GridHit;
 
 pub struct Frame {
@@ -820,6 +822,11 @@ impl Gallery {
                     }),
                 )
                 .clicked();
+            if let Some(source) = &frame.original
+                && let Some(action) = mux::menu(ui, source)
+            {
+                open = Some(action);
+            }
             if let Some(source) = &frame.original
                 && (matches!(source.extension, "png" | "webp")
                     || crate::graph::video_metadata(source.extension))

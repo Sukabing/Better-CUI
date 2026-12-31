@@ -183,6 +183,7 @@ pub struct App {
 
     catalog: V,
     gallery: crate::gallery::Gallery,
+    mux: crate::gallery::mux::Export,
     inputs: crate::upload::InputPreviews,
     pub mask: Option<Box<mask::Editor>>,
     tx: SyncSender<Event>,
@@ -248,6 +249,7 @@ impl App {
             picker_probe: false,
             catalog: V::Null,
             gallery: Default::default(),
+            mux: Default::default(),
             inputs: Default::default(),
             mask: None,
             tx,
@@ -4145,6 +4147,7 @@ impl App {
         self.batch_grid_fixture(&ctx);
         self.drain_events(&ctx);
         self.alerts.show(&ctx);
+        self.mux.show(ui);
         // 进入专用编辑页后暂停画布快捷键，后台仍处理预览与队列消息。
         if self.video_edit_view(ui) || self.box_view(ui) || self.story_view(ui) {
             return;
@@ -4226,7 +4229,9 @@ impl App {
                 .inner;
             if let Some(source) = source {
                 use crate::gallery::ViewerAction;
+                let stay_in_viewer = matches!(source, ViewerAction::Mux(..));
                 let result = match source {
+                    ViewerAction::Mux(source, format) => self.mux.start(source, format),
                     ViewerAction::Workflow(image) => self.open_preview_graph(&image),
                     ViewerAction::Execution(image) => self.open_png_prompt(&image.path),
                     ViewerAction::Upload(image, destination) => {
@@ -4240,7 +4245,7 @@ impl App {
                         .as_mut()
                         .map_or(&mut self.gallery, |v| &mut v.gallery);
                     target.notice = format!("{e:#}");
-                } else {
+                } else if !stay_in_viewer {
                     // 用户显式打开工作流或用作输入后回到相应文档。
                     self.jobs.viewer = None;
                 }

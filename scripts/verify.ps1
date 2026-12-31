@@ -90,6 +90,8 @@ try {
         }
         # 18190 的推理测试有独立服务和 GPU 依赖，单独运行。
         $extraTests += @('--skip','tiny_live_inference_roundtrip')
+        # 本脚本禁用了外部工具。混流的 FFmpeg 实测见 docs/mux.md。
+        $extraTests += @('--skip','mux_ffmpeg_')
         if (!$Board) {
             # --include-ignored 也会启用排队测试。未指定 -Board 时不向其他后端发送图库请求。
             $extraTests += @('--skip','gallery_run_temporary_batch','--skip','gallery_run_multiple_cancel_and_incomplete',
