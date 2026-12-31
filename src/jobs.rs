@@ -14,6 +14,7 @@ use std::{
 };
 
 mod cancellation;
+mod cleanup;
 use crate::gallery::history::{Asset, History};
 
 const PAGE: usize = 20;
@@ -416,6 +417,7 @@ pub struct Drawer {
     #[cfg(test)]
     pub(crate) preview_hit: Option<egui::Pos2>,
     cancel: cancellation::Selection,
+    cleanup: cleanup::Selection,
     pending: Option<Receiver<Result<Page>>>,
     updated: Option<Instant>,
     error: String,
@@ -426,6 +428,7 @@ impl Drawer {
         self.open = false;
         self.viewer = None;
         self.cancel.clear();
+        self.cleanup.reset();
     }
 
     /// 丢弃缩略图和旧下载接收端，保留历史列表、页码与后端任务。
@@ -460,9 +463,13 @@ impl Drawer {
     }
     /// 查询条件改变时抛弃旧接收端，迟到的上一页响应不会污染新筛选。
     fn select(&mut self, query: Query) {
-        self.cancel.clear();
         self.query = query;
-        self.offset = 0;
+        self.change_page(0);
+    }
+    fn change_page(&mut self, offset: usize) {
+        self.cancel.clear();
+        self.cleanup.reset();
+        self.offset = offset;
         self.pending = None;
         self.page = Page {
             legacy: self.page.legacy,
@@ -473,6 +480,26 @@ impl Drawer {
     }
     pub fn refresh(&mut self) {
         self.updated = None;
+    }
+    pub(crate) fn writing_history(&self) -> bool {
+        self.cleanup.writing()
+    }
+    pub(crate) fn dismiss_cleanup(&mut self) -> bool {
+        self.open && self.cleanup.dismiss()
+    }
+    /// 关闭面板后仍接收删除回执，避免锁住后端切换。此处不发起新的读取。
+    pub(crate) fn poll_history(&mut self, ctx: &egui::Context) -> Option<String> {
+        let notice = self.cleanup.received(ctx)?;
+        self.invalidate_page();
+        self.thumbs = Thumbs::default();
+        Some(notice)
+    }
+    fn invalidate_page(&mut self) {
+        // 操作前已开始的查询可能仍包含已撤销的任务或已删除的历史。
+        self.pending = None;
+        self.page.rows.clear();
+        self.page.total = 0;
+        self.refresh();
     }
     fn poll(&mut self, ui: &Ui, base: &str) {
         if let Some(rx) = &self.pending {
@@ -531,13 +558,13 @@ impl Drawer {
         remaining: usize,
     ) -> Option<Action> {
         if self.cancel.received(ui.ctx()) {
-            // 取消前已开始的查询可能仍包含已撤销的任务，废弃旧接收端。
-            self.pending = None;
-            self.page.rows.clear();
-            self.refresh();
+            self.invalidate_page();
         }
-        self.poll(ui, base);
-        self.thumbs.poll(ui.ctx(), &self.page);
+        let writing = self.writing_history();
+        if !writing {
+            self.poll(ui, base);
+            self.thumbs.poll(ui.ctx(), &self.page);
+        }
         #[cfg(test)]
         {
             self.preview_hit = None;
@@ -551,7 +578,7 @@ impl Drawer {
                     self.close();
                 }
                 if ui
-                    .add_enabled(self.pending.is_none(), Button::new("刷新"))
+                    .add_enabled(!writing && self.pending.is_none(), Button::new("刷新"))
                     .clicked()
                 {
                     self.refresh();
@@ -608,6 +635,20 @@ impl Drawer {
         } else {
             self.cancel.clear();
         }
+        if self.query.scope != Scope::Queue {
+            // 等待在途列表更新后再确认，避免使用刚从后台返回的旧页。
+            ui.add_enabled_ui(self.pending.is_none(), |ui| {
+                self.cleanup.controls(
+                    ui,
+                    base,
+                    &self.page,
+                    self.query.scope,
+                    !self.error.is_empty() || pending || !runs.is_empty() || remaining > 0,
+                );
+            });
+        } else {
+            self.cleanup.reset();
+        }
         if !self.error.is_empty() {
             ui.colored_label(Color32::LIGHT_RED, &self.error);
         }
@@ -632,10 +673,7 @@ impl Drawer {
                     )
                     .clicked()
                 {
-                    self.cancel.clear();
-                    self.offset = self.offset.saturating_sub(PAGE);
-                    self.page.rows.clear();
-                    self.refresh();
+                    self.change_page(self.offset.saturating_sub(PAGE));
                 }
                 if ui
                     .add_enabled(
@@ -644,10 +682,7 @@ impl Drawer {
                     )
                     .clicked()
                 {
-                    self.cancel.clear();
-                    self.offset += PAGE;
-                    self.page.rows.clear();
-                    self.refresh();
+                    self.change_page(self.offset + PAGE);
                 }
             });
         } else if self.pending.is_none() && self.error.is_empty() {
@@ -682,8 +717,10 @@ impl Drawer {
                             {
                                 self.cancel.checkbox(ui, row);
                             }
+                            self.cleanup.checkbox(ui, row);
                             if let Some((asset, multiple)) = &row.inspect
                                 && !row.live()
+                                && !writing
                             {
                                 let response = if let Some(Some(tex)) = row
                                     .preview
@@ -743,7 +780,10 @@ impl Drawer {
                                                     action = Some(Action::Cancel(row.id.clone()));
                                                 }
                                             } else if ui
-                                                .add_enabled(!pending, Button::new("打开"))
+                                                .add_enabled(
+                                                    !pending && !writing,
+                                                    Button::new("打开"),
+                                                )
                                                 .on_hover_text("恢复工作流和输出，不执行")
                                                 .clicked()
                                             {

@@ -1229,6 +1229,7 @@ impl App {
     pub(crate) fn working(&self) -> bool {
         self.busy
             || !self.runs.is_empty()
+            || self.jobs.writing_history()
             || self.node_library.writing()
             || self.blueprint_writing()
     }
@@ -1334,6 +1335,10 @@ impl App {
     /// 原件只在排队成功且未发生并发修改时推进种子。
     fn submit_batch(&mut self, batch: jobs::Batch, first: bool) {
         if self.block_offline() {
+            return;
+        }
+        if self.jobs.writing_history() {
+            self.status = "正在更新后端历史，请稍后再提交任务。".into();
             return;
         }
         self.busy = true;
@@ -2435,6 +2440,13 @@ impl App {
             if self.canvas.triggers.dismiss() || self.canvas.cancel_number() {
                 return;
             }
+            if !self.canvas.dragging()
+                && self.canvas_clipboard(ctx)
+                && !egui::Popup::is_any_open(ctx)
+                && self.jobs.dismiss_cleanup()
+            {
+                return;
+            }
             // 先退出单图，下一次 Esc 才离开子图。已有的拖动取消逻辑仍优先。
             if !self.canvas.dragging() && self.batch_key(ctx, Key::Escape) {
                 return;
@@ -3109,7 +3121,7 @@ impl App {
                 let label=if front {"优先运行"}else{"运行   Ctrl+Enter"};
                 if ui
                     .add_enabled(
-                        online && !self.busy,
+                        online && !self.busy && !self.jobs.writing_history(),
                         Button::new(RichText::new(label).strong().color(C::WHITE))
                             .fill(C::from_rgb(44, 100, 208)),
                     )
@@ -4144,6 +4156,9 @@ impl App {
         let ctx = ui.ctx().clone();
         self.batch_grid_fixture(&ctx);
         self.drain_events(&ctx);
+        if let Some(notice) = self.jobs.poll_history(&ctx) {
+            self.status = notice;
+        }
         self.alerts.show(&ctx);
         // 进入专用编辑页后暂停画布快捷键，后台仍处理预览与队列消息。
         if self.video_edit_view(ui) || self.box_view(ui) || self.story_view(ui) {
@@ -4439,10 +4454,13 @@ impl App {
                 .min_size(275.)
                 .show(ui, |ui| {
                     let remaining = self.submitting.as_ref().map_or(0, |b| b.remaining);
-                    if let Some(action) = self
-                        .jobs
-                        .show(ui, &self.base, &self.runs, self.busy, remaining)
-                    {
+                    if let Some(action) = self.jobs.show(
+                        ui,
+                        &self.base,
+                        &self.runs,
+                        self.busy || self.server_edit.is_some(),
+                        remaining,
+                    ) {
                         self.job_action(action);
                     }
                 });

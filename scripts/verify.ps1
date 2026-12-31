@@ -109,6 +109,8 @@ try {
         if (!$Moss) { $extraTests += @('--skip','moss_upstream') }
         if (!$Priority) { $extraTests += @('--skip','save_upstream_queue_notifications') }
         if (!$Priority) { $extraTests += @('--skip','priority_upstream') }
+        # 删除历史只通过 docs/job-history.md 中的独立命令验证。
+        $extraTests += @('--skip','isolated_history_delete')
         if (!$Controls) { $extraTests += @('--skip','controls_upstream') }
         if (!$Kj) { $extraTests += @('--skip','kj_upstream') }
         if (!$Vhs) { $extraTests += @('--skip','vhs_upstream') }
