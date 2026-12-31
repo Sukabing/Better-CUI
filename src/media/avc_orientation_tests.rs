@@ -160,7 +160,7 @@ fn orientation_uhd_portrait() -> Result<()> {
             assert_eq!(end, t);
             assert_eq!(image.resolution(), [1080, 1920]);
             let landscape = convert(yuv, [1920, 1080]);
-            for (y, row) in image.pixels().chunks_exact(1080).enumerate() {
+            for (y, row) in image.pixels().as_chunks::<1080>().0.iter().enumerate() {
                 for (x, pixel) in row.iter().enumerate() {
                     if *pixel != landscape.pixels()[x * 1920 + 1919 - y] {
                         panic!("frame={count}, x={x}, y={y}");

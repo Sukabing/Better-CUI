@@ -334,7 +334,7 @@ fn external_audio_waveform_and_playback() -> Result<()> {
             meter.sample()?;
             let (frames, ended) = playback.fill(&mut buf, &rx, 2, 10);
             let frames = frames as usize;
-            for (i, pair) in buf[..2 * frames].chunks_exact(2).enumerate() {
+            for (i, pair) in buf[..2 * frames].as_chunks::<2>().0.iter().enumerate() {
                 assert!(pair[0].is_finite() && pair[0] == pair[1]);
                 if pair[0].abs() > 0.16 {
                     peaks.push(i + total);

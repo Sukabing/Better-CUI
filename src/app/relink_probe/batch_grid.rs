@@ -163,7 +163,9 @@ fn batch_grid_original_backend() -> Result<()> {
                     && (393..=395).contains(&thumb[1]))
             && images[0].1 != images[3].1
             && images
-                .chunks_exact(3)
+                .as_chunks::<3>()
+                .0
+                .iter()
                 .all(|triple| triple.iter().all(|frame| frame.1 == triple[0].1)),
         "输出图片或顺序不正确 {images:?}"
     );

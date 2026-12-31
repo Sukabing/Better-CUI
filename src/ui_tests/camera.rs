@@ -74,13 +74,16 @@ fn camera_frame_matrix() -> Result<()> {
         let size = a.canvas.viewport.size();
         let mut trace = vec![];
         time += 1.;
+        let start = time;
         for ms in [0, 35, 87, 140, 175, 220, 275, 315, 350, 410] {
             let events = if ms == 0 {
                 keys(Key::Period, Modifiers::NONE)
             } else {
                 vec![]
             };
-            cpu.camera_frame(&mut a, time + ms as f64 / 1000., events);
+            // 后续用例复用同一个 egui Context，从最后一帧继续推进时钟。
+            time = start + ms as f64 / 1000.;
+            cpu.camera_frame(&mut a, time, events);
             trace.push(camera(&a));
             #[cfg(all(windows, feature = "metrics"))]
             meter.sample()?;

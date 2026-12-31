@@ -220,10 +220,10 @@ fn waveform(mut pipe: impl Read, info: Info) -> Result<ColorImage> {
             break;
         }
         let len = n + offset;
-        for sample in block[..len].chunks_exact(4) {
+        for sample in block[..len].as_chunks::<4>().0 {
             let col = (count as f64 * w as f64 / (info.seconds * WAVE_RATE as f64)) as usize;
             let peak = &mut peaks[col.min(w - 1)];
-            *peak = peak.max(f32::from_le_bytes(sample.try_into().unwrap()).abs());
+            *peak = peak.max(f32::from_le_bytes(*sample).abs());
             count += 1;
         }
         offset = len % 4;

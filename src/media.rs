@@ -625,13 +625,12 @@ impl Player {
                 && (self.info.codec == Codec::OpenH264
                     || (self.info.codec == Codec::Ffmpeg && !self.source.frame_starts.is_empty()))
             {
-                let expired = (-v.until_next(self.at)).max(0.);
+                let boundary = v.displayed_end();
+                let expired = (self.at - boundary).max(0.);
                 self.late = self.late.max(expired / self.speed.factor());
-                if self.audio.is_none()
-                    && expired > 0.
-                    && self.at - expired < self.info.seconds - 1e-9
-                {
-                    self.at -= expired;
+                if self.audio.is_none() && expired > 0. && boundary < self.info.seconds - 1e-9 {
+                    // 连续等待同一画面时，反复用墙钟减去迟到量会因舍入使进度微退。
+                    self.at = boundary;
                     self.buffered += expired / self.speed.factor();
                     self.origin = self.at;
                     self.clock = Some(Instant::now());

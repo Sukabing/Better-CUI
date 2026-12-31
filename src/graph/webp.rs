@@ -31,7 +31,7 @@ fn description(exif: &[u8]) -> Option<Embedded<&str>> {
     let dir = data.get(offset(&data[4..])?..)?;
     let entries = word(dir)? as usize;
     let mut prompt = None;
-    for row in dir.get(2..2 + entries * 12)?.chunks_exact(12) {
+    for row in dir.get(2..2 + entries * 12)?.as_chunks::<12>().0 {
         // 核心节点从 010F 开始，按 extra_pnginfo 的键序逐项递减。
         let tag = word(row)?;
         if !(0x0100..=0x0110).contains(&tag) || word(&row[2..])? != 2 {

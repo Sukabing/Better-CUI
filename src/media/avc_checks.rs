@@ -314,6 +314,10 @@ fn uhd_clock_stall_reaches_tail() -> Result<()> {
             "缓存等待未结束"
         );
         assert!(p.position() >= last);
+        if p.playing {
+            // 模拟时钟在片尾以外，仍在缓冲时必须精确停在已显示帧的边界。
+            assert_eq!(p.position(), p.decoder.as_ref().unwrap().displayed_end());
+        }
         last = p.position();
         count += 1;
         std::thread::sleep(Duration::from_millis(1));

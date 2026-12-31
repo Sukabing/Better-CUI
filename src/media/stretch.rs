@@ -49,8 +49,11 @@ impl Speed {
                 let first = audio.data.len();
                 audio.data.extend(
                     block
-                        .chunks_exact(4)
-                        .map(|v| f32::from_le_bytes(v.try_into().unwrap())),
+                        .as_chunks::<4>()
+                        .0
+                        .iter()
+                        .copied()
+                        .map(f32::from_le_bytes),
                 );
                 audio.scan_attacks(first);
                 while let Some(chunk) = audio.next(false) {
@@ -191,7 +194,9 @@ impl Stretch {
             let dst = at.saturating_sub(self.written) * ch;
             let n = (samples.len() - from).min(count * ch - dst);
             for (chunk, sample) in bytes[dst * 4..]
-                .chunks_exact_mut(4)
+                .as_chunks_mut::<4>()
+                .0
+                .iter_mut()
                 .zip(&samples[from..from + n])
             {
                 chunk.copy_from_slice(&sample.to_le_bytes());
@@ -288,7 +293,7 @@ mod tests {
         let mut output = vec![];
         for bytes in speed.stream(rx, rate, 2) {
             assert!(bytes.len().is_multiple_of(8));
-            for pair in bytes.chunks_exact(8) {
+            for pair in bytes.as_chunks::<8>().0 {
                 let l = f32::from_le_bytes(pair[..4].try_into().unwrap());
                 let r = f32::from_le_bytes(pair[4..].try_into().unwrap());
                 assert!(l.is_finite() && l == -r);

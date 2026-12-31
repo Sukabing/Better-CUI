@@ -44,9 +44,17 @@ try {
             }
         }
         if ($LASTEXITCODE -or !$out) { throw 'Could not identify the OpenH264 build.' }
+        # 旧版 Cargo 使用 build/<包名>-<哈希>/output，新布局使用
+        # build/<包名>/<哈希>/run/stdout。找不到日志时不能假定汇编已启用。
+        $package = Split-Path -Parent ([IO.Path]::GetFullPath($out))
+        $log = Join-Path $package 'run\stdout'
+        if (!(Test-Path -LiteralPath $log -PathType Leaf)) { $log = Join-Path $package 'output' }
+        if (!(Test-Path -LiteralPath $log -PathType Leaf)) {
+            throw 'Could not verify the OpenH264 build log. No files removed.'
+        }
         if ((Test-Path -LiteralPath (Join-Path $out 'dct.o')) -and
             (Test-Path -LiteralPath (Join-Path $out 'intra_pred.o')) -and
-            !(Select-String -LiteralPath (Join-Path (Split-Path $out -Parent) 'output') -Quiet -Pattern 'not using any assembly|NASM compilation disabled')) {
+            !(Select-String -LiteralPath $log -Quiet -Pattern 'not using any assembly|NASM compilation disabled')) {
             Write-Output 'OpenH264 CPU assembly enabled.'
             break
         }
@@ -61,10 +69,11 @@ try {
         $buildRoot = [IO.Path]::GetFullPath($metadata.build_directory)
         $targetRoot = [IO.Path]::GetFullPath($metadata.target_directory)
         $dependencies = Join-Path $buildRoot 'release\build'
-        $package = Split-Path -Parent ([IO.Path]::GetFullPath($out))
-        if ((Split-Path -Parent $package) -ne $dependencies -or
-            (Split-Path -Leaf $package) -notmatch '^openh264-sys2-[a-f0-9]+$' -or
-            (Split-Path -Leaf $out) -ne 'out') {
+        $parent = Split-Path -Parent $package
+        $leaf = Split-Path -Leaf $package
+        $oldLayout = $parent -eq $dependencies -and $leaf -match '^openh264-sys2-[a-f0-9]+$'
+        $newLayout = $parent -eq (Join-Path $dependencies 'openh264-sys2') -and $leaf -match '^[a-f0-9]+$'
+        if (!($oldLayout -or $newLayout) -or (Split-Path -Leaf $out) -ne 'out') {
             throw 'Unrecognized build cache. No files removed.'
         }
         foreach ($root in @($buildRoot, $targetRoot) | Select-Object -Unique) {

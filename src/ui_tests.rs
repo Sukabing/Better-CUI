@@ -830,7 +830,9 @@ fn native_audio_seek_without_device() {
     let frames = bytes.len() / 8;
     assert!(frames.abs_diff(36000) <= 12, "frames={frames}");
     let peak = bytes
-        .chunks_exact(8)
+        .as_chunks::<8>()
+        .0
+        .iter()
         .position(|p| f32::from_le_bytes(p[..4].try_into().unwrap()) > 0.5)
         .unwrap();
     assert!(peak.abs_diff(12000) <= 12, "peak={peak}");
@@ -3456,6 +3458,8 @@ fn tiny_live_inference_roundtrip() -> Result<()> {
 /// 对照 scripts/compat/states.py 的原版命令。只保存预置用例，状态比较覆盖子图内部。
 #[test]
 fn state_controls_bridge() -> Result<()> {
+    // scripts/compat/states.py 从项目下的 target 读回用例。外置构建目录时它可能尚不存在。
+    std::fs::create_dir_all("target")?;
     for (name, keys) in [("gradient", "cbbmpcpm"), ("subgraph", "cpbm")] {
         let ctx = Context::default();
         let mut a = App::new(
@@ -3769,6 +3773,7 @@ fn state_controls_pixels() -> Result<()> {
 #[test]
 fn state_controls_shared_and_bad_flags() -> Result<()> {
     use crate::canvas::StateChange;
+    std::fs::create_dir_all("target")?;
     let mut doc = load(&PathBuf::from("examples/subgraph.json"))?;
     let fragment = crate::clipboard::copy(&doc, &[1])?;
     let (g, mut selected) = crate::clipboard::paste(&doc, None, &fragment.to_string(), None)?;
@@ -3825,6 +3830,7 @@ fn notes_offline_creation_and_edit() -> Result<()> {
         assert_eq!(pair(&n["pos"]), [at.x, at.y]);
         assert!(a.inline.is_none());
     }
+    std::fs::create_dir_all("target")?;
     let path = PathBuf::from("target/notes-edit.json");
     save(&a.doc, &path)?;
     assert_eq!(load(&path)?, a.doc);

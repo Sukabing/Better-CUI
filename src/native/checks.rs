@@ -543,6 +543,7 @@ fn inline_text_probe_frame_and_selection() -> Result<()> {
         cpu.frame(&mut app, input, [1440, 900], None, None);
     }
     app.verify_probe()?;
+    std::fs::create_dir_all("target")?;
     cpu.snapshot(&mut app, Some(Path::new("target/inline-selection.png")))?;
     Ok(())
 }
@@ -1059,6 +1060,7 @@ fn compare_wires(name: &str, example: fn() -> anyhow::Result<App>) -> anyhow::Re
             || (name == "lora_list" && frame == 21)
             || (name == "failure" && matches!(frame, 8 | 13))
         {
+            std::fs::create_dir_all("target")?;
             let path = if name == "lora_list" {
                 "target/listui-move.png"
             } else if name == "trigger" {
@@ -1122,7 +1124,9 @@ fn progress_pixels_reset_on_finish() -> Result<()> {
     // 只数连续的实心横线，排除抗锯齿文字以及不相邻的同色像素。
     let width = |cpu: &Cpu| {
         cpu.pixels
-            .chunks_exact(1440)
+            .as_chunks::<1440>()
+            .0
+            .iter()
             .flat_map(|row| {
                 row.split(|c| *c != EXECUTION_FILL.to_array())
                     .map(|r| r.len())

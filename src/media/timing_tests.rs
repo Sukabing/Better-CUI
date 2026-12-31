@@ -140,7 +140,7 @@ fn pcm(src: &Original, start: f64, rate: u32) -> Result<Vec<f32>> {
     let mut out = vec![];
     while let Ok(bytes) = rx.recv_timeout(Duration::from_secs(2)) {
         assert_eq!(bytes.len() % 8, 0);
-        for frame in bytes.chunks_exact(8) {
+        for frame in bytes.as_chunks::<8>().0 {
             let l = f32::from_le_bytes(frame[..4].try_into()?);
             let r = f32::from_le_bytes(frame[4..].try_into()?);
             assert_eq!(l, r);
@@ -599,7 +599,7 @@ fn speed_aac_pulses_match_video_after_seek() -> Result<()> {
                 let rx = test_pcm(&src.path, start, rate, 2)?;
                 let mut samples = vec![];
                 for block in speed.stream(rx, rate, 2) {
-                    for frame in block.chunks_exact(8) {
+                    for frame in block.as_chunks::<8>().0 {
                         samples.push(f32::from_le_bytes(frame[..4].try_into()?).abs());
                     }
                 }
@@ -648,15 +648,17 @@ fn speed_menu_pointer_and_mute() -> Result<()> {
             events,
             ..Default::default()
         };
-        ctx.run_ui(raw, |ui| {
+        let mut output = ctx.run_ui(raw, |ui| {
             ui.allocate_ui(vec2(810., 40.), |ui| player.controls(ui));
-        })
+        });
+        // 本测试只按文字命中控件，没有渲染器消费字体纹理。
+        output.textures_delta.clear();
+        output.shapes
     };
     let click = |player: &mut Player, label: &str| {
         frame(player, vec![]);
-        let output = frame(player, vec![]);
-        let pos = output
-            .shapes
+        let shapes = frame(player, vec![]);
+        let pos = shapes
             .iter()
             .rev()
             .find_map(|shape| {

@@ -206,7 +206,7 @@ fn impact_upstream() -> Result<()> {
             }
         })?;
         assert_eq!(rgb.len(), 160 * 96 * 3);
-        for (i, p) in rgb.chunks_exact(3).enumerate() {
+        for (i, &p) in rgb.as_chunks::<3>().0.iter().enumerate() {
             let inside = (28..88).contains(&(i % 160)) && (16..58).contains(&(i / 160));
             assert_eq!(
                 p,
