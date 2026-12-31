@@ -123,12 +123,7 @@ fn decode(data: &V) -> Result<Vec<Hint>> {
 
 fn fetch(base: &str, word: &Word) -> Result<Vec<Hint>> {
     // 仅访问配置的后端，不跟随重定向。插件自己可能查询外部站点。
-    let agent: ureq::Agent = ureq::Agent::config_builder()
-        .proxy(None)
-        .max_redirects(0)
-        .timeout_global(Some(Duration::from_secs(5)))
-        .build()
-        .into();
+    let agent = crate::backend::http_with_timeout(Duration::from_secs(5));
     let mut response = agent
         .get(word.url(base)?.as_str())
         .header("Accept", "application/json")

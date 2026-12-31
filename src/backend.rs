@@ -8,10 +8,12 @@ use std::{
     thread,
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
-use tungstenite::{Message, stream::MaybeTlsStream};
+use tungstenite::Message;
 use ureq::Agent;
 
 pub(crate) mod steps;
+mod transport;
+pub(crate) use transport::{http, http_with_timeout, server_base};
 
 pub enum Event {
     BoxSource(String, Box<crate::boxes::sources::Delivery>),
@@ -64,13 +66,6 @@ pub enum Event {
     Notice(String),
     Notification(String),
 }
-pub(crate) fn http() -> Agent {
-    Agent::config_builder()
-        .timeout_global(Some(Duration::from_secs(30)))
-        .proxy(None)
-        .build()
-        .into()
-}
 pub(crate) fn get(agent: &Agent, url: &str) -> Result<V> {
     Ok(agent
         .get(url)
@@ -95,12 +90,7 @@ pub fn replacements(base: &str) -> Result<V> {
 /// 同源前端提供的公共使用频率。API-only 部署可能没有静态资源，缺失时本地排序仍可用。
 pub type SearchWeights = std::collections::HashMap<String, f64>;
 pub fn search_weights(base: &str) -> Result<SearchWeights> {
-    let agent: Agent = Agent::config_builder()
-        .timeout_global(Some(Duration::from_secs(3)))
-        .max_redirects(0)
-        .proxy(None)
-        .build()
-        .into();
+    let agent = http_with_timeout(Duration::from_secs(3));
     let mut weights: SearchWeights = agent
         .get(format!("{base}/assets/sorted-custom-node-map.json"))
         .call()?
@@ -462,15 +452,8 @@ pub(crate) fn execute_filtered(
         std::process::id(),
         SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos()
     );
-    let ws = base.replacen("http://", "ws://", 1);
-    let mut socket = tungstenite::connect(format!("{ws}/ws?clientId={client}"))
-        .ok()
-        .map(|p| p.0);
-    if let Some(s) = &mut socket
-        && let MaybeTlsStream::Plain(stream) = s.get_mut()
-    {
-        stream.set_read_timeout(Some(Duration::from_millis(400)))?;
-    }
+    // 代理可能只开放 REST。实时通道失败时仍用用户选定的协议轮询历史。
+    let mut socket = transport::progress_socket(base, &client).ok();
     // 新版要求首条客户端消息声明能力。旧版仍使用事件 1，不要求服务器回执。
     if let Some(s) = &mut socket {
         let flags = json!({"type":"feature_flags","data":{"supports_preview_metadata":true}});

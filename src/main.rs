@@ -65,14 +65,7 @@ const COMPARE: &str = include_str!("../examples/image-compare.json");
 const SAMPLE: &str = include_str!("../examples/gradient.json");
 
 fn valid_server(base: &str) -> bool {
-    base.starts_with("http://")
-        && url::Url::parse(base).is_ok_and(|url| {
-            url.host().is_some()
-                && url.username().is_empty()
-                && url.password().is_none()
-                && url.query().is_none()
-                && url.fragment().is_none()
-        })
+    backend::server_base(base).is_ok()
 }
 fn main() -> Result<()> {
     let mut args = std::env::args().skip(1).peekable();
@@ -225,15 +218,8 @@ fn main() -> Result<()> {
             args.next().as_deref() == Some("--server"),
             "请指定 --server 和后端地址"
         );
-        let base = args
-            .next()
-            .context("需要服务地址")?
-            .trim_end_matches('/')
-            .to_owned();
-        ensure!(
-            valid_server(&base) && backend::valid_id(&id),
-            "服务地址或任务编号无效"
-        );
+        let base = backend::server_base(&args.next().context("需要服务地址")?)?;
+        ensure!(backend::valid_id(&id), "任务编号无效");
         let flag = args.next();
         let path = match flag.as_deref() {
             Some("--render") => {
@@ -561,11 +547,7 @@ fn main() -> Result<()> {
             }
             "--server" => {
                 explicit_server = true;
-                base = args
-                    .next()
-                    .context("缺少 HTTP 地址")?
-                    .trim_end_matches('/')
-                    .to_owned()
+                base = backend::server_base(&args.next().context("缺少后端地址")?)?;
             }
             "--import-api" => {
                 import_api = Some(PathBuf::from(args.next().context("缺少新画布 JSON 路径")?));
@@ -849,7 +831,6 @@ fn main() -> Result<()> {
             "插件测试仅可运行内置图和 18189 隔离服务"
         );
     }
-    ensure!(valid_server(&base), "请输入 http:// 主机地址");
     // 快照可以驱动交互编辑和本地编译，但没有运行服务。
     // 先排除会主动发请求的模式，不能静默回退到默认地址。
     ensure!(

@@ -41,12 +41,7 @@ impl Request {
     }
 
     fn get(&self, base: &str) -> anyhow::Result<V> {
-        let agent: ureq::Agent = ureq::Agent::config_builder()
-            .timeout_global(Some(Duration::from_secs(2)))
-            .max_redirects(0)
-            .proxy(None)
-            .build()
-            .into();
+        let agent = crate::backend::http_with_timeout(Duration::from_secs(2));
         let response: V = agent
             .get(self.url(base)?.as_str())
             .call()?

@@ -72,7 +72,8 @@ try {
     if ($TestServer) {
         $env:BETTER_CUI_TEST_SERVER = $TestServer
         # 共用一个后端队列，顺序执行以隔离历史、定向取消和批次的等待时间。
-        $extraTests = @('--skip', 'compat_upstream_fixture')
+        # 临时 TLS 证书只由 test-https.ps1 提供，不能复用 TestServer 的证书。
+        $extraTests = @('--skip', 'compat_upstream_fixture', '--skip', 'backend::transport::tests::loopback_tls')
         if ($Compat) {
             $env:BETTER_CUI_COMPAT_SERVER = $TestServer
             $extraTests = @('--nocapture')

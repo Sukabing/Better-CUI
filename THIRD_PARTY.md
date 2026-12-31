@@ -10,6 +10,6 @@
 ## 依赖与可选工具
 
 - Rust 依赖及其版本见 [Cargo.toml](Cargo.toml) 和 [Cargo.lock](Cargo.lock)。可以在项目根目录使用 `cargo metadata --locked --format-version 1` 查看解析出的包和许可字段。
-- 项目通过本机 HTTP 和 WebSocket 接口与 [ComfyUI](https://github.com/Comfy-Org/ComfyUI) 通信。前端兼容性实验参考 [ComfyUI_frontend](https://github.com/Comfy-Org/ComfyUI_frontend) 的控件、中文名称、工作流和接口行为。项目与上游独立维护。
+- 项目通过 HTTP(S) 和 WebSocket 与 [ComfyUI](https://github.com/Comfy-Org/ComfyUI) 通信。加密连接由 [native-tls](https://github.com/rust-native-tls/rust-native-tls) 调用平台 TLS 实现，Windows 使用系统 Schannel，在 Linux 上构建需要 OpenSSL 开发包。前端兼容性实验参考 [ComfyUI_frontend](https://github.com/Comfy-Org/ComfyUI_frontend) 的控件、中文名称、工作流和接口行为。项目与上游独立维护。
 - [兼容性脚本](scripts/compat)用于搭建独立对照环境。部分脚本会按指定版本下载第三方仓库或读取节点声明，相关来源在脚本和[测试说明](docs/compatibility.md)中列出。请遵循各上游项目的许可。
 - 模型权重、外部服务、系统字体和 FFmpeg 可执行文件由使用者自行提供。仓库没有附带这些文件。

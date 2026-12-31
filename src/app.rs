@@ -4556,14 +4556,25 @@ impl App {
                 .collapsible(false)
                 .open(&mut open)
                 .show(&ctx, |ui| {
-                    ui.label("运行和上传时会将数据发送到该地址，请使用可信的 HTTP 服务。");
+                    ui.label("运行和上传会向此服务发送数据。远程连接建议使用 HTTPS。");
                     ui.add(egui::TextEdit::singleline(&mut server).desired_width(360.));
-                    let valid = crate::valid_server(server.trim());
-                    if !valid {
-                        ui.label("例如 http://127.0.0.1:8188");
+                    let address = backend::server_base(&server);
+                    match &address {
+                        Ok(base) if base.starts_with("https://") => {
+                            ui.label("HTTPS / WSS · 使用系统信任的证书");
+                        }
+                        Ok(_) => {
+                            ui.label("HTTP / WS · 明文传输，仅用于可信网络");
+                        }
+                        Err(err) => {
+                            ui.label(err.to_string());
+                        }
                     }
                     apply = ui
-                        .add_enabled(valid && !self.working(), Button::new("连接并读取节点目录"))
+                        .add_enabled(
+                            address.is_ok() && !self.working(),
+                            Button::new("连接并读取节点目录"),
+                        )
                         .clicked();
                 });
             if apply {

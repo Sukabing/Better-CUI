@@ -69,10 +69,9 @@ impl App {
     }
 
     pub(super) fn connect_to(&mut self, server: &str) -> Result<()> {
-        let server = server.trim().trim_end_matches('/');
-        ensure!(crate::valid_server(server), "请输入有效的后端地址");
+        let server = backend::server_base(server)?;
         self.reset_source()?;
-        self.base = server.into();
+        self.base = server;
         self.reconnect = None;
         self.start(false);
         Ok(())

@@ -1,6 +1,7 @@
 //! ComfyUI 的 /userdata 只有一个 URL 路径参数，文件夹分隔符也要编码。
 //! 只读写当前选中用户 workflows 下的 JSON。服务返回的名称绝不作为本地磁盘路径。
 use super::*;
+use crate::backend::http as client;
 pub(in crate::app) mod blueprints;
 use anyhow::bail;
 use std::collections::HashSet;
@@ -81,15 +82,6 @@ fn endpoint(base: &str, name: &str) -> Result<String> {
         .push("userdata")
         .push(&format!("workflows/{name}"));
     Ok(url.into())
-}
-fn client() -> Agent {
-    // 工作流可能含有服务地址或提示词。保存请求不得被重定向到其他服务。
-    Agent::config_builder()
-        .proxy(None)
-        .max_redirects(0)
-        .timeout_global(Some(Duration::from_secs(30)))
-        .build()
-        .into()
 }
 fn entries(agent: &Agent, base: &str, profile: &Profile) -> Result<Vec<Entry>> {
     ensure!(crate::valid_server(base), "请先连接后端");
