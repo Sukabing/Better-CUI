@@ -2679,6 +2679,7 @@ impl App {
                 }
             }
         }
+        use crate::clipboard::PasteMode;
         let duplicate = mods.command && key(Key::D);
         let (copy, cut, pasted) = ctx.input(|state| {
             let events = &state.events;
@@ -2688,7 +2689,7 @@ impl App {
                 events.iter().enumerate().find_map(|(i,e)| {
                     if let egui::Event::Paste(s) = e {
                         let connected=i>0 && matches!(&events[i-1],egui::Event::Key{key:Key::V,pressed:true,modifiers,..} if modifiers.shift && modifiers.command && !modifiers.alt);
-                        Some((s.clone(),connected))
+                        Some((s.clone(), if connected { PasteMode::WithInputs } else { PasteMode::Plain }))
                     } else {
                         None
                     }
@@ -2713,8 +2714,8 @@ impl App {
                 }
             };
             if duplicate {
-                data = Some((fragment.to_string(), false))
-            } else if let Err(e) = crate::clipboard::publish(ctx, &fragment) {
+                data = Some((fragment.to_string(), PasteMode::Duplicate))
+            } else if let Err(e) = crate::clipboard::publish(ctx, &fragment, &self.catalog, cut) {
                 self.status = format!("无法复制 · {e}");
                 return;
             }
@@ -2722,7 +2723,7 @@ impl App {
                 self.status = e.to_string();
             }
         }
-        if let Some((data, connected)) = data {
+        if let Some((data, mode)) = data {
             let at = if duplicate {
                 None
             } else {
@@ -2734,7 +2735,7 @@ impl App {
                 &data,
                 at,
                 &self.catalog,
-                connected,
+                mode,
             ) {
                 Ok((updated, selected, skipped)) => {
                     let new_points = crate::routes::point_ids(graph(&updated, self.sub))

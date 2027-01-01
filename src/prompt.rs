@@ -788,6 +788,10 @@ impl<'a> Compiler<'a> {
             let setter = if class == "GetNode" {
                 let name = &n["widgets_values"][0];
                 ensure!(!text(name).is_empty(), "GetNode 未指定名称");
+                ensure!(
+                    virtual_node("SetNode", self.catalog),
+                    "后端已注册 SetNode，不能用作虚拟 GetNode 的来源"
+                );
                 let mut matches = list(&g["nodes"]).iter().filter(|other| {
                     other["type"] == "SetNode"
                         && other["mode"] != 2

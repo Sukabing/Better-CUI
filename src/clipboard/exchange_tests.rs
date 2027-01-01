@@ -205,24 +205,43 @@ fn clipboard_connected_mixed_and_stale() -> Result<()> {
     ] {
         let (normal, _) = paste_document(&doc, None, &data, None)?;
         assert_eq!(list(&normal["links"]).len(), 6);
-        let (out, ids, skipped) = paste_with_catalog(&doc, None, &data, None, &V::Null, true)?;
+        let (out, ids, skipped) =
+            paste_with_catalog(&doc, None, &data, None, &V::Null, PasteMode::WithInputs)?;
         assert_eq!((ids, skipped), (vec![6, 7], 0));
         assert_eq!(list(&out["links"]).len(), 9);
         assert_eq!(out["nodes"][4]["inputs"], doc["nodes"][4]["inputs"]);
         assert_eq!(slot(&out["links"][5], 1), &out["nodes"][6]["id"]);
         verify(&out)?;
-        let (fresh, _, skipped) = paste_with_catalog(&blank(), None, &data, None, &V::Null, true)?;
+        let (fresh, _, skipped) =
+            paste_with_catalog(&blank(), None, &data, None, &V::Null, PasteMode::WithInputs)?;
         assert_eq!((list(&fresh["links"]).len(), skipped), (1, 3));
         verify(&fresh)?;
     }
     let mut f = fragment;
     f["inputLinks"][0]["origin_id"] = json!(3);
-    let (out, _, skipped) = paste_with_catalog(&doc, None, &f.to_string(), None, &V::Null, true)?;
+    let (out, _, skipped) = paste_with_catalog(
+        &doc,
+        None,
+        &f.to_string(),
+        None,
+        &V::Null,
+        PasteMode::WithInputs,
+    )?;
     assert_eq!(skipped, 1);
     assert!(out["nodes"][6]["inputs"][0]["link"].is_null());
     // 重复占用同一个输入端时整笔粘贴失败。
     f["inputLinks"][0] = f["inputLinks"][1].clone();
-    assert!(paste_with_catalog(&doc, None, &f.to_string(), None, &V::Null, true).is_err());
+    assert!(
+        paste_with_catalog(
+            &doc,
+            None,
+            &f.to_string(),
+            None,
+            &V::Null,
+            PasteMode::WithInputs
+        )
+        .is_err()
+    );
     verify(&doc)
 }
 
@@ -240,7 +259,8 @@ fn clipboard_connected_reroutes() -> Result<()> {
             f.to_string(),
             exchange::extract(&exchange::html(&f)?).unwrap(),
         ] {
-            let (out, _, skipped) = paste_with_catalog(&doc, None, &data, None, &V::Null, true)?;
+            let (out, _, skipped) =
+                paste_with_catalog(&doc, None, &data, None, &V::Null, PasteMode::WithInputs)?;
             assert_eq!(skipped, 0);
             let r = Routes::read(&out)?;
             assert_eq!(r.paths[1], [1, 2]);
@@ -255,7 +275,17 @@ fn clipboard_connected_reroutes() -> Result<()> {
     }
     let mut bad = selection_with_points(&doc, None, &[4], &HashSet::from([2]))?;
     bad["inputReroutes"][0]["parentId"] = json!(2);
-    assert!(paste_with_catalog(&doc, None, &bad.to_string(), None, &V::Null, true).is_err());
+    assert!(
+        paste_with_catalog(
+            &doc,
+            None,
+            &bad.to_string(),
+            None,
+            &V::Null,
+            PasteMode::WithInputs
+        )
+        .is_err()
+    );
     Ok(())
 }
 
@@ -263,8 +293,14 @@ fn clipboard_connected_reroutes() -> Result<()> {
 fn clipboard_connected_boundary() -> Result<()> {
     let doc = parse(include_str!("../../examples/routed-subgraph.json"))?;
     let f = selection(&doc, Some(0), &[1])?;
-    let (out, _, skipped) =
-        paste_with_catalog(&doc, Some(0), &f.to_string(), None, &V::Null, true)?;
+    let (out, _, skipped) = paste_with_catalog(
+        &doc,
+        Some(0),
+        &f.to_string(),
+        None,
+        &V::Null,
+        PasteMode::WithInputs,
+    )?;
     assert_eq!(skipped, 0);
     let sub = graph(&out, Some(0));
     assert_eq!(list(&sub["links"]).len(), 8);
@@ -304,7 +340,7 @@ fn clipboard_connected_browser() -> Result<()> {
                 &data.to_string(),
                 Some([1040., 460.]),
                 &V::Null,
-                true,
+                PasteMode::WithInputs,
             )?;
             assert_eq!(skipped, 0);
             verify(&out)?;
@@ -349,7 +385,7 @@ fn clipboard_connected_local() -> Result<()> {
             exchange::extract(&exchange::html(&f)?).context("剪贴板编码错误")?,
         ] {
             let (out, selected, skipped) =
-                paste_with_catalog(&doc, None, &data, None, &V::Null, true)?;
+                paste_with_catalog(&doc, None, &data, None, &V::Null, PasteMode::WithInputs)?;
             let (checked, remaining) = repair_outputs(&out)?;
             ensure!(remaining == repair_outputs(&doc)?.1, "索引错误数量改变");
             verify(&checked)?;
@@ -390,8 +426,14 @@ fn clipboard_group_subgraph_and_malformed_payloads() -> Result<()> {
     let fragment = group_fragment(list(&groups))?;
     let html = exchange::extract(&exchange::html(&fragment)?).unwrap();
     for data in [html, fragment.to_string()] {
-        let (mut result, selected, skipped) =
-            paste_with_catalog(&doc, Some(0), &data, Some([-2., 10.]), &V::Null, true)?;
+        let (mut result, selected, skipped) = paste_with_catalog(
+            &doc,
+            Some(0),
+            &data,
+            Some([-2., 10.]),
+            &V::Null,
+            PasteMode::WithInputs,
+        )?;
         assert!(selected.is_empty() && skipped == 0);
         let g = graph_mut(&mut result, Some(0));
         assert_eq!(g["groups"][0]["id"], 46);

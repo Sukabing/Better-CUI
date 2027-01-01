@@ -134,3 +134,65 @@ fn clipboard_group_only_select_all_and_invalid_cut() -> Result<()> {
     assert_eq!(a.undo.len(), 2);
     Ok(())
 }
+
+#[test]
+fn clipboard_named_links_duplicate_and_undo() -> Result<()> {
+    let ctx = Context::default();
+    let mut doc = empty_workflow();
+    doc["nodes"] = json!([
+        {"id":1,"type":"SetNode","pos":[10,20],"size":[180,80],"widgets_values":["image"]},
+        {"id":2,"type":"GetNode","pos":[300,20],"size":[180,80],"widgets_values":["image"]}
+    ]);
+    let mut app = App::new(doc.clone(), None, String::new());
+    tick(&ctx, &mut app, vec![]);
+    app.canvas.selected = vec![0, 1];
+    press(&ctx, &mut app, Key::D, true);
+    for i in [2, 3] {
+        assert_eq!(app.doc["nodes"][i]["widgets_values"][0], "image_2");
+    }
+    let duplicated = app.doc.clone();
+    app.history(false);
+    assert_eq!(app.doc, doc);
+    app.history(true);
+    assert_eq!(app.doc, duplicated);
+    app.canvas.selected = vec![1];
+    press(&ctx, &mut app, Key::D, true);
+    assert_eq!(app.doc["nodes"][4]["widgets_values"][0], "image");
+    app.history(false);
+    app.canvas.selected = vec![1];
+    let get = copy(&ctx, &mut app, Input::Copy).context("未收到 GetNode 副本")?;
+    let edits = app.undo.len();
+    tick(&ctx, &mut app, vec![Input::Paste(get.clone())]);
+    assert_eq!(app.doc, duplicated);
+    assert_eq!(app.undo.len(), edits);
+    assert!(app.status.contains("Ctrl+Shift+V"));
+    tick(
+        &ctx,
+        &mut app,
+        vec![crate::clipboard::connected_key(), Input::Paste(get)],
+    );
+    assert_eq!(app.doc["nodes"][4]["widgets_values"][0], "image");
+    assert_eq!(app.undo.len(), edits + 1);
+    Ok(())
+}
+
+#[test]
+fn clipboard_named_links_ambiguous_cut_keeps_original() {
+    let ctx = Context::default();
+    let mut doc = empty_workflow();
+    doc["nodes"] = json!([
+        {"id":1,"type":"SetNode","pos":[10,20],"size":[180,80],"widgets_values":["image"]},
+        {"id":2,"type":"SetNode","pos":[300,20],"size":[180,80],"widgets_values":["image"]}
+    ]);
+    let mut app = App::new(doc.clone(), None, String::new());
+    tick(&ctx, &mut app, vec![]);
+    app.canvas.selected = vec![0, 1];
+    assert!(copy(&ctx, &mut app, Input::Cut).is_none());
+    assert!(app.status.contains("重名 SetNode"));
+    assert_eq!(app.doc, doc);
+    assert!(app.undo.is_empty());
+    app.catalog = json!({"SetNode":{}});
+    assert!(copy(&ctx, &mut app, Input::Cut).is_some());
+    assert!(list(&app.doc["nodes"]).is_empty());
+    assert_eq!(app.undo.len(), 1);
+}

@@ -7,9 +7,24 @@ use std::collections::{HashMap, HashSet};
 mod definitions;
 mod exchange;
 mod incoming;
+mod named;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PasteMode {
+    Plain,
+    WithInputs,
+    Duplicate,
+}
 #[cfg(windows)]
 pub use exchange::paste_event;
-pub use exchange::publish;
+/// 重名来源无法安全粘回。剪切前先检查，避免覆盖剪贴板后再删除原节点。
+pub(crate) fn publish(ctx: &egui::Context, fragment: &V, catalog: &V, cut: bool) -> Result<()> {
+    if cut {
+        named::groups(fragment, catalog)?;
+    }
+    exchange::publish(ctx, fragment)
+}
+
 /// 仅供固定示例窗口回放，不读取或写入系统剪贴板。
 pub(crate) fn replay_data() -> Result<String> {
     let doc = parse(include_str!("../examples/routed-subgraph.json"))?;
@@ -81,11 +96,12 @@ pub fn paste(
     at: Option<[f32; 2]>,
 ) -> Result<(V, Vec<usize>)> {
     ensure!(data.len() < LIMIT, "剪贴板片段过大");
-    let fragment = parse(data)?;
+    let mut fragment = parse(data)?;
     ensure!(
         fragment["format"] == "Better-CUI/1",
         "不是 Better-CUI 节点片段"
     );
+    named::prepare(graph(doc, sub), &mut fragment, &V::Null, PasteMode::Plain)?;
     paste_nodes(doc, sub, &fragment, at, Default::default())
 }
 
@@ -346,7 +362,8 @@ pub fn paste_document(
     data: &str,
     at: Option<[f32; 2]>,
 ) -> Result<(V, Vec<usize>)> {
-    paste_with_catalog(doc, sub, data, at, &V::Null, false).map(|(doc, ids, _)| (doc, ids))
+    paste_with_catalog(doc, sub, data, at, &V::Null, PasteMode::Plain)
+        .map(|(doc, ids, _)| (doc, ids))
 }
 
 /// API 剪贴板走既有片段粘贴路径，重新分配所有节点与边号。解析失败
@@ -357,7 +374,7 @@ pub fn paste_with_catalog(
     data: &str,
     at: Option<[f32; 2]>,
     catalog: &V,
-    connect_inputs: bool,
+    mode: PasteMode,
 ) -> Result<(V, Vec<usize>, usize)> {
     ensure!(data.len() < LIMIT, "剪贴板片段过大");
     let data: V = serde_json::from_str(data.trim_start_matches('\u{feff}'))?;
@@ -368,7 +385,7 @@ pub fn paste_with_catalog(
     } else {
         validate(data)?
     };
-    paste_fragment(doc, sub, fragment, at, catalog, connect_inputs)
+    paste_fragment(doc, sub, fragment, at, catalog, mode)
 }
 
 /// Alt 按下只复制命中的单个节点，连到它的线、悬空线和所在组均留在原图。
@@ -393,7 +410,8 @@ pub fn clone_node(
     let mut fragment = json!({"format":"Better-CUI/1","nodes":[node],"links":[]});
     fragment["subgraphs"] = definitions::reachable(&fragment, subgraphs(doc))?;
     let at = [x + 5. + travel.x, y + 5. + travel.y];
-    let (updated, ids, _) = paste_fragment(doc, sub, fragment, Some(at), catalog, false)?;
+    let (updated, ids, _) =
+        paste_fragment(doc, sub, fragment, Some(at), catalog, PasteMode::Duplicate)?;
     let [id] = ids.as_slice() else {
         anyhow::bail!("复制节点数量异常")
     };
@@ -409,7 +427,14 @@ pub(crate) fn place_blueprint(
     pos: [f32; 2],
     catalog: &V,
 ) -> Result<(V, usize)> {
-    let (updated, ids, _) = paste_fragment(doc, sub, fragment.clone(), Some(pos), catalog, false)?;
+    let (updated, ids, _) = paste_fragment(
+        doc,
+        sub,
+        fragment.clone(),
+        Some(pos),
+        catalog,
+        PasteMode::Plain,
+    )?;
     let [index] = ids.as_slice() else {
         anyhow::bail!("蓝图必须恰好包含一个子图实例")
     };
@@ -422,13 +447,13 @@ fn paste_fragment(
     mut fragment: V,
     at: Option<[f32; 2]>,
     catalog: &V,
-    connect_inputs: bool,
+    mode: PasteMode,
 ) -> Result<(V, Vec<usize>, usize)> {
     if list(&fragment["nodes"]).is_empty() {
         return paste_groups(doc, sub, &fragment, at);
     }
     // normalize 会移除跨选区的边，先保存能够重连的上游。
-    let inputs = if connect_inputs {
+    let inputs = if mode == PasteMode::WithInputs {
         incoming::Plan::read(graph(doc, sub), &fragment)?
     } else {
         Default::default()
@@ -439,6 +464,7 @@ fn paste_fragment(
     }
     let mut result = doc.clone();
     let defs = definitions::detach(&mut fragment)?;
+    named::prepare(graph(doc, sub), &mut fragment, catalog, mode)?;
     if !defs.is_empty() || !subgraphs(doc).is_empty() {
         definitions::reserve(&mut result, sub);
     }
