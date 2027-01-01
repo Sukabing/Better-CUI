@@ -15,6 +15,93 @@ const MEMORY: &str = "ReservedVRAMSetter";
 const CLIP: &str = "CLIPLoaderGGUF";
 pub const MANIFEST: &str = "H3ConcatManifest";
 
+/// 默认节点保留全部源文件。只有配对后端显式声明能力且报告是唯一的直连
+/// 消费关系时才保留原图的清理请求。最终文件归属与发布状态仍由后端核验。
+pub(crate) fn check_manifest(api: &V, meta: &V, id: &str) -> anyhow::Result<()> {
+    use anyhow::ensure;
+    let input = &api[id]["inputs"];
+    ensure!(
+        input["skip_signature_check"] == false,
+        "#{id} 兼容拼接不允许跳过流参数检查"
+    );
+    if input["delete_sources"] == false {
+        return Ok(());
+    }
+    ensure!(
+        input["delete_sources"] == true
+            && prompt::spec(meta, "delete_sources")[1]["better_cui_director"] == 1,
+        "#{id} 当前兼容拼接要求关闭删源，请核对参数或创建兼容副本"
+    );
+    let after = &input["after"];
+    let source = text(&after[0]);
+    let upstream = &api[source];
+    ensure!(
+        input["verify"] == true
+            && input["manifest_path"] == ""
+            && input["manifest_json"] == ""
+            && matches!(
+                input["segment_dir"].as_str(),
+                Some("" | "minimax_seg_export" | "minimax_seg_export/latest")
+            )
+            && !source.is_empty()
+            && list(after).len() == 2
+            && after[1] == 5
+            && upstream["class_type"] == crate::director::CLASS,
+        "#{id} 清理只适用于本次导演报告，请直连 report、留空清单并开启逐帧验证"
+    );
+    let uses = api
+        .as_object()
+        .into_iter()
+        .flatten()
+        .flat_map(|(_, n)| n["inputs"].as_object().into_iter().flatten())
+        .filter(|(_, value)| *value == after)
+        .count();
+    ensure!(uses == 1, "#{id} 其他节点也在使用导演报告，请保留分段");
+    let data =
+        serde_json::from_str::<V>(text(&upstream["inputs"]["timeline_data"])).unwrap_or_default();
+    ensure!(
+        data["output"]["exportMode"] == "segments"
+            && data["runSelectEnabled"] != true
+            && data["run_select_enabled"] != true,
+        "#{id} 清理要求导演完整分段导出，请核对时间线并关闭选择运行"
+    );
+    Ok(())
+}
+
+#[test]
+fn only_paired_full_director_may_clean_its_own_segments() {
+    use serde_json::json;
+    let meta =
+        json!({"input":{"required":{"delete_sources":["BOOLEAN",{"better_cui_director":1}]}}});
+    let api = json!({
+        "d":{"class_type":crate::director::CLASS,"inputs":{"timeline_data":r#"{"output":{"exportMode":"segments"}}"#}},
+        "c":{"inputs":{"delete_sources":true,"after":["d",5],"verify":true,"skip_signature_check":false,
+             "manifest_path":"","manifest_json":"","segment_dir":"minimax_seg_export/latest"}}
+    });
+    assert!(check_manifest(&api, &meta, "c").is_ok());
+    assert!(check_manifest(&api, &V::Null, "c").is_err());
+    for (pointer, value) in [
+        ("/c/inputs/verify", json!(false)),
+        ("/c/inputs/skip_signature_check", json!(true)),
+        ("/c/inputs/delete_sources", json!(["d", 0])),
+        ("/c/inputs/manifest_json", json!("{}")),
+        ("/c/inputs/after/1", json!(0)),
+        ("/d/class_type", json!("FakeDirector")),
+        (
+            "/d/inputs/timeline_data",
+            json!(r#"{"output":{"exportMode":"segments"},"runSelectEnabled":true}"#),
+        ),
+        ("/d/inputs/timeline_data", json!(["x", 0])),
+    ] {
+        let mut bad = api.clone();
+        *bad.pointer_mut(pointer).unwrap() = value;
+        assert!(check_manifest(&bad, &meta, "c").is_err(), "{pointer}");
+    }
+    let mut shared = api;
+    shared["other"] = json!({"inputs":{"report":["d",5]}});
+    assert!(check_manifest(&shared, &meta, "c").is_err());
+}
+
 // 来源为 scripts/compat/stage_h3.py 固定的六份节点声明。clip_name 选项
 // 取决于服务端文件系统，离线留空，绝不在本机枚举或打开远端路径。
 static META: LazyLock<V> =

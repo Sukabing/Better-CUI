@@ -1,5 +1,7 @@
 //! 固定图库选图器。窗口持有草稿和当前页缩略图，确认时才作为一次编辑
 //! 写回。取消、翻页与切换文档直接释放接收端，迟到的响应无法改动新页面。
+#[cfg(test)]
+mod run_tests;
 mod tags;
 use super::filter::Filter;
 use super::posts::{self, Format, Post, Query};
@@ -50,6 +52,7 @@ struct Run {
     scope: Option<(String, String)>,
     count: usize,
     seed: u64,
+    policy: &'static str,
 }
 
 pub struct Picker {
@@ -176,6 +179,7 @@ impl Picker {
             }),
             count: count as usize,
             seed: v[2].as_u64().context("种子无效")?,
+            policy: super::draw::seed_policy(&v[3])?,
         });
         self.status = "核对分级后可直接抽取，或先搜索预览".into();
         Ok(())
@@ -237,8 +241,13 @@ impl Picker {
                 return;
             }
         };
+        let running = self.run.is_some();
         if ui
-            .button("载入节点条件")
+            .button(if running {
+                "恢复原始条件"
+            } else {
+                "载入节点条件"
+            })
             .on_hover_text(
                 "恢复搜索词、站点、分级、筛选和提示词分类。清空待选，保留原列表，不发起搜索。",
             )
@@ -256,11 +265,17 @@ impl Picker {
             self.page = 1;
             self.has_next = false;
             self.query = s.query.clone();
+            // 临时运行没有保存格式偏好的字段，复原时回到刚打开本批次的状态。
+            // 普通选图窗口则保留当前的下划线和括号偏好。
+            if running {
+                self.format = Format::default();
+            }
             self.format.categories = s.categories;
             self.loaded = true;
             self.status = "已载入，请核对分级再搜索".into();
         }
-        if self.loaded
+        if !running
+            && self.loaded
             && self.conversion.is_none()
             && (self.query != s.query || self.format.categories != s.categories)
             && ui
@@ -330,6 +345,9 @@ impl Picker {
     /// 防止晚到的结果写入下一次运行。手动预览流程仍要求每一张缩略图可用。
     fn start_draw(&mut self, ctx: &Context) -> Result<()> {
         let plan = self.run.as_ref().context("需要先发起运行")?;
+        // 搜索框可以粘贴长文本。执行前先按历史快照的写入规则检查，
+        // 否则站点已经收到查询，候选却无法保存到本批工作流。
+        super::settings::check_text(&self.query.text)?;
         self.query.filter.search()?;
         let prompts_only = plan.prompts_only;
         let (query, format) = (self.query.clone(), self.format.clone());
@@ -587,7 +605,11 @@ impl Picker {
                 ui.spinner();
                 if ui.button("取消运行").clicked() {
                     result = Outcome::Cancel;
-                } else if matches!(mode, Automatic::Ready(_)) {
+                } else if matches!(mode, Automatic::Ready(_))
+                    // egui 在释放鼠标时才产生 clicked。按下取消或遮罩的同一帧
+                    // 收到候选时，先等指针释放，让取消事件优先于提交。
+                    && !ui.input(|i| i.pointer.any_down())
+                {
                     result = Outcome::RunPage;
                 }
                 return;
@@ -598,14 +620,14 @@ impl Picker {
                     if let Some((scope,ids))=&plan.scope{
                         ui.colored_label(C::LIGHT_BLUE,scope).on_hover_text(ids);
                     }
-                    ui.weak(format!("节点 #{}  ·  {}/{}   每次 {} 张  ·  首轮种子 {}  ·  运行 {} 次{}",
-                        plan.id,plan.number,plan.total,plan.count,plan.seed,plan.repeat,if plan.front {"（优先）"} else {""}));
+                    ui.weak(format!("节点 #{}  ·  {}/{}   每次 {} 张  ·  首轮种子 {}（{}）  ·  运行 {} 次{}",
+                        plan.id,plan.number,plan.total,plan.count,plan.seed,plan.policy,plan.repeat,if plan.front {"（优先）"} else {""}));
                 }else{
                     ui.heading("图库选图");
                     ui.weak("搜索经 ComfyUI 后端访问站点，选中后确认写入。");
                 }
                 self.hints.toggle(ui);
-                if self.run.is_none(){self.query_buttons(ui,&mut result);}
+                self.query_buttons(ui,&mut result);
             });
             if self.run.is_some(){
                 ui.colored_label(C::LIGHT_YELLOW,"搜索经后端访问站点。可先预览一页再确认，或按下方条件直接抽取。");
@@ -793,7 +815,11 @@ impl Picker {
                 let mut start = false;
                 ui.horizontal_wrapped(|ui|{
                     start = ui.add_enabled(self.request.is_none(),egui::Button::new(direct)).clicked();
-                    ui.weak("联网取最多 3 页，本批按种子抽取，不预览。");
+                    if self.query.unrestricted_tags_and_rating() {
+                        ui.colored_label(C::LIGHT_YELLOW,"未限定标签和分级，联网取最多 3 页，不预览。");
+                    } else {
+                        ui.weak("联网取最多 3 页，本批按种子抽取，不预览。");
+                    }
                 });
                 ui.horizontal_wrapped(|ui|{
                     let action=if plan.number==plan.total {"确认抽取并运行"}else{"确认本页，继续下一节点"};

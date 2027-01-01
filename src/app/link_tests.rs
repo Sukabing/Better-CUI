@@ -7,6 +7,8 @@ use crate::canvas::links::Style;
 use crate::route_view::Mode;
 use egui::{Context, Event as Input, Modifiers, PointerButton, pos2};
 
+mod port_drag;
+
 fn sample(ctx: &Context, doc: V) -> App {
     let mut a = App::new(doc, None, String::new());
     a.canvas.zoom = 1.;

@@ -11,6 +11,9 @@ pub mod legacy;
 mod legacy_prompt;
 pub(crate) mod loop_ports;
 pub(crate) mod match_switch;
+mod png_metadata;
+#[cfg(test)]
+pub(crate) use png_metadata::read_png_pair;
 pub(crate) mod presentation;
 mod video;
 mod webp;
@@ -204,41 +207,6 @@ impl<T: AsRef<str>> Embedded<T> {
     }
 }
 
-/// tEXt、zTXt 按 Latin-1 读取，iTXt 按 UTF-8 读取。跳过像素流，
-/// 仍扫描 IDAT 后面的文本，防止前置 prompt 抢先覆盖后置 workflow。
-fn png_graph(bytes: &[u8], keys: &[&str]) -> Result<Embedded<String>> {
-    let mut decoder = png::Decoder::new(std::io::Cursor::new(bytes));
-    decoder.set_ignore_iccp_chunk(true);
-    let mut reader = decoder.read_info()?;
-    reader.finish()?;
-    let info = reader.info();
-    for &name in keys {
-        let data = if let Some(t) = info
-            .uncompressed_latin1_text
-            .iter()
-            .find(|t| t.keyword == name)
-        {
-            t.text.clone()
-        } else if let Some(t) = info.utf8_text.iter().find(|t| t.keyword == name) {
-            t.get_text()?
-        } else if let Some(t) = info
-            .compressed_latin1_text
-            .iter()
-            .find(|t| t.keyword == name)
-        {
-            t.get_text()?
-        } else {
-            continue;
-        };
-        return Ok(if name == "workflow" {
-            Embedded::Workflow(data)
-        } else {
-            Embedded::Prompt(data)
-        });
-    }
-    Err(NoGraph.into())
-}
-
 /// 打开入口需要先区分画布与 API 节点表。对实际读取也设上限，
 /// 避免测量文件后它仍在增长。查看器的临时原图不依赖文件扩展名。
 pub(crate) fn read_data(path: &Path) -> Result<V> {
@@ -279,11 +247,11 @@ pub(crate) fn read_data(path: &Path) -> Result<V> {
             return isobmff::read(file, size)?.parse();
         }
         file.rewind()?;
+        if head == png_metadata::SIGNATURE {
+            return png_metadata::read(file, size, &["workflow", "prompt"])?.parse();
+        }
     }
     let bytes = read_document_bytes(file, size)?;
-    if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
-        return png_graph(&bytes, &["workflow", "prompt"])?.parse();
-    }
     if bytes.starts_with(b"RIFF") && bytes.get(8..12) == Some(b"WEBP") {
         return webp::workflow(&bytes)?.parse();
     }
@@ -297,23 +265,24 @@ pub(crate) fn read_data(path: &Path) -> Result<V> {
 pub(crate) fn read_png_prompt(path: &Path) -> Result<V> {
     let file = fs::File::open(path)?;
     let size = file.metadata()?.len();
-    let bytes = read_document_bytes(file, size)?;
-    ensure!(
-        bytes.starts_with(b"\x89PNG\r\n\x1a\n"),
-        "执行图来源需要 PNG 原图"
-    );
-    match png_graph(&bytes, &["prompt"]) {
+    match png_metadata::read(file, size, &["prompt"]) {
         Err(err) if err.is::<NoGraph>() => Err(err.context("PNG 不含执行图 prompt")),
         result => result?.parse(),
     }
 }
 
+const DOCUMENT_LIMIT: u64 = 128 << 20;
+
+fn check_document_size(size: u64) -> Result<()> {
+    ensure!(size <= DOCUMENT_LIMIT, "工作流文件超过 128 MiB");
+    Ok(())
+}
+
 fn read_document_bytes(file: fs::File, size: u64) -> Result<Vec<u8>> {
-    const LIMIT: u64 = 128 << 20;
-    ensure!(size <= LIMIT, "工作流文件超过 128 MiB");
+    check_document_size(size)?;
     let mut bytes = Vec::with_capacity(size as usize);
-    file.take(LIMIT + 1).read_to_end(&mut bytes)?;
-    ensure!(bytes.len() as u64 <= LIMIT, "工作流文件超过 128 MiB");
+    file.take(DOCUMENT_LIMIT + 1).read_to_end(&mut bytes)?;
+    check_document_size(bytes.len() as u64)?;
     Ok(bytes)
 }
 pub fn parse(data: &str) -> Result<V> {

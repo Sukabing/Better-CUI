@@ -104,8 +104,12 @@ class Matrix:
         require(isinstance(api, dict) and api, "导出执行图为空")
         for node in api.values():
             if node["class_type"] == "H3ConcatManifest":
-                require(node["inputs"].get("delete_sources") is False
-                        and node["inputs"].get("skip_signature_check") is False, "拼接保护选项错误")
+                value = node["inputs"]
+                marker = self.info["H3ConcatManifest"]["input"]["required"]["delete_sources"][1]
+                paired = marker.get("better_cui_director") == 1 and value.get("verify") is True
+                require(value.get("skip_signature_check") is False and
+                        (value.get("delete_sources") is False or
+                         (paired and value.get("delete_sources") is True)), "拼接保护选项错误")
         return api
 
     def measure(self, label, files):
@@ -142,6 +146,27 @@ class Matrix:
               f'awaiting_page={waiting} covered={count["covered"]} extra={count["extra"]} '
               f'branch_nodes={count["nodes"]}', flush=True)
         return results
+
+    def paired(self, originals, saved):
+        """沿用同批原件，独立度量已配对目录。安全副本和原件只容许清理开关不同。"""
+        checked = self.measure("paired", originals)
+        copies = [self.export(path) for path in saved]
+        matched = 0
+        for path, (full, branches) in checked.items():
+            for key, node in (full or {}).items():
+                if node["class_type"] != "H3ConcatManifest":
+                    continue
+                source = json.loads(path.read_bytes())
+                raw = next(n for n in source["nodes"] if str(n["id"]) == key)
+                require(raw["widgets_values"][4] is True and node["inputs"]["delete_sources"] is True
+                        and branches[key][key] == node, "导演清理开关或分支发生变化")
+                # 在内存中只翻转该位，对照旧目录上已审核的兼容副本。绝不送到后端。
+                toggled = json.loads(json.dumps(full))
+                toggled[key]["inputs"]["delete_sources"] = False
+                require(sum(same(toggled, copy) for copy in copies) == 1, "未匹配唯一安全副本")
+                matched += 1
+        require(matched > 0, "没有经配对验证的原件")
+        print(f"paired manifest={matched} only_difference=delete_sources")
 
     def compare(self, originals, saved):
         # 旧副本名不参与映射。重建时每份原图均尝试一次，用文件字节找回配对。
@@ -214,6 +239,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     for name in ("exe", "catalog", "workflows", "copies", "temp-root"):
         parser.add_argument("--" + name, type=Path, required=True)
+    parser.add_argument("--paired-catalog", type=Path, help="同时对照从配对服务采集的第二份目录")
     parser.add_argument("--probe-exe", type=Path, help="可选的 Windows metrics 版本，测量每份原图的兼容预览")
     args = parser.parse_args()
     catalog = args.catalog.resolve(strict=True)
@@ -227,6 +253,11 @@ def main():
             # 固定同一二进制版本，避免重建 release 影响跨轮对照。
             exe = Path(shutil.copyfile(args.exe, temp / args.exe.name))
             sources = Matrix(exe, catalog, temp).compare(originals, saved)
+            if args.paired_catalog:
+                paired = args.paired_catalog.resolve(strict=True)
+                before = digest(paired)
+                Matrix(exe, paired, temp).paired(originals, saved)
+                require(before == digest(paired), "配对目录发生变化")
             if args.probe_exe:
                 metrics = Path(shutil.copyfile(args.probe_exe, temp / "metrics-preview.exe"))
                 Matrix(metrics, catalog, temp).probe(sources)

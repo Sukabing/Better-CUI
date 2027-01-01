@@ -107,6 +107,18 @@ pub(super) fn indices(mut seed: u64, count: usize, len: usize) -> Vec<usize> {
     order
 }
 
+/// 运行确认和最终抽取必须识别同一组策略。异常工作流应在访问站点前就给出原因，
+/// 不能等候选返回后才发现这个批次无法推进种子。
+pub(super) fn seed_policy(value: &V) -> Result<&'static str> {
+    match text(value) {
+        "fixed" => Ok("固定"),
+        "increment" => Ok("递增"),
+        "decrement" => Ok("递减"),
+        "randomize" => Ok("随机更新"),
+        _ => anyhow::bail!("不支持的图库种子策略"),
+    }
+}
+
 pub(super) fn choose(n: &V, data: &V) -> Result<Vec<usize>> {
     let values = &n["widgets_values"];
     ensure!(
@@ -118,13 +130,7 @@ pub(super) fn choose(n: &V, data: &V) -> Result<Vec<usize>> {
         .and_then(|v| usize::try_from(v).ok())
         .context("抽取数量应为正整数")?;
     let seed = values[2].as_u64().context("种子应为非负整数")?;
-    ensure!(
-        matches!(
-            text(&values[3]),
-            "fixed" | "increment" | "decrement" | "randomize"
-        ),
-        "不支持的图库种子策略"
-    );
+    seed_policy(&values[3])?;
     let items = list(&data["selections"]);
     ensure!(
         count > 0 && count <= items.len(),

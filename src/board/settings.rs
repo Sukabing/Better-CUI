@@ -55,7 +55,7 @@ fn encode<const N: usize>(old: &V, names: [&str; N], enabled: [bool; N]) -> V {
     )
 }
 
-fn check_text(text: &str) -> Result<()> {
+pub(super) fn check_text(text: &str) -> Result<()> {
     ensure!(
         text.len() <= 8192 && !text.chars().any(char::is_control),
         "图库搜索词过长或含控制字符"

@@ -27,7 +27,7 @@ Rust 仅读取 FLAC 注释、首个 Ogg 音频流的注释包和常见 ID3v2.3/2
 
 - 部分后端在节点的运行缓存标记 `is_changed` 中写入 `NaN` 或 `[NaN]`。媒体导入只在标准解析失败时将这两种标记在内存中视作空值。正文、嵌套的输入参数和源文件均保持原样。输入字段中非法的数值仍会阻止导入。
 - 旧版 LoRA Manager 直接保存对象列表。导入器在确认节点、字段和列表项后将列表按字面值读取，保留权重、启用状态和原有顺序。两个列表项也不会被误解为一条连线。
-- 要复测本地 PNG 目录，设置 `BETTER_CUI_PNG_HISTORY` 指向图片目录，`BETTER_CUI_IMPORT_CATALOG` 指向匹配的节点目录 JSON。执行 `cargo test --release --locked --offline --features metrics -- png_history_archive --ignored --nocapture --test-threads=1`。测试递归读取 PNG，对执行图检查节点总数、连线和指定表单，使用 CPU 离屏绘制。测试不保存图像，不提交任务。
+- 要复测本地 PNG 目录，设置 `BETTER_CUI_PNG_HISTORY` 指向图片目录，`BETTER_CUI_IMPORT_CATALOG` 指向匹配的节点目录 JSON。执行 `cargo test --release --locked --offline --features metrics -- png_history_archive --ignored --nocapture --test-threads=1`。测试递归读取 PNG，每张图只扫描一次，再分别验证执行图与画布。对执行图检查节点总数、连线和指定表单，使用 CPU 离屏绘制。测试不保存图像，不提交任务。
 
 ### 核对 ShowText 的两份记录
 
@@ -46,6 +46,8 @@ Rust 仅读取 FLAC 注释、首个 Ogg 音频流的注释包和常见 ID3v2.3/2
 ~~~
 
 ### 本机 PNG 复测
+
+运行 `cargo test --locked --offline graph::png_metadata` 可用程序生成的 PNG 检查跨缓冲区的后置工作流、损坏的 IDAT、截断的 IEND、文件大小上限和两种打开方式的一致性。无需后端或个人图片。
 
 对 934 张图片逐一检查执行记录。其中 372 张含执行图，全部通过导入、连线索引检查和 CPU 离屏绘制，合计 7,043 个节点、8,401 条连线。266 张另含能解析为画布的记录，2 张另有不含节点数组的 `workflow` 对象。执行图中有 833 个节点实例因隔离服务缺少插件而保持占位。上述数字只统计查看和恢复能力，未提交实际工作流。
 
@@ -88,7 +90,8 @@ Rust 仅读取 FLAC 注释、首个 Ogg 音频流的注释包和常见 ID3v2.3/2
 ## 恢复规则
 
 - 完整的 `workflow` 优先，保留原有位置、分组和子图。没有画布时才尝试用 `prompt` 的节点表[按依赖恢复](api-import.md)。只含文本提示词的图片无法推断完整工作流。若元数据存在但 JSON 无效，保留当前文档并报告错误。
-- PNG 支持 tEXt、iTXt 和 zTXt，包括像素数据之后写入的文本。WebP 支持 ComfyUI 的 EXIF Make 与 Model 字段，以及 LoRA Manager 的 ImageDescription 画布。读取图片工作流的文件上限为 128 MiB。拖入没有工作流元数据的 PNG 或 WebP 时进入媒体预览。
+- PNG 支持 tEXt、iTXt 和 zTXt，包括像素数据之后写入的文本。读取工作流时，程序通过最多 256 KiB 的输入缓冲区顺序扫描到 IEND，跳过像素解压。为校验关键块 CRC，仍需读取 IDAT 的全部压缩数据。文本、解码器状态和解析后的工作流另占内存。
+- WebP 支持 ComfyUI 的 EXIF Make 与 Model 字段，以及 LoRA Manager 的 ImageDescription 画布。读取图片工作流的文件上限为 128 MiB。拖入没有工作流元数据的 PNG 或 WebP 时进入媒体预览。
 - 通过文件打开带执行图的图片或视频，会保留只读路径用于查看原件。通过查看器打开时，画布独立于缓存。清理原标签的预览不会删除或修改新画布。
 - 在「任务 → 历史」点击「打开」，可以恢复 API 客户端生成的任务。遇到只存了执行图的记录时，程序按需读取该后端的节点目录。历史预览按导入后的节点编号匹配。缺失的历史文件、未安装的节点和模型不会自动补齐。
 - API 中没有原始布局、旁路前的节点或子图定义。自动排版的画布可编辑，无法还原这些信息。图片不会自动上传。

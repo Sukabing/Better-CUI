@@ -6,6 +6,22 @@ const TITLE: f32 = 30.;
 const SLOT: f32 = 20.;
 const WIDGET: f32 = 24.;
 
+/// LiteGraph 在鼠标按下时使用插槽矩形，落点则另有类型匹配和整节点回退。
+/// 普通输入占满一行的高度，控件输入只有左边距可拖，不能抢走调数值的区域。
+/// 这里只在缩放后的候选矩形内查 JSON，避免指针移动时遍历每个节点的输入表。
+pub(super) fn pressed(port: &Port, node: &V, delta: Vec2, zoom: f32) -> bool {
+    let half = SLOT * 0.5 * zoom;
+    // 左上闭、右下开。相邻输入的公共边界只属于下一行。
+    if !(-half..half).contains(&delta.y) {
+        return false;
+    }
+    if port.out {
+        return (-15. * zoom..15. * zoom).contains(&delta.x);
+    }
+    (-half..half).contains(&delta.x)
+        && (delta.x < 5. * zoom || !node["inputs"][port.slot]["widget"].is_object())
+}
+
 /// 插件和旧图可以在端口上直接给出局部位置（数组或序列化的 TypedArray）。
 /// 非法坐标回到自动布局，不能让无穷大进入曲线细分、画布范围或命中测试。
 pub(super) fn explicit(port: &V) -> Option<Vec2> {

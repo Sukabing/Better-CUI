@@ -14,7 +14,7 @@ REV = "19b6a7325b1abdd8706b3c2f7d8ecf70a1126181"
 SHA = "120c0a74b0cb0567427a9880d975bbeb2d5fb27044e488c73265ff2983929106"
 
 
-def sources():
+def checked_zip():
     archive = ROOT / "director.zip"
     if archive.exists():
         data = archive.read_bytes()
@@ -24,7 +24,11 @@ def sources():
             data = r.read(4 << 20)
     if hashlib.sha256(data).hexdigest() != SHA:
         raise ValueError("Unexpected Director source")
-    with ZipFile(io.BytesIO(data)) as z:
+    return ZipFile(io.BytesIO(data))
+
+
+def sources():
+    with checked_zip() as z:
         return {p.split("/", 1)[1]: z.read(p).decode("utf8") for p in z.namelist()
                 if p.endswith((".py", ".js"))}
 

@@ -29,6 +29,12 @@ impl Default for Query {
 }
 
 impl Query {
+    /// 直接抽取不展示缩略图，提示应以实际发送的参数为准。只有逗号和空白的
+    /// 输入也会变成空查询，起始页或日期并不能限制内容分级。
+    pub(super) fn unrestricted_tags_and_rating(&self) -> bool {
+        self.text.chars().all(|c| c == ',' || c.is_whitespace()) && self.rating().is_empty()
+    }
+
     /// 上游把全选或空选都编码成空字符串；部分选择按复选框顺序发送。
     fn rating(&self) -> String {
         if !self.ratings.contains(&false) {
@@ -281,8 +287,10 @@ struct Rules {
 impl Rules {
     /// 黑名单匹配整条记录，提示词过滤只影响单个标签。任何一次读取失败均停止本页，
     /// 避免用户已屏蔽的记录在后端故障期间被展示。
-    fn fetch(client: &Agent, base: &str) -> Result<Self> {
+    fn fetch(client: &Agent, base: &str, cancelled: &impl Fn() -> bool) -> Result<Self> {
+        ensure!(!cancelled(), "已取消查询");
         let b = get(client, &format!("{base}/danbooru_gallery/blacklist"))?;
+        ensure!(!cancelled(), "已取消查询");
         let f = get(client, &format!("{base}/danbooru_gallery/filter_tags"))?;
         let strings = |v: &V| -> Result<Vec<String>> {
             v.as_array()
@@ -388,12 +396,25 @@ pub fn search(
     if cancelled() {
         return Ok((vec![], false));
     }
-    let rules = Rules::fetch(client, base)?;
+    let rules = Rules::fetch(client, base, &cancelled)?;
+    search_page(client, base, q, page, &rules, &cancelled)
+}
+
+/// 手动翻页按当时的规则重新读取。自动抽取多页属于一次查询，必须共享同一份
+/// 黑名单和提示词规则，避免同一批历史候选中混入不同的过滤结果。
+fn search_page(
+    client: &Agent,
+    base: &str,
+    q: &Query,
+    page: u32,
+    rules: &Rules,
+    cancelled: &impl Fn() -> bool,
+) -> Result<(Vec<Post>, bool)> {
     if cancelled() {
         return Ok((vec![], false));
     }
     let data = posts(client, base, q, page, None)?;
-    let items = select_page(list(&data), &rules, q, cancelled, |id| {
+    let items = select_page(list(&data), rules, q, cancelled, |id| {
         posts(client, base, q, 1, Some(id))
     })?;
     // 有记录但全部被黑名单过滤时，仍允许翻页。只有后端确实返回空数组才到末页。
@@ -471,12 +492,13 @@ pub(super) fn candidates(
     cancelled: impl Fn() -> bool,
 ) -> Result<V> {
     let first = query.filter.search()?.0;
+    let rules = Rules::fetch(client, base, &cancelled)?;
     let mut posts_seen = HashSet::new();
     let mut urls = HashSet::new();
     let mut entries = Vec::new();
     for page in first..=first.saturating_add(2) {
         ensure!(!cancelled(), "已取消抽取");
-        let (items, more) = search(client, base, query, page, &cancelled)?;
+        let (items, more) = search_page(client, base, query, page, &rules, &cancelled)?;
         for post in items {
             if !posts_seen.insert(post.id.clone()) || !urls.insert(post.original.clone()) {
                 continue;

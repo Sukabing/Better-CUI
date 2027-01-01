@@ -291,4 +291,4 @@ pub(crate) fn sample(n: &mut V) {
 
 #[cfg(test)]
 #[path = "extended_tests.rs"]
-mod tests;
+pub(super) mod tests;

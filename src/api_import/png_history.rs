@@ -3,6 +3,63 @@
 use super::*;
 use std::{collections::BTreeMap, fs, path::PathBuf};
 
+/// 已注册的普通节点由 prompt::create 生成位置数组，通常没有具名副本。
+/// 占位节点和图库依靠具名表恢复控件，两份值都要检查，不能让过期副本掩盖错位。
+fn form_matches(n: &V, meta: &V, inputs: &V) -> bool {
+    let keys = prompt::names(n, meta);
+    let values = list(&n["widgets_values"]);
+    let named = n.get("widgets_values_named");
+    let needs_named =
+        n["properties"]["better_cui_api_placeholder"] == true || n["type"] == crate::board::CLASS;
+    if values.len() != keys.len() || (needs_named && named.is_none()) {
+        return false;
+    }
+    if let Some(copy) = named
+        && !keys.iter().zip(values).all(|(k, v)| copy.get(k) == Some(v))
+    {
+        return false;
+    }
+    inputs.as_object().unwrap().iter().all(|(k, v)| {
+        if v.is_array() {
+            // 已连接的控件保留本地默认值，导入的边由 verify_links 另行核对。
+            list(&n["inputs"])
+                .iter()
+                .any(|port| port["name"] == *k && !port["link"].is_null())
+        } else {
+            keys.iter()
+                .position(|key| key == k)
+                .is_some_and(|i| values[i] == *literal(v))
+        }
+    })
+}
+
+#[test]
+fn archive_checks_positions_and_named_copies_in_both_catalogs() -> Result<()> {
+    let class = crate::multiline::JSON_PAGE;
+    let api = json!({"1":{"class_type":class, "inputs":{
+        "seed_override":19, "json_text":"{}", "layout_override":"grid"
+    }}});
+    let live = json!({(class):{"input":{"required":{
+        "json_text":["STRING"], "layout_override":["STRING"], "seed_override":["INT"]
+    }}}});
+    let inputs = &api["1"]["inputs"];
+    for catalog in [json!({}), live] {
+        let meta = &catalog[class];
+        let mut node = restore(&api, &catalog)?["nodes"][0].take();
+        assert!(form_matches(&node, meta, inputs));
+        node.as_object_mut().unwrap().remove("widgets_values_named");
+        assert_eq!(form_matches(&node, meta, inputs), meta.is_object());
+        node["widgets_values_named"] = inputs.clone();
+        assert!(form_matches(&node, meta, inputs));
+        node["widgets_values_named"]["seed_override"] = json!(20);
+        assert!(!form_matches(&node, meta, inputs));
+        node["widgets_values_named"] = inputs.clone();
+        node["widgets_values"].as_array_mut().unwrap().swap(0, 1);
+        assert!(!form_matches(&node, meta, inputs));
+    }
+    Ok(())
+}
+
 #[test]
 #[ignore = "需要显式指定 PNG 输出目录和离线节点目录"]
 fn png_history_archive() -> Result<()> {
@@ -33,8 +90,9 @@ fn png_history_archive() -> Result<()> {
                 continue;
             }
             scanned += 1;
-            let api = match read_png_prompt(&path) {
-                Ok(api) => api,
+            // 一次校验完整 PNG，再分别解析两份文本，避免重新读取整条 IDAT。
+            let (api, canvas) = match read_png_pair(&path) {
+                Ok(pair) => pair,
                 Err(e) if e.is::<NoGraph>() => continue,
                 Err(_) => {
                     *errors.entry("invalid_png".into()).or_insert(0usize) += 1;
@@ -44,7 +102,7 @@ fn png_history_archive() -> Result<()> {
             apis += 1;
             // 部分第三方文件的 workflow 只是描述信息。默认打开必须拒绝它，
             // 显式的执行图读取应继续独立验证，计数单列，不能算作成功恢复画布。
-            let doc = match read_data(&path) {
+            let doc = match canvas {
                 Ok(doc) => doc,
                 Err(_) => {
                     invalid_canvas += 1;
@@ -87,10 +145,7 @@ fn png_history_archive() -> Result<()> {
                         .iter()
                         .find(|n| key(&n["id"]) == *id && n["type"] == class)
                         .context("目标节点缺失")?;
-                    let all =
-                        item["inputs"].as_object().unwrap().iter().all(|(k, v)| {
-                            v.is_array() || n["widgets_values_named"].get(k) == Some(v)
-                        });
+                    let all = form_matches(n, &catalog[class], &item["inputs"]);
                     let editable = match class {
                         crate::multiline::JSON_PAGE => crate::multiline::json_page(n),
                         crate::h3::MANIFEST => crate::saved_widgets::offline(n).is_some(),

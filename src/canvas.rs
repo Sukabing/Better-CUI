@@ -1035,8 +1035,9 @@ pub struct Canvas {
     pub(crate) revealed: Option<(usize, usize, usize)>,
     // 鼠标按下时的 Ctrl 决定是否框选。起拖后再按 Ctrl 只暂停携带组内成员。
     group_press_ctrl: bool,
-    // 拖动开始时追加选区取决于按下的 Shift，吸附仍按松手时的 Shift 判断。
-    add_on_drag: bool,
+    // egui 超过阈值才开始拖动。端口方向和追加选区取决于按下时的键，
+    // 吸附和保留悬空线则仍读取松手时的键。
+    press_modifiers: egui::Modifiers,
     // 记录按下时的端口。断线后布局可能改变，松手不能再次触发下层控件。
     break_press: Option<Port>,
     group_motion: Option<GroupMotion>,
@@ -1078,7 +1079,7 @@ impl Default for Canvas {
             empty_click: None,
             revealed: None,
             group_press_ctrl: false,
-            add_on_drag: false,
+            press_modifiers: egui::Modifiers::NONE,
             break_press: None,
             group_motion: None,
             drag: None,
@@ -1188,7 +1189,7 @@ impl Canvas {
         self.drag = None;
         self.group_motion = None;
         self.group_press_ctrl = false;
-        self.add_on_drag = false;
+        self.press_modifiers = egui::Modifiers::NONE;
         self.break_press = None;
         self.editing = None;
         self.fields.clear();
@@ -3065,19 +3066,26 @@ impl Canvas {
             // 翻页与关闭按钮不应触发视频解码。指针离开实际图像后停止悬停播放。
             self.hover_media = target.image().map(|i| (id.clone(), i));
         }
-        let socket = |at: Pos2| {
+        let pick_socket = |at: Pos2, pressing: bool| {
             // 精确端口只在所属节点没有被更上层节点挡住时生效。子图边界
             // 画在所有普通节点之下。没有靠近插槽时不必扫描节点矩形。
             ports
                 .iter()
                 .rev()
                 .find(|pt| {
-                    pt.at.distance(at) < (8. * z).max(5.)
-                        && pt.idx.is_none_or(|i| !collapsed(&nodes[i]))
+                    let near = if pressing && let Some(i) = pt.idx {
+                        slots::pressed(pt, &nodes[i], at - pt.at, z)
+                    } else {
+                        pt.at.distance(at) < (8. * z).max(5.)
+                    };
+                    near && pt.idx.is_none_or(|i| !collapsed(&nodes[i]))
                         && hit(at).is_none_or(|top| pt.idx.is_some_and(|idx| idx >= top))
                 })
                 .copied()
         };
+        // 只扩展起拖和按下手势。保留圆点单击断线、双击提取参数及松手选槽的原有范围。
+        let socket = |at| pick_socket(at, false);
+        let press_socket = |at| pick_socket(at, true);
         if layout.links.invalid {
             label(
                 &p,
@@ -3096,7 +3104,7 @@ impl Canvas {
                 .map(|(i, j, _, side)| (i, j, side))
                 .or(choice_hit)
             && hit(at) == Some(i)
-            && socket(at).is_none()
+            && press_socket(at).is_none()
         {
             ui.ctx()
                 .set_cursor_icon(if side == 0 && number_hit.is_some() {
@@ -3121,7 +3129,7 @@ impl Canvas {
             })
         }) {
             self.group_press_ctrl = pressed.command || pressed.ctrl;
-            self.add_on_drag = pressed.shift && !self.group_press_ctrl && !pressed.alt;
+            self.press_modifiers = pressed;
             self.break_press = None;
             // LiteGraph 在按下时断开，而非等到拖过阈值或松开。只响应裸露的
             // 普通端口，子图边界、空格平移、手形工具和 Ctrl+Alt+Shift 保持原行为。
@@ -3131,7 +3139,7 @@ impl Canvas {
                 && !pressed.shift
                 && (res.is_pointer_button_down_on() || res.clicked_by(primary))
                 && !ui.input(|i| i.key_down(egui::Key::Space))
-                && let Some(pt) = socket(origin)
+                && let Some(pt) = press_socket(origin)
                 && let Some(index) = pt.idx
             {
                 self.empty_click = None;
@@ -3168,7 +3176,7 @@ impl Canvas {
                     _ => None,
                 })
             })
-            && socket(origin).is_none()
+            && press_socket(origin).is_none()
             && let Some(index) = hit(origin)
         {
             actions.push(Action::CloneNode(index, (pos - origin) / z));
@@ -3234,7 +3242,7 @@ impl Canvas {
             ui.ctx().set_cursor_icon(hold.corner.cursor());
         } else if self.drag.is_none()
             && res.hovered()
-            && socket(pos).is_none()
+            && press_socket(pos).is_none()
             && let Some(direction) = hit(pos).and_then(|i| corner(i, pos))
         {
             ui.ctx().set_cursor_icon(direction.cursor());
@@ -3521,7 +3529,22 @@ impl Canvas {
             // Shift 起拖应将命中的节点或组追加到选区。先确定移动对象的并集，
             // 随后统一生成 GroupMotion，避免组内已经选中的节点被移动两遍。
             let mut previous_groups = std::mem::take(&mut self.groups);
-            let append = self.add_on_drag && res.drag_started_by(primary);
+            let pressed = if res.drag_started_by(primary) {
+                self.press_modifiers
+            } else {
+                mods
+            };
+            let append = res.drag_started_by(primary)
+                && pressed.shift
+                && !self.group_press_ctrl
+                && !pressed.alt;
+            // Ctrl 从节点边缘也可框选。仅在原有圆点范围保留 Ctrl 直接拖出浮线的
+            // 扩展手势，不能让放宽后的矩形吞掉框选。起拖后才按 Ctrl 仍可保留线头。
+            let source = if (pressed.command || pressed.ctrl) && !pressed.alt {
+                socket(at)
+            } else {
+                press_socket(at)
+            };
             let mut keep_groups = false;
             // Ctrl 早于按下才从标题开始框选。节点、端口和线头仍沿用各自的修饰键规则。
             let marquee = if free && mark.is_none() && group_hit(at).is_some() {
@@ -3551,7 +3574,7 @@ impl Canvas {
                     )
                 } else if marquee
                     && !mods.alt
-                    && socket(at).is_none()
+                    && source.is_none()
                     && !(free && mark.is_none() && slot_at(at).is_some())
                 {
                     // Ctrl 从节点表面、曲线或分线圆心起拖也应框选，不能移动下层节点。
@@ -3592,9 +3615,9 @@ impl Canvas {
                             Drag::Fixed
                         }
                     }
-                } else if let Some(src) = socket(at) {
+                } else if let Some(src) = source {
                     self.points.clear();
-                    Drag::Wire(src.begin(g, mods), src.at)
+                    Drag::Wire(src.begin(g, pressed), src.at)
                 } else if let Some(idx) = hit(at) {
                     keep_groups = self.selected.contains(&idx);
                     if !keep_groups {

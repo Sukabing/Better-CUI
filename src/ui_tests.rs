@@ -24,11 +24,13 @@ fn point(a: &App, x: f32, y: f32) -> Pos2 {
     pos2(x, y) * a.canvas.zoom + a.canvas.offset
 }
 pub(super) fn gesture(ctx: &Context, a: &mut App, start: Pos2, end: Pos2) {
+    // 上一帧可能已有按住的 Shift、Alt 或 Ctrl。真实的鼠标事件携带当下的
+    // 修饰键快照，不能在合成按下和松开时一律伪造成无修饰键。
     let button = |pos, pressed| Input::PointerButton {
         pos,
         button: PointerButton::Primary,
         pressed,
-        modifiers: Modifiers::NONE,
+        modifiers: ctx.input(|i| i.modifiers),
     };
     tick(
         ctx,

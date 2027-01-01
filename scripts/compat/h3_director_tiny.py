@@ -16,17 +16,26 @@ import stage_director
 from stage_loop import DEST
 
 
-def director_modules(folder, fetch):
+def director_modules(folder, fetch, paired=False):
     """按已有工具的固定 ZIP 摘要校验，在独立包中加载原导演节点及依赖。"""
     import folder_paths
 
     if not fetch and not (stage_director.ROOT / "director.zip").is_file():
         raise FileNotFoundError("请准备 target/director.zip 或显式指定 --fetch-code")
-    src = stage_director.sources()
 
     # 导演会自动创建和修剪分段缓存。先检查 ComfyUI 的输出确实位于本次临时目录。
     assert Path(folder_paths.get_output_directory()).resolve().is_relative_to(folder.resolve())
     pkg = folder / "checked_h3"
+    if paired:
+        # 单独安装，验证配对插件实际导出的节点类与写入钩子。独立进程不监听网络。
+        from pair_director import install
+        install(pkg)
+        sys.path.insert(0, str(folder))
+        import checked_h3
+        from checked_h3.director import core_sampling, h3_latent_continue
+        return core_sampling, h3_latent_continue, checked_h3.NODE_CLASS_MAPPINGS["ComfyMiniMaxH3Director"]
+
+    src = stage_director.sources()
     pkg.mkdir()
     # 保留上游的相对导入结构。跳过插件顶层入口，避免注册路由或写入插件目录。
     (pkg / "__init__.py").touch()
@@ -523,6 +532,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--no-wmi", action="store_true", help="Windows 机器信息查询阻塞时使用后备查询")
     parser.add_argument("--fetch-code", action="store_true", help="允许下载固定版本的原导演代码并核对摘要")
+    parser.add_argument("--paired", action="store_true", help="用配对安装和 ComfyUI 执行器验证分段拼接与清理")
     args = parser.parse_args()
     if not __debug__:
         parser.error("请勿禁用 Python 断言")
@@ -550,7 +560,7 @@ def main():
         assert comfy.model_management.cpu_mode() and Path(h3.__file__).resolve() == SOURCE.resolve()
         assert Path(plugin.__file__).resolve() == (DEST / "__init__.py").resolve()
         comfy.utils.PROGRESS_BAR_ENABLED = False
-        core, cont, director = director_modules(Path(work), args.fetch_code)
+        core, cont, director = director_modules(Path(work), args.fetch_code, args.paired)
 
         def empty(frames):
             return EmptyMiniMaxH3LatentAV.execute(64, 64, frames).args[0]
@@ -575,6 +585,9 @@ def main():
             multimedia(torch, core, clip, model, va, aa)
             timeline(torch, model, va, aa, director, clip)
             image_timeline(torch, model, va, aa, director, clip)
+            if args.paired:
+                from h3_paired_queue import exercise
+                exercise(model, va, aa, clip)
             comfy.model_management.unload_all_models()
             assert not comfy.model_management.current_loaded_models
             print(f"h3_director revision={stage_director.REV[:8]} cpu=true random=true pretrained=false")

@@ -1,0 +1,13 @@
+[
+  ["early_shift", "out",  "out2",    0,  0, "Shift", "",        "transfer"],
+  ["late_shift",  "out",  "in2",     0,  0, "",      "Shift",   "append"],
+  ["late_alt",    "in",   "in2",     0,  0, "",      "Alt",     "move_first"],
+  ["late_ctrl",   "in",   "in2",     0,  0, "",      "Control", "move_first"],
+  ["out_edge",    "out",  "in2",   -15, -9, "",      "",        "append"],
+  ["in_edge",     "in",   "in2",     9,  9, "",      "",        "move_first"],
+  ["in_next",     "in",   "in2",     8, 10, "",      "",        "move_second"],
+  ["out_beyond",  "out",  "in2",   -16,  8, "",      "",        "node"],
+  ["in_beyond",   "in",   "in2",    10,  8, "",      "",        "node"],
+  ["widget_edge", "widget","blank",  4,  8, "",      "",        "search"],
+  ["widget_body", "widget","blank",  5,  0, "",      "",        "control"]
+]

@@ -3,7 +3,7 @@
 use super::*;
 use crate::{api_import, prompt};
 
-fn catalog(extended: bool) -> V {
+pub(in crate::board) fn catalog(extended: bool) -> V {
     let mut m = json!({
         "input":{"required":{},"optional":{
             "bypass_image":["IMAGE",{"forceInput":true}],
