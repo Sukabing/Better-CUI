@@ -14,6 +14,7 @@ use std::{
 };
 
 mod cancellation;
+mod removal;
 use crate::gallery::history::{Asset, History};
 
 const PAGE: usize = 20;
@@ -416,6 +417,7 @@ pub struct Drawer {
     #[cfg(test)]
     pub(crate) preview_hit: Option<egui::Pos2>,
     cancel: cancellation::Selection,
+    removal: removal::Removal,
     pending: Option<Receiver<Result<Page>>>,
     updated: Option<Instant>,
     error: String,
@@ -426,12 +428,21 @@ impl Drawer {
         self.open = false;
         self.viewer = None;
         self.cancel.clear();
+        self.removal.reset();
     }
 
     /// 丢弃缩略图和旧下载接收端，保留历史列表、页码与后端任务。
     pub fn clear_previews(&mut self) {
         self.thumbs = Thumbs::default();
         self.viewer = None;
+    }
+    #[cfg(test)]
+    pub(crate) fn removal_hit(&self, id: &str) -> Option<egui::Pos2> {
+        self.removal.hits.get(id).copied()
+    }
+    #[cfg(test)]
+    pub(crate) fn test_history_ids(&self) -> Vec<&str> {
+        self.page.rows.iter().map(|r| r.id.as_str()).collect()
     }
     #[cfg(test)]
     pub fn test_queue(&mut self, ctx: &egui::Context, base: &str) -> Result<Vec<String>> {
@@ -461,6 +472,7 @@ impl Drawer {
     /// 查询条件改变时抛弃旧接收端，迟到的上一页响应不会污染新筛选。
     fn select(&mut self, query: Query) {
         self.cancel.clear();
+        self.removal.reset();
         self.query = query;
         self.offset = 0;
         self.pending = None;
@@ -530,13 +542,15 @@ impl Drawer {
         pending: bool,
         remaining: usize,
     ) -> Option<Action> {
+        // 取消前已开始的查询可能仍包含已撤销的任务，废弃旧接收端。
         if self.cancel.received(ui.ctx()) {
-            // 取消前已开始的查询可能仍包含已撤销的任务，废弃旧接收端。
             self.pending = None;
             self.page.rows.clear();
             self.refresh();
         }
-        self.poll(ui, base);
+        if !self.history_replay() {
+            self.poll(ui, base);
+        }
         self.thumbs.poll(ui.ctx(), &self.page);
         #[cfg(test)]
         {
@@ -608,6 +622,10 @@ impl Drawer {
         } else {
             self.cancel.clear();
         }
+        if self.query.scope != Scope::Queue {
+            self.removal
+                .controls(ui, base, &self.page.rows, runs, self.error.is_empty());
+        }
         if !self.error.is_empty() {
             ui.colored_label(Color32::LIGHT_RED, &self.error);
         }
@@ -617,7 +635,7 @@ impl Drawer {
             } else {
                 format!("兼容模式 · 最近 {PAGE} 项历史")
             });
-        } else if self.page.total > 0 {
+        } else if self.page.total > 0 && !self.page.rows.is_empty() {
             ui.horizontal(|ui| {
                 ui.small(format!(
                     "{}–{} / {}",
@@ -633,6 +651,7 @@ impl Drawer {
                     .clicked()
                 {
                     self.cancel.clear();
+                    self.removal.reset();
                     self.offset = self.offset.saturating_sub(PAGE);
                     self.page.rows.clear();
                     self.refresh();
@@ -645,6 +664,7 @@ impl Drawer {
                     .clicked()
                 {
                     self.cancel.clear();
+                    self.removal.reset();
                     self.offset += PAGE;
                     self.page.rows.clear();
                     self.refresh();
@@ -682,6 +702,7 @@ impl Drawer {
                             {
                                 self.cancel.checkbox(ui, row);
                             }
+                            self.removal.checkbox(ui, row, runs);
                             if let Some((asset, multiple)) = &row.inspect
                                 && !row.live()
                             {

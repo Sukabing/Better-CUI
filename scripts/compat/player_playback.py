@@ -38,26 +38,38 @@ def component(page):
 
 def exercise(user, account, env):
     with sync_playwright() as pw:
+        # Chromium 使用空音频输出。即使组件解除静音，测试也不向设备送样本。
         browser = pw.chromium.launch(channel="msedge", headless=True,
-            args=["--disable-gpu", "--mute-audio", "--disable-background-networking"])
+            args=["--disable-gpu", "--disable-audio-output", "--mute-audio",
+                  "--disable-background-networking"])
         page = browser.new_page(viewport={"width":1440,"height":900}, locale="zh-CN")
         page.route("**/*", lambda r: r.continue_() if r.request.url.startswith(URL+"/")
                    and "/prompt" not in r.request.url else r.abort())
         page.add_init_script(f"localStorage['Comfy.userId']={json.dumps(account)};localStorage['Comfy.userName']='镜头组'")
         page.goto(URL, wait_until="domcontentloaded")
         page.wait_for_function("()=>Boolean(window.app?.graph && window.LiteGraph?.registered_node_types?.EmptyImage)")
-        page.wait_for_timeout(750)
-        page.keyboard.press("Escape")
+        # 新账户的模板选择窗口可能晚于首屏挂载，按实际遮挡关闭，避免固定等待
+        # 后点到窗口标题栏。其他弹窗仍应让交互失败，不能用 force 跳过命中检查。
+        page.add_locator_handler(
+            page.locator('[data-dialog-key="global-workflow-template-selector"][data-state=open]'),
+            lambda: page.keyboard.press("Escape"),
+        )
         component(page)
-        buttons = page.locator("#test-audio button")
-        page.set_default_timeout(5000)
+        print("audio_fixture=24s loaded=true", flush=True)
+        panel = page.locator("#test-audio")
+        play = panel.get_by_role("button", name="开启/暂停", exact=True)
+        mute = panel.get_by_role("button", name="音量", exact=True)
+        options = panel.get_by_role("button", name="更多选项", exact=True)
+        page.set_default_timeout(12000)
         def state():
             return page.evaluate("()=>[preview.muted,preview.volume,preview.playbackRate,preview.preservesPitch]")
         assert state()==[False,1,1,True]
-        buttons.nth(1).click()
+        mute.click()
         assert state()==[True,1,1,True]
-        buttons.last.click()
-        volume = page.locator('[role="slider"]:visible').last
+        options.click()
+        # 弹出菜单挂载在页面根层。限定音量菜单内的滑块，避免误操作进度条。
+        track = page.locator('[role="menu"]:visible [data-slot="slider"]')
+        volume = track.get_by_role("slider")
         volume.press("Home")
         assert state()==[True,0,1,True], state()
         for n in range(1,11):
@@ -67,17 +79,34 @@ def exercise(user, account, env):
         assert state()==[False,0,1,True], state()
         volume.press("End")
         assert state()==[False,1,1,True], state()
-        print("volume_steps=11 zero_preserves_mute_flag=true positive_unmutes=true")
+        # 指针路径和键盘路径分别对照。两端稍向内点，避免命中相邻菜单。
+        for n in range(11):
+            rect = track.bounding_box()
+            x = max(2, min(rect["width"] - 2, n * rect["width"] / 10))
+            track.click(position={"x":x, "y":rect["height"]/2})
+            assert state() == [False,n/10,1,True], (n,state())
+        volume.press("Home")
+        for _ in range(4):
+            volume.press("ArrowRight")
         page.keyboard.press("Escape")
-        buttons.first.click()
+        mute.click()
+        assert state() == [True,.4,1,True], state()
+        mute.click()
+        assert state() == [False,.4,1,True], state()
+        options.click()
+        volume.press("End")
+        assert state() == [False,1,1,True], state()
+        print("volume_steps=11 pointer=11 keyboard=11 zero_preserves_mute_flag=true positive_unmutes=true mute_retains=0.4")
+        page.keyboard.press("Escape")
+        play.click()
         page.wait_for_function("()=>!preview.paused && preview.currentTime>0")
         for rate in (.5, 2, 1):
-            buttons.last.click()
+            options.click()
             page.get_by_role("menuitem",name="播放速度").hover()
             page.get_by_role("menuitemradio", name=f"{rate}倍", exact=True).click()
             assert state()==[False,1,rate,True], state()
             measured = page.evaluate("""async ()=>{
-                // Exclude samples buffered at the previous speed from the steady-state measurement.
+                // 等上一档缓存消耗后再量速度，以免切换延迟算进稳态读数。
                 await new Promise(r=>setTimeout(r,300))
                 const stamp=performance.now(), start=preview.currentTime
                 await new Promise(r=>setTimeout(r,1200))
@@ -86,14 +115,14 @@ def exercise(user, account, env):
             }""")
             assert abs(measured-rate)<0.10, (rate,measured)
             print(f"clicked={rate} measured={measured:.3f} preservesPitch=true")
-        buttons.first.click()
+        play.click()
         page.wait_for_function("()=>preview.paused")
         stopped = page.evaluate("()=>preview.currentTime")
         page.wait_for_timeout(250)
         assert page.evaluate("()=>preview.currentTime")==stopped
         page.locator('#test-audio input[type=range]').press('Home')
         page.wait_for_function("()=>!preview.seeking && preview.currentTime===0")
-        buttons.first.click()
+        play.click()
         page.wait_for_function("()=>!preview.paused && preview.currentTime>0")
         print("pause=ok seek=ok resume=ok")
         browser.close()

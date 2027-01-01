@@ -139,14 +139,43 @@ impl Stretch {
         if len > self.hop / 4 || len * 2 >= end {
             return;
         }
-        let at = match self.speed {
-            Speed::Half => first * 2,
-            Speed::Double => first / 2,
-            Speed::Normal => first,
+        let (at, keep) = match self.speed {
+            Speed::Half => (first * 2, len),
+            Speed::Double => {
+                // 原速复制末次事件时，起点减半而波形长度不变。原片末尾的静音
+                // 可能容不下后半段，优先向前借空白，不能越过上一事件或已输出的块。
+                let limit = end.div_ceil(2);
+                let available_from = self.attacks.back().map_or(self.written, |(at, wave)| {
+                    self.written.max(*at + wave.len() / self.channels)
+                });
+                let start = (first / 2).min(limit - len).max(available_from);
+                (start, len.min(limit.saturating_sub(start)))
+            }
+            Speed::Normal => (first, len),
         };
         let begin = (first - self.base) * self.channels;
         let samples = &mut self.data[begin..begin + len * self.channels];
-        self.attacks.push_back((at, samples.to_vec()));
+        if keep == len {
+            self.attacks.push_back((at, samples.to_vec()));
+        } else if keep > 0 {
+            // 两个紧邻的短事件刚好挤在片尾时，剩余空间可能放不下第二个。
+            // 每组只保留绝对峰值所在的完整声道帧，兼顾最强瞬态及声道相位。
+            let mut compact = Vec::with_capacity(keep * self.channels);
+            for i in 0..keep {
+                let left = i * len / keep * self.channels;
+                let right = (i + 1) * len / keep * self.channels;
+                let peak = samples[left..right]
+                    .iter()
+                    .enumerate()
+                    .max_by(|(_, a), (_, b)| a.abs().total_cmp(&b.abs()))
+                    .unwrap()
+                    .0
+                    / self.channels;
+                let frame = left + peak * self.channels;
+                compact.extend_from_slice(&samples[frame..frame + self.channels]);
+            }
+            self.attacks.push_back((at, compact));
+        }
         samples.fill(0.);
     }
 
@@ -375,6 +404,41 @@ mod tests {
                 peaks,
                 spikes.map(|i| ((i as f64 / speed.factor()) as usize, 0.8))
             );
+        }
+    }
+
+    #[test]
+    fn speed_double_preserves_tail_attack_across_output_blocks() {
+        // 4803 帧压到 2402 帧时，末次事件会越过输入包边界。1925 帧压到 963
+        // 帧时还会跨越输出窗口边界。两种长度都必须保留左右声道的整个短事件。
+        let attack = [0.1, -0.2, 0.3, -0.4, 0.5, -0.6, 0.7, -0.8, 0.9, -1.];
+        for n in [1925_usize, 4803, 9600, 9601] {
+            for trailing in [0, 3, 10, 31] {
+                let mut input = vec![0.; n];
+                let first = n - trailing - attack.len();
+                input[first..first + attack.len()].copy_from_slice(&attack);
+                let mut want = vec![0.; n.div_ceil(2)];
+                let start = (first / 2).min(want.len() - attack.len());
+                want[start..start + attack.len()].copy_from_slice(&attack);
+                for block in [127, 480, 1024] {
+                    assert_eq!(render(Speed::Double, &input, 48000, block), want);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn speed_double_keeps_adjacent_tail_attacks_distinct() {
+        // 两个 5 ms 事件只隔 5 ms，后一段没有足够的静音可借。
+        let mut input = vec![0.; 9600];
+        input[8880..9120].fill(0.75);
+        input[9360..].fill(-0.25);
+        input[9599] = -1.;
+        for block in [127, 1024] {
+            let out = render(Speed::Double, &input, 48000, block);
+            assert_eq!(&out[4440..4680], &[0.75; 240]);
+            assert_eq!(&out[4680..4799], &[-0.25; 119]);
+            assert_eq!(out[4799], -1.);
         }
     }
 }

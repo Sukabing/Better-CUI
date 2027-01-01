@@ -3456,6 +3456,9 @@ fn tiny_live_inference_roundtrip() -> Result<()> {
 /// 对照 scripts/compat/states.py 的原版命令。只保存预置用例，状态比较覆盖子图内部。
 #[test]
 fn state_controls_bridge() -> Result<()> {
+    // states.py 和 notes.py 按约定从源码树的 target/ 读取样例。
+    // Cargo 的构建目录可能在别的磁盘，每个写出样例的用例都要能独立运行。
+    std::fs::create_dir_all("target")?;
     for (name, keys) in [("gradient", "cbbmpcpm"), ("subgraph", "cpbm")] {
         let ctx = Context::default();
         let mut a = App::new(
@@ -3776,6 +3779,7 @@ fn state_controls_shared_and_bad_flags() -> Result<()> {
     selected.push(1);
     let mut a = App::new(doc.clone(), None, String::new());
     a.canvas.selected = selected.clone();
+    std::fs::create_dir_all("target")?;
     save(&doc, &PathBuf::from("target/state-shared-source.json"))?;
     a.change_state(StateChange::One(1))?;
     a.change_state(StateChange::Mute)?;
@@ -3825,6 +3829,7 @@ fn notes_offline_creation_and_edit() -> Result<()> {
         assert_eq!(pair(&n["pos"]), [at.x, at.y]);
         assert!(a.inline.is_none());
     }
+    std::fs::create_dir_all("target")?;
     let path = PathBuf::from("target/notes-edit.json");
     save(&a.doc, &path)?;
     assert_eq!(load(&path)?, a.doc);

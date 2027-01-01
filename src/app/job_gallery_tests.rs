@@ -233,3 +233,64 @@ fn history_text_click() -> Result<()> {
     );
     Ok(())
 }
+
+/// 只处理脚本在专用服务创建的三条色卡记录。先取消一次全库确认，再按实际
+/// 绘制的复选框坐标勾选非相邻项，最后要求刷新后的行和服务端历史完全一致。
+#[test]
+#[ignore = "仅由 scripts/compat/history_remove.py 运行"]
+fn history_remove_isolated() -> Result<()> {
+    use super::tests::text_control;
+    let base = "http://127.0.0.1:18199";
+    ensure!(
+        std::env::var("BETTER_CUI_REMOVE_BASE")? == base,
+        "需要专用隔离服务"
+    );
+    let text = std::env::var("BETTER_CUI_REMOVE_IDS")?;
+    let ids: Vec<_> = text.split(',').collect();
+    ensure!(
+        ids.len() == 3
+            && ids.iter().all(|id| uuid::Uuid::try_parse(id).is_ok())
+            && ids.iter().collect::<std::collections::BTreeSet<_>>().len() == 3,
+        "需要三条独立的测试任务"
+    );
+    let ctx = egui::Context::default();
+    let mut app = App::new(parse(crate::SAMPLE)?, None, base.into());
+    let before = app.doc.clone();
+    app.jobs.preload(&ctx, base)?;
+    let visible = app.jobs.test_history_ids();
+    ensure!(
+        visible.len() == 3 && ids.iter().all(|id| visible.contains(id)),
+        "测试服务包含其他记录"
+    );
+    for _ in 0..4 {
+        tick(&ctx, &mut app, vec![]);
+    }
+    let click = |a: &mut App, label: &str| {
+        let pos = text_control(&ctx, a, label, 0.);
+        gesture(&ctx, a, pos, pos);
+    };
+    click(&mut app, "管理历史…");
+    click(&mut app, "清空全部历史…");
+    click(&mut app, "返回选择");
+    for index in [0, 2] {
+        let hit = app.jobs.removal_hit(ids[index]).context("没有绘制选择框")?;
+        gesture(&ctx, &mut app, hit, hit);
+    }
+    click(&mut app, "删除所选 2 条…");
+    click(&mut app, "确认删除所选");
+    let until = std::time::Instant::now() + Duration::from_secs(12);
+    loop {
+        tick(&ctx, &mut app, vec![]);
+        if app.jobs.test_history_ids() == [ids[1]] {
+            break;
+        }
+        ensure!(std::time::Instant::now() < until, "等待删除后刷新超时");
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    ensure!(
+        app.doc == before && app.undo.is_empty() && app.serial == 0,
+        "工作流被改变或重新提交"
+    );
+    println!("history_remove ui=ok cancel_clear=ok deleted=2 kept=1 submitted=0");
+    Ok(())
+}

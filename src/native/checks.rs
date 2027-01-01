@@ -543,6 +543,9 @@ fn inline_text_probe_frame_and_selection() -> Result<()> {
         cpu.frame(&mut app, input, [1440, 900], None, None);
     }
     app.verify_probe()?;
+    // 截图固定写入项目的 target/。使用外部 CARGO_TARGET_DIR 构建时，
+    // Cargo 不会创建这里的目录，单独运行本测试也必须能够导出。
+    std::fs::create_dir_all("target")?;
     cpu.snapshot(&mut app, Some(Path::new("target/inline-selection.png")))?;
     Ok(())
 }
@@ -1059,6 +1062,8 @@ fn compare_wires(name: &str, example: fn() -> anyhow::Result<App>) -> anyhow::Re
             || (name == "lora_list" && frame == 21)
             || (name == "failure" && matches!(frame, 8 | 13))
         {
+            // 只在确实需要写 PNG 时创建目录，不能依赖其它用例先产生截图。
+            std::fs::create_dir_all("target")?;
             let path = if name == "lora_list" {
                 "target/listui-move.png"
             } else if name == "trigger" {

@@ -65,9 +65,22 @@ const COMPARE: &str = include_str!("../examples/image-compare.json");
 const SAMPLE: &str = include_str!("../examples/gradient.json");
 
 fn valid_server(base: &str) -> bool {
-    base.starts_with("http://")
+    // URL 解析器会容忍多余斜杠、反斜杠和换行。原始地址同时供多个网络库
+    // 使用，先排除可能被解释成不同主机的写法，禁止在地址里保存认证信息。
+    let Some(rest) = base
+        .strip_prefix("https://")
+        .or_else(|| base.strip_prefix("http://"))
+    else {
+        return false;
+    };
+    let authority = rest.split('/').next().unwrap_or_default();
+    !authority.is_empty()
+        && !authority.contains('@')
+        && !base.contains('\\')
+        && !base.chars().any(|c| c.is_whitespace() || c.is_control())
         && url::Url::parse(base).is_ok_and(|url| {
             url.host().is_some()
+                && url.port() != Some(0)
                 && url.username().is_empty()
                 && url.password().is_none()
                 && url.query().is_none()
@@ -75,6 +88,7 @@ fn valid_server(base: &str) -> bool {
         })
 }
 fn main() -> Result<()> {
+    backend::transport::configure()?;
     let mut args = std::env::args().skip(1).peekable();
     if matches!(
         args.peek().map(String::as_str),
@@ -109,6 +123,35 @@ fn main() -> Result<()> {
         );
         return native::video_probe(Path::new(&path), full);
     }
+    // 历史确认演示只用四条内存样例，禁止指定后端或在可交互窗口运行。
+    if args.peek().is_some_and(|s| s == "--history-remove-probe") {
+        args.next();
+        let mut cpu = native::Cpu::new();
+        let mut app = app::App::history_sample()?;
+        if args.next_if(|a| a == "--hidden").is_some() {
+            ensure!(
+                args.next().is_none() && cfg!(all(windows, feature = "metrics")),
+                "需要 Windows metrics 构建"
+            );
+            return native::stress_probe(cpu, app, true);
+        }
+        ensure!(
+            args.next().as_deref() == Some("--render"),
+            "请指定 --render 新文件.png 或 --hidden"
+        );
+        let path = PathBuf::from(args.next().context("缺少截图路径")?);
+        ensure!(
+            args.next().is_none()
+                && !path.exists()
+                && path
+                    .extension()
+                    .is_some_and(|s| s.eq_ignore_ascii_case("png")),
+            "请指定新的 .png 路径"
+        );
+        cpu.snapshot(&mut app, Some(&path))?;
+        return app.verify_probe();
+    }
+
     // 固定示例只发给 18189，拒绝用户文件及地址覆盖。
     if args.peek().is_some_and(|a| {
         matches!(a.as_str(), "--video-trim-probe" | "--video-crop-probe")
@@ -563,7 +606,7 @@ fn main() -> Result<()> {
                 explicit_server = true;
                 base = args
                     .next()
-                    .context("缺少 HTTP 地址")?
+                    .context("缺少 HTTP 或 HTTPS 地址")?
                     .trim_end_matches('/')
                     .to_owned()
             }
@@ -691,7 +734,7 @@ fn main() -> Result<()> {
             "--audit" => audit = Some(PathBuf::from(args.next().context("缺少目录")?)),
             "-h" | "--help" => {
                 println!(
-                    "Better-CUI [api.json|image.png|image.webp|video.mp4|video.mov|video.m4v|video.webm|video.mkv] --import-api new-workflow.json [--catalog object_info.json | --server URL]\nBetter-CUI workflow.json (--api-preview | --prompt-preview) [--render out.png | --probe --hidden]\nBetter-CUI workflow.json --director [--preview clip.mp4 ... [--detect-shots]] [--render out.png | --probe --hidden]\nBetter-CUI --video-trim-probe|--video-crop-probe [--render out.png | --hidden]\nBetter-CUI --box-source-probe [--render out.png | --hidden]\nBetter-CUI --board-search-probe [--render out.png | --hidden]\nBetter-CUI --board-conversion-probe [--render out.png | --hidden]\nBetter-CUI --branch-probe [--render out.png]\nBetter-CUI --inference-probe cpu|cuda|cuda-subgraph|cuda-nested|checkpoint|checkpoint-subgraph|checkpoint-1024 [--reuse-input]\nBetter-CUI --stacked-probe-hidden\nBetter-CUI --legacy-route-probe-hidden\nBetter-CUI --pinch-probe-hidden\nBetter-CUI --hand-probe-hidden\nBetter-CUI --resize-probe [--hidden]\nBetter-CUI --layout-probe-hidden\nBetter-CUI --fanout-probe\nBetter-CUI --unpack-probe\nBetter-CUI --instance-probe-hidden\nBetter-CUI --failure-probe-hidden\nBetter-CUI --lora-list-probe-hidden\nBetter-CUI --trigger-probe-hidden\nBetter-CUI --clipboard-probe [--hidden]\nBetter-CUI --floating-probe [--hidden]\nBetter-CUI --reroute-probe [--hidden]\nBetter-CUI --relink-probe\nBetter-CUI --job-output ID --server URL [--render out.png | --probe-hidden]\nBetter-CUI --batch-grid-probe [--render out.png]\nBetter-CUI --node-library-probe object_info.json [--folders|--blueprints] [--render out.png]\nBetter-CUI --picker-probe object_info.json [--image-filter] [--hidden]\nBetter-CUI --preview-probe-hidden|--preview-probe-visible (Windows metrics)\nBetter-CUI --embedded-probe-hidden media object_info.json [--allow-software-decoder|--execution]\nBetter-CUI --video-probe-hidden clip.mp4 [--full]\nBetter-CUI --probe-dir DIR [--hidden] [--scene FILE_NUMBER root|INDEX [--inspect ID]] [--no-minimap]\nBetter-CUI [workflow.json|image.png|image.webp|video.mp4|video.mov|video.m4v|video.webm|video.mkv] [--server http://127.0.0.1:8188 | --catalog object_info.json] [--render out.png] [--subgraph INDEX [--ports]] [--inspect ID [--storyboard|--audio-timing|--audio-copy|--boxes]] [--tab workflow.json ...] [--preview image.png|clip.mp4|audio.flac [--preview-at ID]] [--mask image.png|--mask-demo] [--smoke|--batch-smoke|--video-smoke|--compare-smoke|--save-smoke|--assist-smoke|--tags-smoke|--board-smoke|--rife-smoke|--loop-smoke|--files-smoke|--color-smoke] [--minimap|--no-minimap] [--viewer [--actual-size]] [--director] [--jobs] [--models | --workflows [--workflow-user ID]] [--probe --hidden] [--missing|--upgrades|--preview-ports|--check-models|--check-branches|--api-preview] [--probe|--queue-probe|--text-probe] [--link-mode spline|linear|straight|hidden] [--stress N [--crossings|--long-crossings] [--stress-json out.json|--hidden]] [--audit DIR] [--check] [--export-api out.json] [--only-output ID ...]"
+                    "Better-CUI [api.json|image.png|image.webp|video.mp4|video.mov|video.m4v|video.webm|video.mkv] --import-api new-workflow.json [--catalog object_info.json | --server URL]\nBetter-CUI workflow.json (--api-preview | --prompt-preview) [--render out.png | --probe --hidden]\nBetter-CUI workflow.json --director [--preview clip.mp4 ... [--detect-shots]] [--render out.png | --probe --hidden]\nBetter-CUI --video-trim-probe|--video-crop-probe [--render out.png | --hidden]\nBetter-CUI --box-source-probe [--render out.png | --hidden]\nBetter-CUI --board-search-probe [--render out.png | --hidden]\nBetter-CUI --board-conversion-probe [--render out.png | --hidden]\nBetter-CUI --branch-probe [--render out.png]\nBetter-CUI --inference-probe cpu|cuda|cuda-subgraph|cuda-nested|checkpoint|checkpoint-subgraph|checkpoint-1024 [--reuse-input]\nBetter-CUI --stacked-probe-hidden\nBetter-CUI --legacy-route-probe-hidden\nBetter-CUI --pinch-probe-hidden\nBetter-CUI --hand-probe-hidden\nBetter-CUI --resize-probe [--hidden]\nBetter-CUI --layout-probe-hidden\nBetter-CUI --fanout-probe\nBetter-CUI --unpack-probe\nBetter-CUI --instance-probe-hidden\nBetter-CUI --failure-probe-hidden\nBetter-CUI --lora-list-probe-hidden\nBetter-CUI --trigger-probe-hidden\nBetter-CUI --clipboard-probe [--hidden]\nBetter-CUI --floating-probe [--hidden]\nBetter-CUI --reroute-probe [--hidden]\nBetter-CUI --relink-probe\nBetter-CUI --history-remove-probe (--render out.png | --hidden)\nBetter-CUI --job-output ID --server URL [--render out.png | --probe-hidden]\nBetter-CUI --batch-grid-probe [--render out.png]\nBetter-CUI --node-library-probe object_info.json [--folders|--blueprints] [--render out.png]\nBetter-CUI --picker-probe object_info.json [--image-filter] [--hidden]\nBetter-CUI --preview-probe-hidden|--preview-probe-visible (Windows metrics)\nBetter-CUI --embedded-probe-hidden media object_info.json [--allow-software-decoder|--execution]\nBetter-CUI --video-probe-hidden clip.mp4 [--full]\nBetter-CUI --probe-dir DIR [--hidden] [--scene FILE_NUMBER root|INDEX [--inspect ID]] [--no-minimap]\nBetter-CUI [workflow.json|image.png|image.webp|video.mp4|video.mov|video.m4v|video.webm|video.mkv] [--server http://127.0.0.1:8188 | --catalog object_info.json] [--render out.png] [--subgraph INDEX [--ports]] [--inspect ID [--storyboard|--audio-timing|--audio-copy|--boxes]] [--tab workflow.json ...] [--preview image.png|clip.mp4|audio.flac [--preview-at ID]] [--mask image.png|--mask-demo] [--smoke|--batch-smoke|--video-smoke|--compare-smoke|--save-smoke|--assist-smoke|--tags-smoke|--board-smoke|--rife-smoke|--loop-smoke|--files-smoke|--color-smoke] [--minimap|--no-minimap] [--viewer [--actual-size]] [--director] [--jobs] [--models | --workflows [--workflow-user ID]] [--probe --hidden] [--missing|--upgrades|--preview-ports|--check-models|--check-branches|--api-preview] [--probe|--queue-probe|--text-probe] [--link-mode spline|linear|straight|hidden] [--stress N [--crossings|--long-crossings] [--stress-json out.json|--hidden]] [--audit DIR] [--check] [--export-api out.json] [--only-output ID ...]"
                 );
                 return Ok(());
             }
@@ -849,7 +892,7 @@ fn main() -> Result<()> {
             "插件测试仅可运行内置图和 18189 隔离服务"
         );
     }
-    ensure!(valid_server(&base), "请输入 http:// 主机地址");
+    ensure!(valid_server(&base), "请输入 http:// 或 https:// 后端地址");
     // 快照可以驱动交互编辑和本地编译，但没有运行服务。
     // 先排除会主动发请求的模式，不能静默回退到默认地址。
     ensure!(
@@ -1581,6 +1624,57 @@ fn main() -> Result<()> {
     native::run(cpu, app, probe)
 }
 
+/// 只统计目录明确标记、当前启用的根输出。插件缺失时不猜输出类型，
+/// 子图定义也不能直接当作运行实例。分支通过不改变整图编译结果。
+#[derive(Default)]
+struct BranchAudit {
+    root_outputs: usize,
+    direct: usize,
+    awaiting_page: usize,
+    files_with_direct: usize,
+    additional_files: usize,
+    skipped_files: usize,
+}
+
+impl BranchAudit {
+    fn check(&mut self, doc: &serde_json::Value, catalog: &serde_json::Value, full: bool) {
+        let Ok(plan) = switches::Plan::read(doc) else {
+            // 开关状态不明时不能退回静态 mode，否则可能把禁用分支算作可运行。
+            self.skipped_files += 1;
+            return;
+        };
+        let before = self.direct;
+        for node in list(&doc["nodes"]) {
+            let class = graph::text(&node["type"]);
+            if catalog[class]["output_node"] != true {
+                continue;
+            }
+            let id = graph::key(&node["id"]);
+            if !prompt::included(class, catalog, plan.mode(node, || id.clone())) {
+                continue;
+            }
+            self.root_outputs += 1;
+            // graph::load 已检查同层 ID 唯一。冒号会被编译器解释成实例路径。
+            if id.is_empty() || id.contains(':') {
+                continue;
+            }
+            let target = std::slice::from_ref(&id);
+            if prompt::compile_outputs(doc, catalog, target).is_ok() {
+                self.direct += 1;
+            } else if prompt::plan_outputs(doc, catalog, target, true)
+                .is_ok_and(|check| !check.pages.is_empty())
+            {
+                // 仅预检图库依赖，不填充候选，也不把待确认分支算作编译成功。
+                self.awaiting_page += 1;
+            }
+        }
+        if self.direct > before {
+            self.files_with_direct += 1;
+            self.additional_files += usize::from(!full);
+        }
+    }
+}
+
 /// 仅遍历用户指定目录的 JSON 文件，结果不包含提示词，也不会执行工作流。
 fn audit_dir(cpu: &mut native::Cpu, dir: &Path, info: Option<&serde_json::Value>) -> Result<()> {
     let mut unknown = std::collections::BTreeSet::new();
@@ -1595,6 +1689,7 @@ fn audit_dir(cpu: &mut native::Cpu, dir: &Path, info: Option<&serde_json::Value>
     let mut saved_drafts = 0;
     let mut port_audit = subgraph::ports::Audit::default();
     let mut model_audit = models::Audit::default();
+    let mut branches = BranchAudit::default();
     let (mut repaired, mut ports) = (0, 0);
     let (mut migrated, mut points) = (0, 0);
     let (mut instances, mut expanded, mut repacked) = (0, 0, 0);
@@ -1612,8 +1707,10 @@ fn audit_dir(cpu: &mut native::Cpu, dir: &Path, info: Option<&serde_json::Value>
             let report = compat::Report::scan(&doc, info);
             model_audit.check(&doc, info)?;
             // 只打印聚合数。即使同时存在多个问题，每个文件也只进一个桶。
-            match prompt::compile(&doc, info) {
-                Ok(_) => ok += 1,
+            let compiled = prompt::compile(&doc, info).map(drop);
+            branches.check(&doc, info, compiled.is_ok());
+            match compiled {
+                Ok(()) => ok += 1,
                 Err(error) if error.is::<prompt::NoOutput>() => {
                     // 只有全部序列化步骤成功、单独缺输出才属于可导出的草稿。
                     // 不写入 API 文件，更不能将目录报告中所有无输出文件都视为通过。
@@ -1721,6 +1818,16 @@ fn audit_dir(cpu: &mut native::Cpu, dir: &Path, info: Option<&serde_json::Value>
     if info.is_some() {
         model_audit.report();
         println!(
+            "branch_audit root_outputs={} direct={} awaiting_page={} files_with_direct={}/{} additional_files={} skipped_files={}",
+            branches.root_outputs,
+            branches.direct,
+            branches.awaiting_page,
+            branches.files_with_direct,
+            count[0],
+            branches.additional_files,
+            branches.skipped_files
+        );
+        println!(
             "api_exportable={}/{} drafts={drafts}",
             ok + drafts,
             count[0]
@@ -1746,5 +1853,35 @@ fn audit_dir(cpu: &mut native::Cpu, dir: &Path, info: Option<&serde_json::Value>
         "PASS files={} graphs={} nodes={} links={}",
         count[0], count[1], count[2], count[3]
     );
+    Ok(())
+}
+
+#[test]
+fn branch_audit_keeps_pending_outputs_separate() -> Result<()> {
+    let mut doc = graph::parse(include_str!("../examples/board-branches.json"))?;
+    let catalog =
+        serde_json::from_str(include_str!("../scripts/compat/board-branch-catalog.json"))?;
+    let mut audit = BranchAudit::default();
+    let original = doc.clone();
+    assert!(prompt::compile(&doc, &catalog).is_err());
+    audit.check(&doc, &catalog, false);
+    assert_eq!(doc, original);
+    assert_eq!(
+        (audit.root_outputs, audit.direct, audit.awaiting_page),
+        (4, 1, 3)
+    );
+    assert_eq!((audit.files_with_direct, audit.additional_files), (1, 1));
+
+    // 禁用图库及两个下游，只留下独立预览。整图通过不应再计入额外覆盖。
+    for node in &mut doc["nodes"].as_array_mut().unwrap()[..3] {
+        node["mode"] = 2.into();
+    }
+    prompt::compile(&doc, &catalog)?;
+    audit.check(&doc, &catalog, true);
+    assert_eq!(
+        (audit.root_outputs, audit.direct, audit.awaiting_page),
+        (5, 2, 3)
+    );
+    assert_eq!((audit.files_with_direct, audit.additional_files), (2, 1));
     Ok(())
 }

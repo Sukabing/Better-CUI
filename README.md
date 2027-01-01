@@ -3,7 +3,7 @@
 > [!WARNING]
 > **开发中，尚未完成（Work in Progress）**
 >
-> 当前公开的是开发版源码，并非稳定发行版。部分第三方节点和浏览器插件尚未完全兼容，HTTPS/WSS、任务历史管理和音视频混流仍在开发或验证中。建议先用工作流副本测试，运行前核对节点参数和输出路径。
+> 当前公开的是开发版源码，并非稳定发行版。部分第三方节点和浏览器插件尚未完全兼容，音视频混流仍在开发或验证中。建议先用工作流副本测试，运行前核对节点参数和输出路径。
 
 用 Rust 实现的 ComfyUI 桌面前端。节点画布、文字、控件、预览解码和光栅化走 CPU。模型加载、采样和出图由你已有的 ComfyUI 服务负责，继续使用原来的显卡配置。
 
@@ -29,7 +29,7 @@ cargo build --release --locked
 在 Windows x64 上播放 4K 视频，推荐用 `.\scripts\build-video.ps1 -FetchNasm` 构建。它校验临时汇编工具并检查 OpenH264 的 CPU 优化。已安装 NASM 时可省略开关。[4K 播放测量与复测](docs/uhd.md)。[4K 循环播放对比](docs/loop-playback.md)记录了无声样片的逐帧结果和隐藏窗口测量方法。
 
 1. 无参数启动会打开 [渐变示例](examples/gradient.json)。离线可查看、编辑和保存画布。
-2. 按原来的方式启动 ComfyUI。默认地址是 `http://127.0.0.1:8188`。如有不同，在「文件 → 后端地址」修改，或用 `--server` 指定。当前仅支持可信 HTTP 和 WS 服务，地址仅本次生效。
+2. 按原来的方式启动 ComfyUI。默认地址是 `http://127.0.0.1:8188`。如有不同，在「文件 → 后端地址」修改，或用 `--server` 指定。支持 HTTP/WS 和 [HTTPS/WSS](docs/backend-history.md)，地址仅本次生效。请只连接可信服务。
 3. 点「连接后端」读取节点目录。按 **Ctrl+Enter** 运行示例，预览节点应显示从深蓝过渡到青色的图像。这个示例不需要模型。
 4. 按 **Ctrl+O** 多选或拖入工作流 JSON、PNG、WebP、MP4、MOV、M4V、WebM 或 MKV。如果只有 API 节点表或媒体内的 `prompt`，请先连接后端或打开[离线节点目录](docs/missing.md)。每份工作流在独立标签中打开。首次编辑第三方工作流建议按 **Ctrl+Shift+S** 另存。打开媒体中的画布后，只将工作流另存为 JSON。
 5. 按 **W** 或点击[工作流库](docs/workflow-library.md)可搜索子目录、收藏工作流并在新标签中打开。多用户模式下先选择用户，同名文件按用户分开。后端画布按 **Ctrl+S** 保存至来源用户目录，**Ctrl+Shift+S** 可另存到本地。
@@ -253,6 +253,7 @@ cargo build --release --locked
 - 切换到「执行队列」查看后端实际调度顺序。历史支持筛选已完成、失败、已取消，按创建时间或执行耗时升降序查看。列表排序不会修改服务器队列。详见[排队和预览顺序](docs/priority.md)。
 - 「停止追加」只停止尚未发出的请求。对已排队的任务，可逐项点「取消」，也可在「执行队列」勾选本页任务后[批量取消](docs/priority.md#批量取消)。该操作仅适用于本窗口仍在跟踪的 ID，需要服务支持按 ID 取消。没有全局中断回退。
 - [单击任务缩略图、「预览」或「文本」](docs/job-gallery.md)可直接查看这次任务的图片、音视频和文本，用左右键跨输出节点切换，按 Esc 返回任务列表。长文本可分页阅读、复制全文或保存。当前画布保持不变。
+- 在「任务 → 管理历史…」勾选已结束的任务，点「删除所选」并核对 ID。「清空全部历史」会影响整个后端，包括其他客户端、其他页及筛选外的任务。两种操作都要再次确认，均不删除输出文件。[操作范围和保护措施](docs/backend-history.md#管理历史)
 - 历史条目点「打开」会在新标签中读回画布和可用的图片、音视频及文本，不触发推理。未附画布时尝试用任务的 API 节点表重建画布。恢复结果没有绑定原路径，Ctrl+S 会要求选择保存位置。后端已清理的输出无法重新下载。
 - 当前接口每页 20 条。旧服务在任务列表返回 404 时改读队列和最近 20 条历史。切换后端需等本窗口任务全部结束。关闭程序不会取消已排队的计算。
 
@@ -336,6 +337,9 @@ cargo run --release -- examples/gradient.json --check --catalog target/object_in
 
 # 只读检查指定目录顶层的 JSON，回读校验使用系统临时目录
 cargo run --release -- --audit "D:\ComfyUI\user\default\workflows"
+
+# 按同一份节点目录分别统计整图、可导出草稿和单个输出分支。不会提交任务
+cargo run --release -- --audit "D:\ComfyUI\user\default\workflows" --check --catalog target/object_info.json
 
 # 用同一个窗口测量目录下所有主图和子图。仅本机显示，需 Windows。每张 7 秒
 .\scripts\profile-workflows.ps1 -WorkflowDir "D:\ComfyUI\user\default\workflows" -Verbose | Sort-Object Fps

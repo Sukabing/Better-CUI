@@ -84,12 +84,7 @@ fn endpoint(base: &str, name: &str) -> Result<String> {
 }
 fn client() -> Agent {
     // 工作流可能含有服务地址或提示词。保存请求不得被重定向到其他服务。
-    Agent::config_builder()
-        .proxy(None)
-        .max_redirects(0)
-        .timeout_global(Some(Duration::from_secs(30)))
-        .build()
-        .into()
+    crate::backend::transport::agent(Duration::from_secs(30))
 }
 fn entries(agent: &Agent, base: &str, profile: &Profile) -> Result<Vec<Entry>> {
     ensure!(crate::valid_server(base), "请先连接后端");

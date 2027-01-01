@@ -1,0 +1,68 @@
+Better-CUI 阶段复测 / 2027-01-01 / Windows x64 / rustc 1.95.0
+ComfyUI 0.45.0 CPU，仅隔离服务使用合成输入。用户工作流只离线检查。
+
+scripts/compat/tls_backend.py
+unknown_ca=rejected client_hello=ok http_requests=0
+wrong_host=rejected client_hello=ok http_requests=0
+trusted_ca=ok prefix=/prefix catalog=ok submitted=1 history=ok gradient=768x512 screenshot=1440x900
+wss=ok client_id=match feature_flags=ok job=match
+观察到同一任务的 execution_start、executing、executed 和 execution_success。
+临时 CA 未安装进系统。未测试需要单点登录、客户端证书或代理认证的服务器。
+
+scripts/compat/history_remove.py
+history_remove ui=ok cancel_clear=ok deleted=2 kept=1 submitted=0
+history_remove submitted=3 removed=2 middle=unchanged png_bytes_unchanged=3 queue=empty
+前一行指 Rust UI 未重新提交。后一行的 3 次提交来自 Python 夹具。
+在独立 ComfyUI 只测试取消全库清空和实际按 ID 删除。全库清空的请求体由回环监听器验证。
+
+Windows metrics 隐藏窗口，2160×1350，NVIDIA GeForce RTX 5060 Laptop GPU 和 Intel UHD Graphics。
+显存统计只覆盖 Better-CUI 进程、取样时刻以及所测场景，不包括桌面合成、模型和其他进程。
+渲染测试期间有并发构建，帧时间不能单独代表空闲状态下的表现。
+
+计量版 SHA256 DEAFDFA688330342B1D37003B7AAFF436877379C2E6E20343F53E8E5F4D4417C
+--probe-dir <本机私有工作流目录> --hidden
+tour files=17 graphs=28
+samples=31318 peak_local_bytes=0 peak_nonlocal_bytes=0
+每个画布约 7 秒，平移、缩放、开启小地图。4 个画布的帧间隔 P95 超过 33.33 ms。
+--history-remove-probe --hidden
+history_confirmation_frames=5175 selected=2 requests=0
+samples=5175 peak_local_bytes=0 peak_nonlocal_bytes=0
+--video-probe-hidden examples/timing.mp4
+samples=3124 peak_local_bytes=0 peak_nonlocal_bytes=0
+
+加入关闭面板后保留回执等保护后的计量版 SHA256 7D0C72526E6B22D4DB5426803F28FE72F39CFC6884C51AC3036ABA7C315885E5
+--history-remove-probe --hidden
+history_confirmation_frames=3155 selected=2 requests=0
+samples=3155 peak_local_bytes=0 peak_nonlocal_bytes=0
+--video-probe-hidden examples/timing.mp4
+decoder=in_process_openh264
+samples=8672 peak_local_bytes=0 peak_nonlocal_bytes=0
+
+停止并发编译后单独复测上述 4 个画布。单个隐藏窗口每次约 7 秒，以下单位为 ms。
+file scope  并发时P95 单独P95 samples peak_local_bytes peak_nonlocal_bytes
+10   root     224.56    5.58    1859                0                   0
+ 9   1        146.15    4.80    1983                0                   0
+ 5   root      35.06    4.31    2306                0                   0
+ 8   0         34.53    6.41    1634                0                   0
+本记录的 9 个窗口合计 59,226 次采样。帧间隔来自隐藏窗口，不能据此推算显示器刷新率。
+
+普通版 SHA256 49B22C0B91FA4928483B51F0C56161F64043CCDE05A3749426B6BFCACC3023D1
+普通版和后一份计量版的历史确认截图 SHA256 均为 50DD8E59866F32F51C8A58250A7F5AA5D22142BB46849E8944F28DD836C03B1C
+--audit examples
+PASS files=80 graphs=91 nodes=471 links=417
+--audit <本机私有工作流目录> --check --catalog <本机离线节点快照>
+branch_audit root_outputs=39 direct=28 awaiting_page=5 files_with_direct=13/17 additional_files=1 skipped_files=0
+api_exportable=13/17 drafts=1
+catalog_audit blocked=3 no_output=1 other_errors=0 incompatible=1 required_types=4 inactive_only_types=11
+compiled=12/17
+PASS files=17 graphs=28 nodes=495 links=541
+两个 13/17 口径不同。可导出计入 1 份无输出草稿，分支覆盖额外计入 1 份整图未通过但部分分支可编译的工作流。
+按这份快照，3 份整图缺少必需节点、1 份存在控件版本不匹配、1 份无输出。没有提交真实工作流。
+
+cargo fmt --all -- --check 通过
+cargo clippy --release --locked --offline --all-targets --all-features -- -D warnings 通过
+cargo build --release --offline --locked 通过
+从 Git 暂存源码检出，不预建 target，构建缓存及可执行文件路径均在源码目录之外。
+cargo test --locked --release --offline --features metrics -- --test-threads=1
+test result: ok. 719 passed; 0 failed; 113 ignored; 0 measured; 0 filtered out
+原来依赖 target 目录的 9 个测试均通过，生成 15 份 JSON 和 8 张 PNG。

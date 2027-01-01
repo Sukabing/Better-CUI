@@ -423,6 +423,12 @@ impl App {
             e.poll_pictures(ctx, Some(&self.base), &self.catalog, true);
         }
     }
+    pub(crate) fn history_sample() -> Result<Self> {
+        let mut app = Self::new(parse(crate::SAMPLE)?, None, String::new());
+        app.jobs.history_sample();
+        Ok(app)
+    }
+
     pub fn enable_queue_probe(&mut self) {
         self.jobs.open = true;
         self.queue_probe = Some(0);
@@ -491,6 +497,7 @@ impl App {
         }
     }
     pub fn verify_probe(&self) -> Result<()> {
+        self.jobs.verify_history_sample()?;
         if let Some(viewer) = &self.jobs.viewer {
             viewer.verify()?;
         }
@@ -1229,6 +1236,7 @@ impl App {
     pub(crate) fn working(&self) -> bool {
         self.busy
             || !self.runs.is_empty()
+            || self.jobs.history_writing()
             || self.node_library.writing()
             || self.blueprint_writing()
     }
@@ -1333,6 +1341,12 @@ impl App {
     /// 临时图库候选只应用于即将编译的副本。工作流元数据随同一副本进入历史，
     /// 原件只在排队成功且未发生并发修改时推进种子。
     fn submit_batch(&mut self, batch: jobs::Batch, first: bool) {
+        // 后端按收到 clear 的时刻清空全部历史。避免本窗口新提交的短任务
+        // 在请求到达之前完成，导致刚生成的记录也被移除。
+        if self.jobs.history_clearing() {
+            self.status = "请等待清空历史的回执再提交任务".into();
+            return;
+        }
         if self.block_offline() {
             return;
         }
@@ -4142,6 +4156,9 @@ impl App {
             viewer.gallery.blit = None;
         }
         let ctx = ui.ctx().clone();
+        if let Some(receipt) = self.jobs.poll_history_write(&ctx) {
+            self.status = receipt;
+        }
         self.batch_grid_fixture(&ctx);
         self.drain_events(&ctx);
         self.alerts.show(&ctx);
@@ -4556,11 +4573,11 @@ impl App {
                 .collapsible(false)
                 .open(&mut open)
                 .show(&ctx, |ui| {
-                    ui.label("运行和上传时会将数据发送到该地址，请使用可信的 HTTP 服务。");
+                    ui.label("运行和上传会发送工作流或素材，请使用可信的 HTTP 或 HTTPS 服务。");
                     ui.add(egui::TextEdit::singleline(&mut server).desired_width(360.));
                     let valid = crate::valid_server(server.trim());
                     if !valid {
-                        ui.label("例如 http://127.0.0.1:8188");
+                        ui.label("例如 http://127.0.0.1:8188 或 https://example.org/comfy");
                     }
                     apply = ui
                         .add_enabled(valid && !self.working(), Button::new("连接并读取节点目录"))
