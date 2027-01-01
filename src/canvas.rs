@@ -1147,6 +1147,17 @@ impl Canvas {
         }
     }
 
+    /// 连线在松手时才写入文档。Esc 仅丢弃当前拖线，保留节点选区、相机和编辑状态。
+    /// 通用 cancel_drag 还会清空选区，不能用于此处。
+    pub(crate) fn cancel_wire(&mut self) -> bool {
+        if matches!(self.drag, Some(Drag::Wire(..))) {
+            self.drag = None;
+            true
+        } else {
+            false
+        }
+    }
+
     /// Esc 优先撤销尚未提交的数值手势，不应退出子图或清空选区。
     pub(crate) fn cancel_number(&mut self) -> bool {
         if matches!(self.drag, Some(Drag::Number { .. } | Drag::Lora(_))) {

@@ -58,6 +58,28 @@ impl AnnexB {
             first: true,
         })
     }
+    /// 只略过完全由非参考普通切片组成的访问单元。0x01 同时要求
+    /// forbidden_zero_bit 和 nal_ref_idc 为零，不能用帧类型 B 代替此判定。
+    /// 多切片逐一验证。任何参数集、SEI、分区、填充或损坏的前缀均走常规解析。
+    fn disposable(mut bytes: &[u8], length: usize) -> bool {
+        if bytes.is_empty() {
+            return false;
+        }
+        while !bytes.is_empty() {
+            let Some((prefix, rest)) = bytes.split_at_checked(length) else {
+                return false;
+            };
+            let size = prefix
+                .iter()
+                .fold(0usize, |s, &v| (s << 8) | usize::from(v));
+            if size < 2 || size > rest.len() || rest[0] != 0x01 {
+                return false;
+            }
+            bytes = &rest[size..];
+        }
+        true
+    }
+
     fn pack(&mut self, frame: &mp4::Mp4Sample) -> Result<&[u8]> {
         let packet = &mut self.bytes;
         let length = self.length;
@@ -167,11 +189,14 @@ impl Movie {
         // 不把解码顺序的 B 帧直接当作显示顺序。
         let (start, anchor) = self.times.seek(seconds);
         let first = anchor as u32 + 1;
+        // 仅优化定位时本来就不展示的部分。目标附近保留一整个 H.264
+        // 重排窗口，让解码器恢复连续的输出顺序。正常从头播放不跳任何包。
+        let skip_before = self.times.packets_before(start.saturating_sub(16));
         let mut index = anchor;
         let mut decoder = Decoder::new()?;
-        let mut present = |frame: DecodedYUV<'_>| -> Result<bool> {
-            let current = index;
-            index += 1;
+        let mut present = |frame: DecodedYUV<'_>, index: &mut usize| -> Result<bool> {
+            let current = *index;
+            *index += 1;
             if current < start {
                 return Ok(true);
             }
@@ -202,14 +227,24 @@ impl Movie {
                 .reader
                 .read_sample(self.id, sample)?
                 .context("视频帧缺失")?;
+            if sample != first
+                && sample as usize <= skip_before
+                && !frame.is_sync
+                && AnnexB::disposable(&frame.bytes, packet.length)
+            {
+                // 此包确定比目标早，且后续图像不能以它为参考。只修正待丢弃的
+                // 帧数，目标及之后的显示时间仍完全由原 MP4 表决定。
+                index += 1;
+                continue;
+            }
             if let Some(frame) = decoder.decode_with_options(packet.pack(&frame)?, opts.clone())?
-                && !present(frame)?
+                && !present(frame, &mut index)?
             {
                 return Ok(());
             }
         }
         for frame in decoder.flush_remaining()? {
-            if !present(frame)? {
+            if !present(frame, &mut index)? {
                 break;
             }
         }

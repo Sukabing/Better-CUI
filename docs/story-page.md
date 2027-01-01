@@ -80,4 +80,16 @@ python -B -s -X utf8 scripts/compat/story_page_test.py
 .\target\test-venv\Scripts\python.exe -B -s -X utf8 scripts/compat/story_page_sampling.py
 ~~~
 
-这次使用固定条件张量，未加载 CLIP。该测试覆盖参数通路，提示词对生成结果的影响和原插件排版仍需单独验证。详见[联机与模型记录](media-playback-test.txt)。
+默认运行保留固定条件张量，未加载 CLIP。两组预览的 15,872 个像素均与手填对照一致，两次换种子都改变了图片。详见[联机与模型记录](media-playback-test.txt)。
+
+### 检查正负提示词是否影响采样
+
+加上 `--clip` 会在上述六项任务后再运行六项 CPU 任务。`--no-wmi` 用于解决 Windows 上机器信息查询卡住的问题。
+
+~~~powershell
+.\target\test-venv\Scripts\python.exe -B -s -X utf8 scripts/compat/story_page_sampling.py --clip --no-wmi
+~~~
+
+[文本编码夹具](../scripts/compat/story_clip_fixture.py)使用隔离 ComfyUI 自带的 SD1 分词器和单层 32 维随机 CLIP，权重在内存中生成。Rust 导出的 13 节点执行图把分镜的正面、负面文本各接入一个原生 `CLIPTextEncode`，再将两路输出接到 KSampler。每次采样检查两个编码器调用的实际输出、U-Net 和 VAE 都在 CPU 上。
+
+2027 年 1 月 1 日复测时，三组 128×64 预览共 24,576 个像素，逐个与独立手填文本和参数的结果相同。固定种子及其余参数，仅将绿色山丘改为海浪与沙滩，24,576 个单通道值中有 5,483 个变化。恢复场景，仅将负面词从 `rain` 改为 `snow`，有 3,803 个变化。这说明两条文本路径都能影响采样。随机权重无法评估语义匹配、画质或原插件版式。

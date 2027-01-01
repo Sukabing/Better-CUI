@@ -1,0 +1,208 @@
+Better-CUI  精确定位、双轨混流和交互复测
+2027-01-01 Windows x64  发行优化，OpenH264 启用 NASM
+普通版 SHA256 FCF756B5C57F10BB779CAEFD977856834ACF30B407396CF42A0B562440226F7C
+metrics SHA256 77968A403E3E4DBB63B4A109753F3B71EF74B23184B40633C73B11237FBD8763
+测试程序 SHA256 1EC1BDF92005DB5D6055508773D93503F37F9BF58DB8A4FABF1625C9823713FA
+
+1. 运行范围
+cargo fmt --all -- --check
+cargo clippy --release --locked --offline --all-features --all-targets -j5 -- -D warnings
+cargo test --release -j5 --features metrics --locked --offline -- --test-threads=1
+
+格式与 Clippy 通过。常规 756 通过，0 失败。122 个条件测试中单独执行 63 个，
+按 Rust 函数名去重，均通过，59 个本轮未运行。复现步骤见 player-controls.md。
+此前扩展设备测试时旧测试程序仍在运行，Windows 链接器无法覆盖，待其结束后已重建。
+4K 双路径长片对照在加入长片声卡测试前跑完，解码与播放代码相同。
+原版交互对照 ComfyUI Frontend 1.58.5。取消节点放置保留选区，取消拖线保留子图层级。
+回归覆盖按住、松开再按及撤销。尚未穷尽所有浏览器扩展和设备。
+test app::link_tests::subgraph_escape_cancels_wire_before_navigation ... ok
+test app::picker::shelf::tests::shelf_cancel_keys_keep_previous_selection ... ok
+
+media_history passed=8 jobs=7 backend=stopped temp=removed
+canvas_live passed=24 jobs=58 backend=stopped temp=removed
+canvas_live passed=5 jobs=15 backend=stopped temp=removed
+canvas_live passed=1 jobs=1 backend=stopped temp=removed
+
+2. 逐帧与 4K 对照
+
+每个起点反复定位到片尾，共 480 个位置、23,280 帧，对照显示时间和像素。
+omitted 统计所有起点的可省略包总数。普通连续播放保留所有包。
+seek_matrix case=pyramid positions=96 frames=4656 omitted=350 pixels=match
+seek_matrix case=flat positions=96 frames=4656 omitted=546 pixels=match
+seek_matrix case=slices positions=96 frames=4656 omitted=252 pixels=match
+seek_matrix case=variable positions=96 frames=4656 omitted=252 pixels=match
+seek_matrix case=plain positions=96 frames=4656 omitted=0 pixels=match
+media_decode_suite passed=8 temporary_files=released
+
+4K 样片 SHA256 3E9D26DE8302EE3C42D35E01D6A25137CF2700787BA01044D4E625E23C53DFFF
+系统软件变换对照 FFmpeg CPU I420。OpenH264 对照其独立顺序解码结果。
+两种解码器之间存在已知舍入差异。并行负载有变化，下列时间只代表单次观测。
+reference=ffmpeg_cpu_i420 openh264_different_pixels=2486
+long_compare required_mf=true frames=1920 pixels=3981312000 changed=0 timestamps=match
+workspace_seek width=1280 backend=in_process_mf_cpu frame=119 elapsed_ms=634 pixels=match
+workspace_seek width=640 backend=in_process_mf_cpu frame=119 elapsed_ms=598 pixels=match
+workspace_seek width=480 backend=in_process_mf_cpu frame=119 elapsed_ms=653 pixels=match
+long_seek frame=1919 playing=false elapsed_ms=558 pixels=match
+long_seek frame=0 playing=false elapsed_ms=104 pixels=match
+long_seek frame=119 playing=false elapsed_ms=592 pixels=match
+long_seek frame=1801 playing=false elapsed_ms=114 pixels=match
+long_seek frame=1799 playing=false elapsed_ms=622 pixels=match
+long_seek frame=1800 playing=false elapsed_ms=137 pixels=match
+long_seek frame=1800 playing=true elapsed_ms=142 pixels=match
+long_seek frame=1801 playing=false elapsed_ms=131 pixels=match
+long_gop frames=1920 references=6 stalled_step=match temporary_file=released
+
+long_compare required_mf=false frames=1920 pixels=3981312000 changed=0 timestamps=match
+workspace_seek width=1280 backend=in_process_openh264 frame=119 elapsed_ms=2926 pixels=match
+workspace_seek width=640 backend=in_process_openh264 frame=119 elapsed_ms=2515 pixels=match
+workspace_seek width=480 backend=in_process_openh264 frame=119 elapsed_ms=2978 pixels=match
+long_seek frame=1919 playing=false elapsed_ms=3143 pixels=match
+long_seek frame=0 playing=false elapsed_ms=122 pixels=match
+long_seek frame=119 playing=false elapsed_ms=3757 pixels=match
+long_seek frame=1801 playing=false elapsed_ms=161 pixels=match
+long_seek frame=1799 playing=false elapsed_ms=3779 pixels=match
+long_seek frame=1800 playing=false elapsed_ms=135 pixels=match
+long_seek frame=1800 playing=true elapsed_ms=148 pixels=match
+long_seek frame=1801 playing=false elapsed_ms=187 pixels=match
+long_gop frames=1920 references=6 stalled_step=match temporary_file=released
+
+停止编译后用同一测试程序和同一文件分别从同步点解码、从目标定位。
+均从头创建解码器并仅缩放目标帧。该计时不含窗口、预读和交互。
+seek_preroll frame=119 full_ms=3125 selective_ms=2434 pixels=match
+seek_preroll frame=1799 full_ms=3150 selective_ms=2475 pixels=match
+seek_preroll frame=1919 full_ms=3137 selective_ms=2403 pixels=match
+
+64 秒隐藏窗口连续播放。合成片无声，2,160 × 1,350 窗口持续重绘。
+mf_cpu_frames=1920 feed_ms=2470.74 convert_ms=5385.79
+video_complete=true display=3840x2160 preview=1920x1080 tail=match skipped=0
+decoder=in_process_mf_cpu
+video_first_ms=81.0 max_gap_ms=36.1 gaps_over_1_5_frames=0 max_loop_gap_ms=0.0
+media_frames=1920 loops=0 duration=64.000s muted=true
+video_buffering_ms=0.0 max_expired_ms=0.0
+probe: 67032 frames in 64.10s size=2160x1350 fps=1045.8 p50_ms=0.80 p95_ms=1.87 p99_ms=2.42
+samples=67032 peak_local_bytes=0 peak_nonlocal_bytes=0
+
+3. 混流与默认设备
+
+本地 FFmpeg 混流保留原声与视频，验证短音频补零和长音频裁切。四次 FFprobe、
+一次 FFmpeg 共有 155 个独立有效采样，missing 均为 0，本地和非本地峰值均为 0 B。
+下面 local_mux 后的五项 samples 来自单独的切轨测试，三次短片声卡测试各有独立汇总。
+local_mux video=packet_match alternate=packet_match default=new pad=ok trim=ok refused=3 sources=unchanged
+samples=78 peak_local_bytes=0 peak_nonlocal_bytes=0
+samples=78 peak_local_bytes=0 peak_nonlocal_bytes=0
+samples=66 peak_local_bytes=0 peak_nonlocal_bytes=0
+samples=86 peak_local_bytes=0 peak_nonlocal_bytes=0
+samples=25 peak_local_bytes=0 peak_nonlocal_bytes=0
+track_menu=ok default=first+second native=440/880 external=440/880 delay_ms=500 tail_ms=1000
+device_phase track=2 speed=1 rate=48000 readings=24 media_ms=252.00 consumed_ms=252.00 wall_ms=260.01 max_video_late_ms=0.00
+device_phase track=2 speed=1 rate=48000 readings=12 media_ms=152.00 consumed_ms=152.00 wall_ms=335.32 max_video_late_ms=0.00
+device_phase track=1 speed=1 rate=48000 readings=12 media_ms=152.00 consumed_ms=152.00 wall_ms=336.09 max_video_late_ms=0.00
+device_phase track=1 speed=0.5 rate=48000 readings=27 media_ms=151.00 consumed_ms=302.00 wall_ms=488.77 max_video_late_ms=0.00
+device_phase track=1 speed=2 rate=48000 readings=10 media_ms=264.00 consumed_ms=132.00 wall_ms=305.42 max_video_late_ms=0.00
+samples=494 peak_local_bytes=0 peak_nonlocal_bytes=0
+device_clock callbacks=133 max_cpal_lead_us=22000 gain=0 silent=true pause=ok seek=ok switched=ok released=true
+samples=483 peak_local_bytes=0 peak_nonlocal_bytes=0
+device_clock callbacks=133 max_cpal_lead_us=22000 gain=0 silent=true pause=ok seek=ok switched=ok released=true
+samples=483 peak_local_bytes=0 peak_nonlocal_bytes=0
+device_clock callbacks=133 max_cpal_lead_us=22000 gain=0 silent=true pause=ok seek=ok switched=ok released=true
+
+短片从暂停位置手动跳转，不以播放次数推断帧完整性。下面另用 62.5 秒成片验证
+连续播放。两轨分别检查脉冲位置，第一轨经播放器和声卡回调全片交付。
+mux_sync frames=1500 fps=24 flashes=14 reference=13 max_error_samples=0,0 rate=48000 packets=match
+video_complete=true display=160x96 preview=160x96 tail=match skipped=0
+samples=25078 peak_local_bytes=0 peak_nonlocal_bytes=0
+device_mux track=1 gain=0 silent=true rate=48000 callbacks=6249 readings=6246 consumed=3000000 error_ms=0.0000 wall_ms=62780.62 max_cpal_lead_us=22000 frames=1500 skipped=0 flashes=14/14 max_gap_ms=52.38 max_start_offset_ms=8.67 max_video_late_ms=0.00 tail=match released=true
+
+设备以零增益运行。实际交付前再次清零。时钟以 CPAL 已接收的采样帧计，
+max_cpal_lead_us 由设备时间戳估算。没有测物理扬声器延迟、显示器延迟或听感。
+WDDM 数值覆盖所测进程和采样时刻，不含模型进程、桌面合成或采样间隙。
+
+4. 工作流
+PASS files=81 graphs=92 nodes=474 links=417
+branch_audit root_outputs=17 direct=17 awaiting_page=0 files_with_direct=5/5 additional_files=0 skipped_files=0
+api_exportable=5/5 drafts=0
+PASS files=5 graphs=9 nodes=123 links=148
+tour files=5 graphs=9
+samples=20780 peak_local_bytes=0 peak_nonlocal_bytes=0
+普通版同时打开五份兼容副本并离屏渲染。根输出可导出只反映图编译能力。
+四个未加载的类只出现在非活动节点上。快照不保证权重、输入素材与运行环境齐全。
+
+最初的节点目录对 17 份原图直接编译 12 份。扩充快照后可直接编译 13 份，另 4 份
+可通过兼容副本编译。原件不变。10 项本机条件测试覆盖控件、时间线和布局。
+第一次运行漏传时间线目录，补传后 10 项重新跑完。下列目录仅作本机检查。
+local_lora_completion files=17 loaders=12 original_rows=66 unchanged=true undo=match submitted=0
+local_files=17 filtered_forms=5 unchanged=true submitted=0
+favorite_audit files=17 graphs=28 added=28 nested=11 undo=match untouched=true submitted=0
+group_audit files=17 graphs=28 nodes=495 slots=1156 queries_per_graph=3 matching_groups=243 unchanged=true submitted=0
+standard_timing_private single=false cues=5 samplers=9 frames=1500 compiled=true submitted=0
+standard_timing_private single=true cues=5 samplers=2 frames=300 compiled=true submitted=0
+fold_layout_local nodes=32 max_delta=0
+port_layout_rust catalog=true nodes=60 ports=312 positions=match
+port_layout_local_text nodes=56 blocks=61 saved_widget_ports=88 offline_and_catalog=match_rows
+
+额外两项只读检查使用没有用户插件的隔离 CPU 服务。缺失声明导致 17 份原图
+都无法整图编译，每份都能跳到出错节点。仅测试诊断行为和分支枚举。
+running app::execution::failure_tests::failure_local_workflows
+failure_local files=17 full=0 located=17 no_output=0 submitted=0
+running app::partial_tests::partial_local_audit
+partial_local files=17 full=0 root_outputs=20 compilable=0 additional_files=0 preview_copy=0 submitted=0
+canvas_live passed=2 jobs=0 backend=stopped temp=removed
+
+5. 模型和图执行
+
+以下结果均来自隔离后端。测试程序、合成图与输入规模见 segments.md、
+mmaudio-real.md、story-page.md、board-real.md 和 recovery-live.md。
+H3 仅覆盖单层随机权重模型接口和原循环包装器，不含生产权重、导演、文本编码器和 VAE。
+H3 tiny OK  cpu fp32  params=1225152  video=(1, 24, 2, 4, 4)  audio=(1, 32, 2, 8)
+h3_loop_tiny cpu fp32 random_weights=true views=1,2 dit_calls=3 video=12->22->12 audio=65->121->65 anchors=20,37 wrapped=match mix=match director=false
+
+MMAudio 第一次运行从慢盘读取权重时主动中止。正式复测使用临时盘的同一套权重。
+保留兼容副本拓扑，替换原片、时间线、步数、种子和输出名。两个时段均有非零信号。
+mmaudio_real plugin=841b307 precision=fp16 queued=1
+mmaudio_workflow exported=11 roots=5 history=5 vhs=320x480 mux=128x128 frames=50 aac=44100
+mmaudio_real calls=2 steps=2 frames=50 rate=44100 samples=88200 non_silent=2 preview=verified
+
+分镜使用合成风景文字、随机单层 CLIP 和小网络，检查提示词到图片的接线。
+未复现原插件版式。每项 changed_channels 是与基准图比较的单通道数。
+required_missing=0 {}
+missing=0 {}
+compiled=10 · no submission
+required_missing=0 {}
+missing=0 {}
+compiled=10 · no submission
+required_missing=0 {}
+missing=0 {}
+compiled=13 · no submission
+required_missing=0 {}
+missing=0 {}
+compiled=13 · no submission
+required_missing=0 {}
+missing=0 {}
+compiled=13 · no submission
+story_sampling values=(128, 64, 7, 3, 2.5) rgb_pixels=8192 changed=0 seed_control=different sha256=0d400274ce46eee58671ac3033cd4749dff8f0700356de9d54b0987c18aaa15a
+story_sampling values=(96, 80, 0, 4, 4.5) rgb_pixels=7680 changed=0 seed_control=different sha256=968061a94110ee8c365e4f7ad4e84b94b59bb4611b407c73b65e9e4ec5308eb0
+story_sampling jobs=6 cpu unet=ok vae=ok prompt_report_negative=ok clip=false pretrained=false
+story_clip case=base rgb_pixels=8192 literal=match changed_channels=0 sha256=74a149c037c4389dc26c71fedd1c372499892ecd74fe5e07feef6062b762b282
+story_clip case=positive rgb_pixels=8192 literal=match changed_channels=5483 sha256=8980a38d2456b7658eb5127af91aeadb0b84f2d9c65b1c9b2c8169b20b3d6fb0
+story_clip case=negative rgb_pixels=8192 literal=match changed_channels=3803 sha256=e266f6fa906bff28e55101a90748cf8ac8f970e9cc12bec8ce01d7c257141356
+story_clip jobs=6 cpu clip_forwards=12 positive=different negative=different pretrained=false
+
+图库只验证脱敏的预览分支。关闭的 LoRA 被跳过，图库项替换为固定风景。
+使用本地 Anima、Qwen 0.6B 和 VAE。beta 是对照实验，beta57 为副本实际选择。
+未验证原图库检索、后续放大、保存或通知。摘要仅用于记录本机结果。
+beta57 cases=14 core=match different_from_beta=9 existing=preserved
+board_real branch=12 gallery=fixed loras=off source_images=0
+board_real original=beta57 scheduler=beta prompt=landscape api=10 side=256 steps=3 batch=1
+board_real queued=1 preview=1 size=256x256 non_uniform=true rgb_sha256=8d0cb09515c237c4f361a4da555444bbe7b04c75196de9846060837cb1fd4b3d
+board_real branch=12 gallery=fixed loras=off source_images=0
+board_real original=beta57 scheduler=beta57 prompt=landscape api=10 side=256 steps=3 batch=1
+board_real queued=1 preview=1 size=256x256 non_uniform=true rgb_sha256=7df6bb3370316bd6c9b6f95c518b2f602f08a6f424f81de12dda47cb60c03184
+
+文本开关使用两条空输入的本机兼容副本整图，空字符串已从任务历史核验。
+前三个任务使用仓库合成案例。三个拒绝用例没有入队。
+CPU ComfyUI 0.45.0
+switch-2 nodes=4 exact_text=1 source_unchanged=1 overwrite_blocked=1
+switch-1 nodes=4 exact_text=1 source_unchanged=1 overwrite_blocked=1
+gallery nodes=2 exact_text=1 source_unchanged=1 overwrite_blocked=1
+recovery_live executed=3 blocked=3 external_gallery=0
+empty_switch nodes=4 output=empty source_unchanged=1

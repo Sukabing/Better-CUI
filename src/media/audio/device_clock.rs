@@ -1,0 +1,353 @@
+//! 仅在显式启用的 Windows 设备测试中连接默认声卡。走真实 AAC、变速和增益路径，
+//! 但始终检查并覆写输出为设备格式的静音值。不改变系统音量，不采集麦克风或回放。
+use super::*;
+use crate::{
+    media::{self, Speed},
+    metrics::Meter,
+};
+use anyhow::ensure;
+use std::{cell::RefCell, path::PathBuf, thread, time::Instant};
+
+thread_local! {
+    // 并行测试不能误接收别的播放器的设备回调。只有创建流的测试线程设置此值。
+    static ACTIVE: RefCell<Option<Arc<Audit>>> = const { RefCell::new(None) };
+}
+
+pub(super) fn observer() -> Option<Arc<Audit>> {
+    ACTIVE.with(|slot| slot.borrow().clone())
+}
+
+#[derive(Default)]
+pub(super) struct Audit {
+    calls: AtomicU64,
+    nonzero: AtomicBool,
+    pub(super) failed: AtomicBool,
+    lead_us: AtomicU64,
+}
+
+impl Audit {
+    /// 在 CPAL 回调中不分配内存、不加锁、不打印。即使软件增益出现回归也必须静音交付。
+    pub(super) fn check<T: SizedSample>(&self, buf: &mut [T], info: &cpal::OutputCallbackInfo) {
+        if buf.iter().any(|&v| v != T::EQUILIBRIUM) {
+            self.nonzero.store(true, Ordering::Release);
+        }
+        buf.fill(T::EQUILIBRIUM);
+        let stamp = info.timestamp();
+        if let Some(lead) = stamp.playback.duration_since(&stamp.callback) {
+            self.lead_us
+                .fetch_max(lead.as_micros() as u64, Ordering::Relaxed);
+        }
+        self.calls.fetch_add(1, Ordering::Relaxed);
+    }
+
+    fn verify(&self) -> Result<()> {
+        ensure!(!self.failed.load(Ordering::Acquire), "CPAL 设备报错");
+        ensure!(
+            !self.nonzero.load(Ordering::Acquire),
+            "零增益产生了非静音输出"
+        );
+        Ok(())
+    }
+}
+
+/// 只观察一段连续播放，不跨越定位、暂停或切轨。异步设备线程可能恰好在 update
+/// 期间提交新块，所以用前后两次已提交帧数夹住播放器时钟，不用墙钟代替设备。
+fn advance(
+    player: &mut Player,
+    ctx: &egui::Context,
+    meter: &mut Meter,
+    audit: &Audit,
+    speed: Speed,
+    delta: f64,
+) -> Result<()> {
+    let origin = player.position();
+    let deadline = Instant::now() + Duration::from_secs(8);
+    let mut readings = 0;
+    let mut previous = origin;
+    let mut max_late = 0.0_f64;
+    let started = Instant::now();
+    loop {
+        ensure!(Instant::now() < deadline, "等待音频回调超时");
+        ensure!(player.playing && !player.muted && player.volume == 0 && player.speed == speed);
+        let before = player.audio.as_ref().map_or(0., |sink| sink.elapsed().0);
+        player.update(ctx);
+        meter.sample()?;
+        audit.verify()?;
+        ensure!(player.error.is_empty(), "{}", player.error);
+        if !player.waiting {
+            let sink = player.audio.as_ref().context("设备未启动或提前结束")?;
+            let (after, ended) = sink.elapsed();
+            ensure!(!ended && sink.volume.load(Ordering::Relaxed) == 0 && sink._pipe.is_none());
+            let at = player.position();
+            ensure!(at >= previous && player.origin == origin);
+            let output = (at - origin) / speed.factor();
+            ensure!(
+                before <= output + 1e-9 && output <= after + 1e-9,
+                "媒体时钟未跟随已交付样本"
+            );
+            if at > previous {
+                readings += 1;
+            }
+            previous = at;
+            let index = player.frame_index().context("缺少画面时间表")?;
+            let end = player
+                .source
+                .frame_starts
+                .get(index + 1)
+                .copied()
+                .unwrap_or(player.info.seconds);
+            max_late = max_late.max(at - end);
+            if at - origin >= delta {
+                ensure!(readings > 0 && audit.calls.load(Ordering::Relaxed) > 0);
+                // 此处的差值仅反映已交给界面的帧和已提交的音频，不是显示器或扬声器延迟。
+                println!(
+                    "device_phase track={} speed={} rate={} readings={readings} media_ms={:.2} consumed_ms={:.2} wall_ms={:.2} max_video_late_ms={:.2}",
+                    player.track + 1,
+                    speed.factor(),
+                    sink.rate,
+                    (at - origin) * 1000.,
+                    output * 1000.,
+                    started.elapsed().as_secs_f64() * 1000.,
+                    max_late * 1000.
+                );
+                return Ok(());
+            }
+        }
+        thread::sleep(Duration::from_millis(2));
+    }
+}
+
+/// 观察者仅在创建播放器的线程生效。提前失败时也要在退栈中解除绑定。
+struct Reset;
+impl Drop for Reset {
+    fn drop(&mut self) {
+        ACTIVE.with(|slot| {
+            slot.take();
+        });
+    }
+}
+
+fn observe() -> (Arc<Audit>, Reset) {
+    let audit = Arc::new(Audit::default());
+    ACTIVE.with(|slot| assert!(slot.replace(Some(audit.clone())).is_none()));
+    (audit, Reset)
+}
+
+#[test]
+#[ignore = "显式提供 BETTER_CUI_DEVICE_CLOCK=1 及 BETTER_CUI_DEVICE_DUAL 双轨样例，需要默认声卡"]
+fn silent_device_transport() -> Result<()> {
+    ensure!(std::env::var("BETTER_CUI_DEVICE_CLOCK").as_deref() == Ok("1"));
+    let path = PathBuf::from(std::env::var_os("BETTER_CUI_DEVICE_DUAL").context("缺少双轨测试片")?);
+    ensure!(media::internal_only() && path.ends_with("second-default.mp4"));
+    let mut meter = Meter::new()?;
+    let (_, source) = media::local(&path)?;
+    let info = source.media.context("缺少视频")?;
+    ensure!(
+        info.size == [160, 96]
+            && info.seconds == 2.
+            && info.tracks.count == 2
+            && info.tracks.default == 1
+            && source.frame_starts.len() == 48
+    );
+    let (audit, _reset) = observe();
+    let ctx = egui::Context::default();
+    let (mut p, tail) = Player::measure_once(Arc::new(source))?;
+    p.set_volume(0);
+    p.set_muted(false);
+    assert_eq!(p.track, 1);
+    advance(&mut p, &ctx, &mut meter, &audit, Speed::Normal, 0.25)?;
+    p.toggle();
+    let frozen = p.position();
+    let frame = p.frame.clone().context("缺少暂停画面")?;
+    thread::sleep(Duration::from_millis(120));
+    p.update(&ctx);
+    assert!(p.audio.is_none() && p.clock.is_none() && p.position() == frozen);
+    assert!(Arc::ptr_eq(&frame, p.frame.as_ref().unwrap()));
+
+    p.seek(0.5);
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while p.waiting {
+        p.update(&ctx);
+        meter.sample()?;
+        ensure!(
+            p.error.is_empty() && Instant::now() < deadline,
+            "暂停定位失败"
+        );
+        thread::sleep(Duration::from_millis(2));
+    }
+    assert_eq!((p.position(), p.frame_index()), (0.5, Some(12)));
+    assert!(!p.playing && p.audio.is_none());
+    p.toggle();
+    advance(&mut p, &ctx, &mut meter, &audit, Speed::Normal, 0.15)?;
+    let pos = p.position();
+    p.select_track(0);
+    assert_eq!((p.track, p.position()), (0, pos));
+    assert!(p.audio.is_none() && p.clock.is_none() && p.playing);
+    advance(&mut p, &ctx, &mut meter, &audit, Speed::Normal, 0.15)?;
+    p.set_speed(Speed::Half);
+    advance(&mut p, &ctx, &mut meter, &audit, Speed::Half, 0.15)?;
+    p.set_speed(Speed::Double);
+    advance(&mut p, &ctx, &mut meter, &audit, Speed::Double, 0.25)?;
+
+    // 应按第二段连续流的末尾自行停止，不能靠错误后退回静音或用户手动暂停结束。
+    let deadline = Instant::now() + Duration::from_secs(8);
+    while p.playing {
+        p.update(&ctx);
+        meter.sample()?;
+        ensure!(!p.muted && p.volume == 0 && p.error.is_empty() && Instant::now() < deadline);
+        thread::sleep(Duration::from_millis(2));
+    }
+    p.verify_tail(&tail)?;
+    assert!(p.audio.is_none() && p.decoder.is_none() && p.clock.is_none());
+    audit.verify()?;
+    meter.report()?;
+    println!(
+        "device_clock callbacks={} max_cpal_lead_us={} gain=0 silent=true pause=ok seek=ok switched=ok released=true",
+        audit.calls.load(Ordering::Relaxed),
+        audit.lead_us.load(Ordering::Relaxed)
+    );
+    Ok(())
+}
+
+/// 使用 mux_sync.py 的第一轨完整播放。音画时间表与闪烁位置分别复核，
+/// 非闪烁帧的重复黑色不能单独当作无丢帧的证据，因此还核对每次交付的帧号。
+#[test]
+#[ignore = "需要默认声卡、BETTER_CUI_DEVICE_CLOCK=1 及 BETTER_CUI_DEVICE_MUX 长片"]
+fn silent_device_mux() -> Result<()> {
+    const FRAMES: usize = 1500;
+    const SECONDS: f64 = 62.5;
+    const FLASH: [usize; 14] = [
+        1, 119, 240, 361, 480, 599, 720, 841, 959, 1080, 1201, 1319, 1440, 1499,
+    ];
+    ensure!(std::env::var("BETTER_CUI_DEVICE_CLOCK").as_deref() == Ok("1"));
+    let path = PathBuf::from(
+        std::env::var_os("BETTER_CUI_DEVICE_MUX").context("需要 mux_sync.py 的成片")?,
+    );
+    ensure!(media::internal_only() && path.ends_with("result.mp4"));
+    let mut meter = Meter::new()?;
+    let (_, source) = media::local(&path)?;
+    let info = source.media.context("缺少视频")?;
+    ensure!(
+        info.size == [160, 96]
+            && info.seconds == SECONDS
+            && info.tracks.count == 2
+            && info.tracks.default == 0
+            && source.frame_starts.len() == FRAMES
+            && source
+                .frame_starts
+                .iter()
+                .enumerate()
+                .all(|(i, &t)| (t - i as f64 / 24.).abs() < 1e-9),
+        "测试片的画面或轨道元数据不符"
+    );
+    let (audit, _reset) = observe();
+    let ctx = egui::Context::default();
+    let (mut p, tail) = Player::measure_once(Arc::new(source))?;
+    p.set_volume(0);
+    p.set_muted(false);
+    let started = Instant::now();
+    let deadline = started + Duration::from_secs(120);
+    let mut last_update = started;
+    let mut previous = 0.;
+    let mut readings = 0;
+    let mut flashes = 0;
+    let mut next_frame = 0;
+    let mut skipped = 0;
+    let mut max_late = 0.0_f64;
+    let mut max_start = 0.0_f64;
+    let mut max_gap = Duration::ZERO;
+    // 只保留只读计数器引用，不持有设备。片尾 Player 主动销毁 Sink 后仍可核对总交付量。
+    let mut clock: Option<Arc<AtomicU64>> = None;
+    let mut rate = 0;
+    while p.playing {
+        ensure!(Instant::now() < deadline, "完整播放超时");
+        let delivered = p.frames;
+        let before = p.audio.as_ref().map_or(0., |sink| sink.elapsed().0);
+        p.update(&ctx);
+        meter.sample()?;
+        audit.verify()?;
+        ensure!(p.error.is_empty(), "{}", p.error);
+        ensure!(p.track == 0 && p.speed == Speed::Normal && !p.muted && p.volume == 0);
+        if !p.waiting {
+            let at = p.position();
+            if let Some(sink) = &p.audio {
+                ensure!(sink.volume.load(Ordering::Relaxed) == 0 && sink._pipe.is_none());
+                let counter = clock.get_or_insert_with(|| sink.clock.clone());
+                ensure!(
+                    Arc::ptr_eq(counter, &sink.clock),
+                    "连续播放期间重新打开了声卡"
+                );
+                rate = sink.rate;
+                let after = sink.elapsed().0;
+                ensure!(
+                    p.origin == 0. && before <= at + 1e-9 && at <= after + 1e-9,
+                    "未跟随交付样本时钟"
+                );
+                if at > previous {
+                    readings += 1;
+                }
+            } else {
+                // 采样率换算可能留下极短尾差。只有最后 1 ms 可由墙钟补齐。
+                ensure!(at >= SECONDS - 0.001, "声卡提前停止");
+            }
+            ensure!(at >= previous && at <= SECONDS);
+            previous = at;
+            if p.frames != delivered {
+                let index = p.frame_index().context("缺少画面序号")?;
+                ensure!(index >= next_frame && index < FRAMES, "画面序号重复或逆序");
+                skipped += index - next_frame;
+                next_frame = index + 1;
+                let image = p.frame.as_ref().context("缺少画面像素")?;
+                let white = image[(80, 48)].r() > 128;
+                ensure!(white == FLASH.contains(&index), "第 {index} 帧闪烁标志不符");
+                flashes += usize::from(white);
+                // 统计每张新画面首次出现时已过的媒体时间，另统计画面过期仍未替换的时长。
+                // 两者均按设备已提交帧计时，不包含物理显示和声学传播延迟。
+                let offset = at - p.source.frame_starts[index];
+                ensure!(offset >= -1e-9, "提前交付了未来画面");
+                max_start = max_start.max(offset);
+                let now = Instant::now();
+                if delivered > 0 {
+                    max_gap = max_gap.max(now - last_update);
+                }
+                last_update = now;
+            }
+            let end = p
+                .source
+                .frame_starts
+                .get(next_frame)
+                .copied()
+                .unwrap_or(SECONDS);
+            max_late = max_late.max(at - end);
+        }
+        thread::sleep(Duration::from_millis(2));
+    }
+    p.verify_tail(&tail)?;
+    ensure!(p.audio.is_none() && p.decoder.is_none() && p.clock.is_none() && next_frame == FRAMES);
+    ensure!(p.frames + skipped == FRAMES && readings > 0 && rate > 0);
+    ensure!(
+        audit.calls.load(Ordering::Relaxed) > 0,
+        "没有观察到静音回调"
+    );
+    let consumed = clock.context("未取得真实声卡时钟")?.load(Ordering::Relaxed);
+    let error = consumed as f64 / f64::from(rate) - SECONDS;
+    audit.verify()?;
+    meter.report()?;
+    println!(
+        "device_mux track=1 gain=0 silent=true rate={rate} callbacks={} readings={readings} consumed={consumed} error_ms={:.4} wall_ms={:.2} max_cpal_lead_us={} frames={} skipped={skipped} flashes={flashes}/14 max_gap_ms={:.2} max_start_offset_ms={:.2} max_video_late_ms={:.2} tail=match released=true",
+        audit.calls.load(Ordering::Relaxed),
+        error * 1000.,
+        started.elapsed().as_secs_f64() * 1000.,
+        audit.lead_us.load(Ordering::Relaxed),
+        p.frames,
+        max_gap.as_secs_f64() * 1000.,
+        max_start * 1000.,
+        max_late * 1000.
+    );
+    ensure!(
+        error.abs() <= 0.001,
+        "实际交付的音频长度与成片相差超过 1 ms"
+    );
+    ensure!(flashes == FLASH.len(), "有闪烁标记未交付");
+    Ok(())
+}

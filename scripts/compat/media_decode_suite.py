@@ -74,6 +74,10 @@ def check_output(name, text, mf):
                "long_gop frames=1920 references=6 stalled_step=match temporary_file=released")
         if mf:
             expect(text, "reference=ffmpeg_cpu_i420")
+        workspaces = re.findall(r"workspace_seek width=(\d+) backend=(\w+) frame=119 elapsed_ms=\d+ pixels=match", text)
+        backend = "in_process_mf_cpu" if mf else "in_process_openh264"
+        require(workspaces == [(w, backend) for w in ("1280", "640", "480")],
+                f"编辑器、时间线或悬停预览的解码器或画面不符 {workspaces}")
         seeks = re.findall(r"long_seek frame=(\d+) playing=(\w+) elapsed_ms=\d+ pixels=match", text)
         expected = [(str(i), "false") for i in (1919, 0, 119, 1801, 1799, 1800)]
         require(seeks == expected + [("1800", "true"), ("1801", "false")],

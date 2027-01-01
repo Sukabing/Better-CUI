@@ -134,7 +134,17 @@ def check_jobs(name, before, after):
             raise RuntimeError(f"{name} 批次历史图片数不符")
 
 
-def exercise(root, exe, tests, verify):
+# 本机图只供两个只读检查使用。普通套件会实际提交仓库样例，禁止把用户目录
+# 注入普通用例，避免误把图中保存的路径、提示词或输出写入隔离后端。
+READ_ONLY = {"failure_local_workflows": "failure_local", "partial_local_audit": "partial_local"}
+
+
+def workflow_count(folder):
+    # 与 Rust 的非递归、忽略扩展名大小写的枚举一致。
+    return sum(p.is_file() and p.suffix.lower() == ".json" for p in folder.iterdir())
+
+
+def exercise(root, exe, tests, verify, workflows=None):
     records = history(verify)
     if records:
         raise RuntimeError("临时后端初始历史非空")
@@ -142,6 +152,10 @@ def exercise(root, exe, tests, verify):
         verify()
         print("running", case, flush=True)
         env = {**os.environ, "BETTER_CUI_TEST_SERVER": URL}
+        if workflows:
+            if name not in READ_ONLY:
+                raise RuntimeError("本机目录只能用于只读审核")
+            env["BETTER_CUI_TEXT_WORKFLOWS"] = str(workflows)
         if name == ORDER:
             # 对仓库的四份画布比对字段和执行图，避免只检查节点声明。
             env["BETTER_CUI_TEXT_WORKFLOWS"] = str(root / "examples")
@@ -151,6 +165,15 @@ def exercise(root, exe, tests, verify):
                                 cwd=root, env=env,
                                 stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                                 timeout=180, encoding="utf8", errors="replace")
+        if workflows:
+            # 仅打印汇总数字。保留源目录的私密性，即使解析错误也不回显原始诊断。
+            marker = f"{READ_ONLY[name]} files={workflow_count(workflows)} "
+            line = next((s for s in result.stdout.splitlines() if marker in s), "")
+            if (result.returncode or "test result: ok. 1 passed;" not in result.stdout
+                    or not line.endswith(" submitted=0") or history(verify)):
+                raise RuntimeError(f"{name} 只读检查未完成或出现意外提交")
+            print(marker + line.split(marker, 1)[1], flush=True)
+            continue
         print(result.stdout, flush=True)
         result.check_returncode()
         if "test result: ok. 1 passed; 0 failed; 0 ignored;" not in result.stdout or CASES[name][1] not in result.stdout:
@@ -169,6 +192,8 @@ def main():
     parser.add_argument("--test-exe", type=Path, required=True, help="已编译的 Rust 单元测试程序")
     parser.add_argument("--no-wmi", action="store_true", help="Windows 上禁用可能阻塞的 Python WMI 查询")
     selection = parser.add_mutually_exclusive_group()
+    selection.add_argument("--audit-workflows", type=Path,
+                           help="只读检查本机 JSON 工作流的报错定位和分支编译，不提交任务")
     selection.add_argument("--extended", action="store_true", help="只运行扩展条件测试")
     selection.add_argument("--only", action="append", choices=CASES, help="仅运行指定测试，可重复")
     parser.add_argument("--temp-root", type=Path, help="指定已存在的临时目录父路径")
@@ -179,6 +204,9 @@ def main():
         parser.error("需要不含额外模型路径配置的 target/comfy-test")
     if os.name == "nt" and args.no_wmi:
         sys.modules["_wmi"] = None
+    workflows = args.audit_workflows.resolve(strict=True) if args.audit_workflows else None
+    if workflows and (not workflows.is_dir() or not workflow_count(workflows)):
+        parser.error("工作流目录内需要至少一个 JSON 文件")
     isolated.PORT, isolated.URL = PORT, URL
     with TemporaryDirectory(prefix="better-cui-canvas-", dir=args.temp_root) as temp:
         root = Path(temp).resolve()
@@ -200,7 +228,8 @@ def main():
         listing = subprocess.check_output([exe, "--ignored", "--list"], cwd=root, timeout=20,
                                           encoding="utf8").splitlines()
         tests = {}
-        for name in dict.fromkeys(args.only or (EXTENDED if args.extended else DEFAULT)):
+        selected = READ_ONLY if workflows else (args.only or (EXTENDED if args.extended else DEFAULT))
+        for name in dict.fromkeys(selected):
             matches = [line.removesuffix(": test") for line in listing
                        if line.startswith("app::") and line.endswith(f"::{name}: test")]
             if len(matches) != 1:
@@ -208,7 +237,7 @@ def main():
             tests[name] = matches[0]
         fixture = stage_extra if tests.keys() & EXTENDED.keys() else None
         with isolated.backend(root, args.no_wmi, canvas_fixture=fixture) as (_, verify):
-            count = exercise(root, exe, tests, verify)
+            count = exercise(root, exe, tests, verify, workflows)
     print(f"canvas_live passed={len(tests)} jobs={count} backend=stopped temp=removed", flush=True)
 
 

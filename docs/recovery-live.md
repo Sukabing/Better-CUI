@@ -4,7 +4,7 @@
 
 ## 文本和图库副本
 
-[测试脚本](../scripts/compat/recovery_live.py)只处理两个固定的仓库样例。需要已有的 Windows 测试环境、可执行文件和项目测试目录中的 `better_cui_fixture`、`better_board_fixture`，脚本不会下载插件。端口 18221 需空闲。在仓库根目录运行如下命令。
+[测试脚本](../scripts/compat/recovery_live.py)默认只处理两个固定的仓库样例。需要已有的 Windows 测试环境、可执行文件和项目测试目录中的 `better_cui_fixture`、`better_board_fixture`，脚本不会下载插件。端口 18221 需空闲。在仓库根目录运行如下命令。
 
 ~~~powershell
 .\target\test-venv\Scripts\python.exe -B -s -X utf8 scripts/compat/recovery_live.py --exe .\target\release\Better-CUI.exe
@@ -42,3 +42,7 @@
 | RIFE 按帧序拼接的 RGB8 字节 | `229da3d0f7745d484e3cd42f98ff28f5b4206191cf4c4cb02d4a0d0229ea38de` |
 
 这些结果验证了两个前端导出到同一 CPU 后端的执行一致性。SesquiLSR 没有加载完整 SDXL 或 VAE，无法据此评价解码后的图像质量。RIFE 仅使用合成输入。这里没有测量前端显存，也没有评估真实视频运动场景。
+
+## 复测空白开关副本
+
+在上面的命令后追加 `--empty-switch "$env:SWITCH_WORKFLOW"`，将变量指向带两个空输入的兼容副本。若 Windows 设备信息查询阻塞，可另加 `--no-wmi`。脚本从实时目录导出四节点执行图，要求文本框值均为空字符串，拒绝额外输入及节点。仅向本轮 CPU 服务提交去除元数据的执行图。最后检查历史预览仍为空字符串，并核对本机源文件未更改。结果见[实测记录](seek-device-test.txt)。

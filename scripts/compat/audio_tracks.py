@@ -1,6 +1,7 @@
 """用色卡和固定频率测试信号核对播放、选轨及前导静音。仅在临时目录生成素材。"""
 import argparse
 import os
+import re
 from pathlib import Path
 import subprocess
 from tempfile import TemporaryDirectory
@@ -39,7 +40,10 @@ def prepare(folder, *, mux_only=False):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--test-exe", type=Path, required=True)
-    exe = parser.parse_args().test_exe.resolve(strict=True)
+    parser.add_argument("--device-clock", action="store_true",
+                        help="额外连接 Windows 默认输出设备，以零增益核对采样时钟，需 metrics 测试程序")
+    args = parser.parse_args()
+    exe = args.test_exe.resolve(strict=True)
     with TemporaryDirectory(prefix="better-tracks-") as tmp:
         prepare(Path(tmp))
         env = {**os.environ, "BETTER_CUI_TRACK_FIXTURES": tmp, "BETTER_CUI_INTERNAL_ONLY": "0"}
@@ -49,6 +53,23 @@ def main():
         print(text, end="")
         if result.returncode or "1 passed" not in text or "track_menu=ok" not in text:
             raise RuntimeError("播放器验收未执行或未通过，请检查测试程序版本")
+
+        if args.device_clock:
+            # 单独运行，避免与并行测试共享设备。只传递本次生成的双轨文件。
+            env.update(BETTER_CUI_INTERNAL_ONLY="1", BETTER_CUI_DEVICE_CLOCK="1",
+                       BETTER_CUI_DEVICE_DUAL=str(Path(tmp) / "second-default.mp4"))
+            result = subprocess.run([exe, "--exact", "media::audio::device_clock::silent_device_transport",
+                                     "--ignored", "--nocapture", "--test-threads=1"], env=env,
+                                    stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=90)
+            text = result.stdout.decode("utf8", "replace")
+            print(text, end="")
+            result.check_returncode()
+            phases = re.findall(r"device_phase track=(\d+) speed=([\d.]+) rate=[1-9]\d* readings=[1-9]\d*", text)
+            if (phases != [("2", "1"), ("2", "1"), ("1", "1"), ("1", "0.5"), ("1", "2")]
+                    or not re.search(r"samples=[1-9]\d* peak_local_bytes=0 peak_nonlocal_bytes=0", text)
+                    or "1 passed" not in text or not re.search(r"device_clock callbacks=[1-9]\d* ", text)
+                    or "gain=0 silent=true pause=ok seek=ok switched=ok released=true" not in text):
+                raise RuntimeError("默认声卡的静音回调或播放器时钟验收不完整")
 
 
 if __name__ == "__main__":

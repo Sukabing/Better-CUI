@@ -4,6 +4,7 @@ from array import array
 from fractions import Fraction
 import json
 import os
+import re
 from pathlib import Path
 import subprocess
 import sys
@@ -51,7 +52,7 @@ def check_sound(path, track, frames):
     return max(offsets)
 
 
-def exercise(root, exe, play):
+def exercise(root, exe, play, device_test=None):
     source, result = root / "source.mp4", root / "result.mp4"
     first, original = root / "new.wav", root / "ref.wav"
     pulses(first, FLASH)
@@ -85,13 +86,34 @@ def exercise(root, exe, play):
         subprocess.run([exe, "--video-probe-hidden", result, "--full"], env=env,
                        timeout=240, check=True)
 
+    if device_test:
+        # 与 --play 共用同一个封装结果，序列执行，避免窗口探针对设备计时造成干扰。
+        # 回调检查软件增益后再次清空所有声道。整个过程不修改操作系统音量。
+        env = {**os.environ, "BETTER_CUI_INTERNAL_ONLY": "1", "BETTER_CUI_DEVICE_CLOCK": "1",
+               "BETTER_CUI_DEVICE_MUX": str(result)}
+        proc = subprocess.run([device_test, "--ignored", "--exact",
+                               "media::audio::device_clock::silent_device_mux",
+                               "--nocapture", "--test-threads=1"], env=env, timeout=180,
+                              stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                              encoding="utf8", errors="replace")
+        print(proc.stdout, end="", flush=True)
+        proc.check_returncode()
+        if ("1 passed" not in proc.stdout or "device_mux track=1 gain=0 silent=true" not in proc.stdout
+                or "frames=1500 skipped=0 flashes=14/14" not in proc.stdout
+                or "tail=match released=true" not in proc.stdout
+                or not re.search(r"samples=[1-9]\d* peak_local_bytes=0 peak_nonlocal_bytes=0", proc.stdout)):
+            raise RuntimeError("长片设备回调、帧数、片尾或显存验收不完整")
+
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--exe", type=Path, required=True)
     parser.add_argument("--play", action="store_true", help="需要 Windows metrics 版，静音播放全片")
+    parser.add_argument("--device-test", type=Path, metavar="METRICS_TEST_EXE",
+                        help="用 Windows metrics 测试程序额外连接默认声卡，以零增益播放整片")
     args = parser.parse_args()
     if os.environ.get("BETTER_CUI_INTERNAL_ONLY") == "1":
         parser.error("本地混流需要 FFmpeg")
     with TemporaryDirectory(prefix="better-sync-") as folder:
-        exercise(Path(folder), args.exe.resolve(strict=True), args.play)
+        exercise(Path(folder), args.exe.resolve(strict=True), args.play,
+                 args.device_test.resolve(strict=True) if args.device_test else None)

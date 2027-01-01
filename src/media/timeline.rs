@@ -68,6 +68,9 @@ pub(super) struct Timeline {
     // 第一张可见帧之前可能还需解码不显示的参考帧。
     pub preroll: usize,
     anchors: Vec<usize>,
+    // 最大的显示顺序号减解码顺序号。用于界定可以安全裁掉的定位预卷，
+    // 不必在每个解码线程中额外保存整段影片的一百万个包序号。
+    presentation_lead: usize,
 }
 impl Timeline {
     pub fn read(t: &Mp4Track, movie_scale: u32) -> Result<Self> {
@@ -138,12 +141,14 @@ impl Timeline {
         // 对开放 GOP 的前导 B 帧保守退回到上一处安全起点。
         let mut anchors = vec![0];
         let mut max_packet = 0;
+        let mut presentation_lead = 0;
         for (rank, &(_, packet)) in stamps.iter().enumerate() {
             if packet == rank && max_packet < rank && sync.binary_search(&(rank as u32 + 1)).is_ok()
             {
                 anchors.push(rank);
             }
             max_packet = max_packet.max(packet);
+            presentation_lead = presentation_lead.max(rank.saturating_sub(packet));
         }
         let preroll = stamps
             .partition_point(|&(ts, _)| ts <= origin)
@@ -167,11 +172,18 @@ impl Timeline {
             variable,
             preroll,
             anchors,
+            presentation_lead,
         })
     }
     /// 只暴露已验证独立性的同步点，禁止调用者直接用容器关键帧切开重排队列。
     pub(super) fn sync_points(&self) -> &[usize] {
         &self.anchors
+    }
+
+    /// 所有小于此上界的零基包号，其显示序号也严格早于指定帧。
+    /// 两者都包含剪辑前的预卷。重排跨度不确定时自动缩小可跳过的范围。
+    pub(super) fn packets_before(&self, rank: usize) -> usize {
+        rank.saturating_sub(self.presentation_lead)
     }
 
     /// 返回目标显示帧序号和零起始的解码包序号。每个同步帧的两种序号相同。
@@ -202,6 +214,9 @@ fn vfr_trim_and_unsafe_anchors() -> Result<()> {
         edit,
         &[1, 3, 5],
     )?;
+    // 第 1 个包直到第 3 个位置才显示，不能按解码顺序直接跳过。
+    assert_eq!(timeline.packets_before(3), 1);
+    assert_eq!(timeline.packets_before(1), 0);
     assert_eq!(timeline.starts, [0., 0.05, 0.15, 0.25]);
     assert_eq!(timeline.seek(0.), (1, 0));
     assert_eq!(timeline.seek(0.05), (2, 0));

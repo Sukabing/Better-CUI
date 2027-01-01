@@ -67,7 +67,7 @@ impl Tracks {
 
 impl Player {
     /// 保留画面队列和当前媒体位置。暂停或静音时只保存选择，绝不主动打开声卡。
-    fn select_track(&mut self, track: usize) {
+    pub(super) fn select_track(&mut self, track: usize) {
         if track < self.info.tracks.count && track != self.track {
             self.track = track;
             self.reset_clock();

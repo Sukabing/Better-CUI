@@ -51,7 +51,7 @@ cargo test --release --offline --locked viewer_batch_home_end_wrap_and_keep_view
 | 1× | 1.013 | 0.997 | true |
 | 2× | 1.985 | 1.999 | true |
 
-浏览器数据只描述原版控件与媒体时钟。静音样例只能验证 `preservesPitch` 属性保持开启，无法判断可听音高。Rust 侧音高用合成正弦波的过零次数和均方根幅度验证。音频回调测试不打开系统声卡，无法测量真实输出延迟、听感或带声 4K 视频在设备上的长期同步。
+浏览器数据只描述原版控件与媒体时钟。静音样例只能验证 `preservesPitch` 属性保持开启，无法判断可听音高。Rust 侧音高用合成正弦波的过零次数和均方根幅度验证。常规回调测试不打开系统声卡。下方另外提供连接默认声卡的零增益测试。它能验证播放器如何跟随提交给设备的样本数，无法测量实际扬声器延迟、听感或带声 4K 视频的长期同步。
 
 ## 早期单轨播放验证
 
@@ -78,11 +78,25 @@ $tests = $build | ForEach-Object { $_ | ConvertFrom-Json } |
     Where-Object { $_.reason -eq "compiler-artifact" -and $_.profile.test -and $_.executable } |
     Select-Object -ExpandProperty executable -First 1
 & $python -B -s -X utf8 scripts/compat/audio_tracks.py --test-exe $tests
+& $python -B -s -X utf8 scripts/compat/seek_matrix.py --test-exe $tests
 & $python -B -s -X utf8 scripts/compat/media_decode_suite.py --test-exe $tests --long-decoder both
 & $python -B -s -X utf8 scripts/compat/media_history_suite.py --test-exe $tests
 & $python -B -s -X utf8 scripts/compat/canvas_live_suite.py --test-exe $tests
 ~~~
 
+如需在 Windows 上用实际输出设备复测，请保留前面的 `$tests` 和 `$exe`，另行执行下列命令。第一条核对两条音轨、暂停、定位和三档倍速，第二条把 62.5 秒双轨成片播到结束。两项测试都将播放器设为零增益，并在交付前检查并覆写静音样本。不会改动系统音量或录音。设备不可用时会报告失败。详见[实测记录](seek-device-test.txt)。
+
+```powershell
+& $python -B -s -X utf8 scripts/compat/audio_tracks.py --test-exe $tests --device-clock
+& $python -B -s -X utf8 scripts/compat/mux_sync.py --exe $exe --device-test $tests
+```
+
 混流需要允许外部工具。运行前请确认当前终端未设置 `BETTER_CUI_INTERNAL_ONLY=1`。长片播放的子进程会自行启用该限制。需要缩短测试时，去掉 `--play` 可只验封装和同步，解码套件可将 `--long-decoder both` 换成 `--skip-long`。若 Windows 的 Python 系统查询卡住，可给两个联机脚本追加 `--no-wmi`，仅影响当前测试进程。
 
 画布套件默认运行 24 项。要测取消第二项时保留第一项，在命令后加 `--only cancel_second_keeps_first_output`。另可用 `--extended` 单独测双窗口取消、动态提示、两种布局框和节点目录顺序。扩展组依赖 [stage.py](../scripts/compat/stage.py) 指定版本的 TextToList 源文件和[本地等待节点](../scripts/compat/queue_fixture.py)。运行前请确认 `target/reference` 中已准备好该源码，脚本会核对摘要。
+
+如需只读检查本机 JSON 工作流，请用 `--audit-workflows` 指定目录。这一模式只运行报错跳转和输出分支检查，采用隔离 CPU 后端的最小节点目录。它会再次检查历史为空，只打印数量，不能替代用完整节点快照运行的 `--audit --check`。
+
+```powershell
+& $python -B -s -X utf8 scripts/compat/canvas_live_suite.py --test-exe $tests --no-wmi --audit-workflows $env:WORKFLOWS
+```

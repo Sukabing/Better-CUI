@@ -1,4 +1,4 @@
-"""真实 CPU 后端回归测试。只读两份公开合成示例，仅提交已核对全图的文本副本。
+"""真实 CPU 后端回归测试。默认只读两份公开合成示例，仅提交已核对全图的文本副本。
 
 本地测试环境需要已准备好的 better_cui_fixture 和 better_board_fixture。
 临时后端只加载三种相关类，不装 LoRA、图库路由或浏览器脚本，不访问外部图库。
@@ -55,7 +55,7 @@ def stage(folder, module):
 
 
 @contextmanager
-def backend(folder):
+def backend(folder, no_wmi=False):
     """随机包名验证回环端口归属。只结束本次创建的子进程，冲突时不连接已有服务。"""
     module = "recovery_" + os.urandom(8).hex()
     stage(folder, module)
@@ -65,7 +65,11 @@ def backend(folder):
            "CUDA_VISIBLE_DEVICES": "-1", "TEMP": str(folder), "TMP": str(folder),
            "TORCH_HOME": str(folder), "HF_HOME": str(folder), "PYTHONDONTWRITEBYTECODE": "1"}
     (folder / "user").mkdir()
-    cmd = [sys._base_executable, "-B", "-s", "-X", "utf8", str(COMFY / "main.py"),
+    cmd = [sys._base_executable, "-B", "-s", "-X", "utf8"]
+    if no_wmi:
+        cmd += ["-c", "import os,runpy,sys;sys.modules['_wmi']=None;sys.argv.pop(0);"
+                "sys.path[0]=os.path.dirname(sys.argv[0]);runpy.run_path(sys.argv[0],run_name='__main__')"]
+    cmd += [str(COMFY / "main.py"), "--offline",
            "--cpu", "--cache-none", "--listen", "127.0.0.1", "--port", "18221",
            "--disable-all-custom-nodes", "--whitelist-custom-nodes", module,
            "--disable-auto-launch", "--database-url", "sqlite:///:memory:",
@@ -161,6 +165,41 @@ def execute(tag, workflow, graph, expected, output, value):
     raise TimeoutError(tag)
 
 
+def verify_empty(exe, catalog, source):
+    """原有空白开关副本必须保持空字符串。只提交四节点执行图，不上传画布元数据。"""
+    target = catalog.parent / "empty-api.json"
+    before = source.read_bytes()
+    subprocess.run([exe, source, "--catalog", catalog, "--export-api", target],
+                   cwd=catalog.parent, capture_output=True, timeout=30, check=True)
+    graph = json.loads(target.read_bytes())
+    assert len(graph) == 4 and all(k.isascii() and k.isdecimal() for k in graph)
+    output, = (k for k, v in graph.items() if v["class_type"] == "PreviewAny")
+    switch, = (k for k, v in graph.items() if v["class_type"] == SWITCH)
+    inputs = graph[switch]["inputs"]
+    a, b = inputs["text1"][0], inputs["text2"][0]
+    assert type(inputs["Input"]) is int and inputs["Input"] in (1, 2)
+    # 先白名单核对完整接线。任何有内容的文本框或未知参数均在本机拒绝。
+    expected = {a: ("PrimitiveStringMultiline", {"value": ""}),
+                b: ("PrimitiveStringMultiline", {"value": ""}),
+                switch: (SWITCH, {"Input": inputs["Input"], "text1": [a, 0], "text2": [b, 0]}),
+                output: ("PreviewAny", {"source": [switch, 0]})}
+    assert set(graph) == set(expected)
+    for key, (kind, values) in expected.items():
+        node = graph[key]
+        node.pop("_meta", None)
+        assert node == {"class_type": kind, "inputs": values}
+    ticket = request("/prompt", {"prompt": graph})["prompt_id"]
+    for _ in range(200):
+        item = request("/history/" + ticket).get(ticket)
+        if item:
+            assert item["status"]["completed"] and item["outputs"][output]["text"] == [""]
+            assert source.read_bytes() == before and len(request("/history")) == 4
+            print("empty_switch nodes=4 output=empty source_unchanged=1")
+            return
+        time.sleep(.1)
+    raise TimeoutError("等待空字符串预览超时")
+
+
 def verify(exe, catalog):
     source = json.loads((ROOT / "examples/compat-text.json").read_bytes())
     a, b = [n["widgets_values"][0] for n in source["nodes"][:2]]
@@ -202,7 +241,12 @@ if __name__ == "__main__":
         raise RuntimeError("本脚本依赖断言，不能用 -O 运行")
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--exe", type=Path, default=ROOT / "target/release/Better-CUI.exe")
-    exe = parser.parse_args().exe.resolve(strict=True)
+    parser.add_argument("--empty-switch", type=Path, help="额外核对两个输入均为空字符串的本地文本开关副本")
+    parser.add_argument("--no-wmi", action="store_true", help="仅在测试后端进程内禁用 WMI 查询")
+    args = parser.parse_args()
+    exe = args.exe.resolve(strict=True)
     with tempfile.TemporaryDirectory(prefix="better-cui-recovery-") as tmp:
-        with backend(Path(tmp)) as catalog:
+        with backend(Path(tmp), args.no_wmi) as catalog:
             verify(exe, catalog)
+            if args.empty_switch:
+                verify_empty(exe, catalog, args.empty_switch.resolve(strict=True))

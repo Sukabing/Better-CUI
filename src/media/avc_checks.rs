@@ -415,10 +415,12 @@ impl Reference {
             .as_mut()
             .unwrap()
             .read_exact(&mut self.bytes)?;
+        self.scaled([1920, 1080])
+    }
+    fn scaled(&self, size: [usize; 2]) -> Result<ColorImage> {
         let (y, uv) = self.bytes.split_at(3840 * 2160);
         let (u, v) = uv.split_at(1920 * 1080);
-        reduce::planar([3840, 2160], [y, u, v], [3840, 1920, 1920], [1920, 1080])
-            .context("需要 AVX2")
+        reduce::planar([3840, 2160], [y, u, v], [3840, 1920, 1920], size).context("需要 AVX2")
     }
     fn finish(&mut self) -> Result<()> {
         ensure!(
@@ -438,6 +440,115 @@ impl Drop for Reference {
     }
 }
 
+/// type=1 仅表示非 IDR 切片，是否可丢弃还要逐片检查 nal_ref_idc。
+#[test]
+fn seek_disposable_requires_all_slices_and_complete_prefixes() {
+    assert!(AnnexB::disposable(&[2, 1, 80, 2, 1, 90], 1));
+    assert!(AnnexB::disposable(&[0, 0, 0, 2, 1, 80], 4));
+    for bytes in [
+        &[][..],
+        &[0],
+        &[0, 0],
+        &[0, 2, 1],
+        &[0, 2, 1, 80, 0],
+        &[0, 2, 0x21, 90],
+        &[0, 2, 1, 80, 0, 2, 0x41, 90],
+        &[0, 2, 0x65, 80],
+        &[0, 2, 6, 80],
+        &[0, 2, 0x81, 80],
+    ] {
+        assert!(!AnnexB::disposable(bytes, 2), "{bytes:?}");
+    }
+}
+
+/// 独立从头解码后枚举每一个起播位置，并比对该位置到片尾的整段画面。
+/// 顺序基准从 0 开始，正常显示的包不能被跳过。小画面允许完整保存参考像素。
+#[test]
+#[ignore = "由 scripts/compat/seek_matrix.py 生成带 B 帧重排的长同步段"]
+fn seek_every_suffix() -> Result<()> {
+    let folder = std::env::var_os("BETTER_CUI_SEEK_MATRIX").context("缺少定位样例")?;
+    for name in ["pyramid", "flat", "slices", "variable", "plain"] {
+        let path = Path::new(&folder).join(format!("{name}.mp4"));
+        let mut m = Movie::open(File::open(path)?)?;
+        ensure!(m.info.size == [192, 96] && m.count == 96);
+        assert_eq!(m.info.variable, name == "variable");
+        let cancel = AtomicBool::new(false);
+        let mut refs = vec![];
+        m.run(0., &cancel, |end, yuv| {
+            for factor in [2, 3, 6, 8] {
+                let size = [192 / factor, 96 / factor];
+                let actual = convert(yuv, size);
+                same(&actual, &original(yuv, size), refs.len());
+            }
+            refs.push((end, original(yuv, [192, 96])));
+            true
+        })?;
+        assert_eq!(refs.len(), 96);
+        let mut compared = 0;
+        let mut eligible = 0;
+        let nal = AnnexB::new(&m.reader.tracks()[&m.id])?.length;
+        for i in 0..96 {
+            let at = m.times.starts[i];
+            let (start, anchor) = m.times.seek(at);
+            for n in (anchor + 1)..m.times.packets_before(start.saturating_sub(16)) {
+                let packet = m.reader.read_sample(m.id, n as u32 + 1)?.unwrap();
+                if !packet.is_sync && AnnexB::disposable(&packet.bytes, nal) {
+                    eligible += 1;
+                }
+            }
+            let mut rank = i;
+            m.run(at, &cancel, |end, yuv| {
+                let (expected, image) = &refs[rank];
+                assert_eq!(end, *expected, "{name} seek={i} frame={rank}");
+                same(&original(yuv, [192, 96]), image, rank);
+                compared += 1;
+                rank += 1;
+                true
+            })?;
+            assert_eq!(rank, refs.len(), "{name} seek={i}");
+        }
+        assert_eq!(eligible == 0, name == "plain");
+        assert_eq!(compared, 4656);
+        println!(
+            "seek_matrix case={name} positions=96 frames={compared} omitted={eligible} pixels=match"
+        );
+    }
+    Ok(())
+}
+
+/// 用相同文件、解码器、缩放路径分别从同步点完整解码和直接定位。
+/// 每次重新创建解码器，顺序基准也只对目标帧做缩放，避免把少做 RGB 转换算进提升。
+#[test]
+#[ignore = "需要 64 秒 4K 长 GOP 测试片"]
+fn seek_preroll_cost() -> Result<()> {
+    let path = std::env::var_os("BETTER_CUI_LONG_VIDEO").context("缺少长片")?;
+    let mut m = Movie::open(File::open(path)?)?;
+    ensure!(m.count == 1920 && m.info.size == [3840, 2160] && m.times.preroll == 0);
+    for rank in [119, 1799, 1919] {
+        let target = m.times.starts[rank];
+        let (_, first) = m.times.seek(target);
+        assert_eq!(rank - first, 119);
+        let anchor = m.times.starts[first];
+        let mut decode = |at| -> Result<_> {
+            let start = Instant::now();
+            let mut result = None;
+            m.run(at, &AtomicBool::new(false), |end, frame| {
+                if end <= target {
+                    return true;
+                }
+                result = Some(convert(frame, [1920, 1080]));
+                false
+            })?;
+            Ok((result.context("缺少目标帧")?, start.elapsed().as_millis()))
+        };
+        let (reference, before) = decode(anchor)?;
+        let (image, after) = decode(target)?;
+        same(&image, &reference, rank);
+        println!("seek_preroll frame={rank} full_ms={before} selective_ms={after} pixels=match");
+    }
+    Ok(())
+}
+
 /// 从头顺序解码作为独立于随机定位的基准。样片生成参数见 docs/long-playback.md。
 /// 有意跨过一分钟附近的关键帧，同时覆盖首尾与仍在解码时被取消的请求。
 #[test]
@@ -455,6 +566,8 @@ fn long_gop_pause_seek() -> Result<()> {
         "长片参数不符"
     );
     let ranks = [0usize, 119, 1799, 1800, 1801, 1919];
+    let sizes = [[1280, 720], [640, 360], [480, 270]];
+    let mut smaller = Vec::new();
     let mut refs = std::collections::BTreeMap::new();
     let mut n = 0;
     // 同一线程组只保留一张排队的对照图。要求系统路径时逐帧断言来源，
@@ -494,11 +607,25 @@ fn long_gop_pause_seek() -> Result<()> {
             } else {
                 convert(frame, [1920, 1080])
             };
+            // 三种工作区预览在长同步段末尾共用第 119 帧。先逐像素核对
+            // AVX2 与 RGB 通用缩放，再按实际解码器选择参考像素。
+            if n == 119 {
+                for size in sizes {
+                    let expected = original(frame, size);
+                    same(&convert(frame, size), &expected, n);
+                    smaller.push(expected);
+                }
+            }
             // 两种解码器存在可复现的整数舍入差异。沿用 OpenH264 的独立基准，
             // 对系统路径额外读取 FFmpeg 的原始 I420。每条路径均要求逐像素全等。
             #[cfg(all(windows, target_arch = "x86_64"))]
             let reference = if let Some(stream) = &mut independent {
                 let ff = stream.next().expect("缺少独立基准帧");
+                if n == 119 && backend == "in_process_mf_cpu" {
+                    for (image, size) in smaller.iter_mut().zip(sizes) {
+                        *image = stream.scaled(size).expect("缺少目标分辨率");
+                    }
+                }
                 different += reference
                     .pixels()
                     .iter()
@@ -540,6 +667,34 @@ fn long_gop_pause_seek() -> Result<()> {
         "long_compare required_mf={require_mf} frames={n} pixels={} changed=0 timestamps=match",
         pixels * n as u64
     );
+    assert_eq!(smaller.len(), sizes.len());
+    for (expected, size) in smaller.into_iter().zip(sizes) {
+        let begin = Instant::now();
+        let mut result = None;
+        play(
+            File::open(path)?,
+            None,
+            false,
+            movie.times.starts[119],
+            size,
+            &AtomicBool::new(false),
+            |f| {
+                result = Some(f);
+                false
+            },
+        )?;
+        let (end, image, name) = result.context("预览定位未返回")?;
+        assert_eq!(end, movie.times.starts[120]);
+        if require_mf {
+            assert_eq!(name, "in_process_mf_cpu");
+        }
+        same(&image, &expected, 119);
+        println!(
+            "workspace_seek width={} backend={name} frame=119 elapsed_ms={} pixels=match",
+            size[0],
+            begin.elapsed().as_millis()
+        );
+    }
     drop(movie);
     let (_, source) = crate::media::local(path)?;
     let tmp = source.path.to_path_buf();

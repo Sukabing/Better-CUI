@@ -108,6 +108,45 @@ fn shelf_original_positions() -> Result<()> {
     Ok(())
 }
 
+/// 选区已存在时取消悬浮节点，长按取消键也不能误删。松开再按才是独立命令。
+#[test]
+fn shelf_cancel_keys_keep_previous_selection() -> Result<()> {
+    for key in [Key::Delete, Key::Backspace, Key::Escape] {
+        let (ctx, mut app, row) = setup()?;
+        app.canvas.selected = vec![0];
+        let before = app.doc.clone();
+        gesture(&ctx, &mut app, row, row);
+        assert!(app.placing_node() && app.canvas.selected == [0]);
+        let key_event = |pressed| Input::Key {
+            key,
+            physical_key: None,
+            pressed,
+            repeat: false,
+            modifiers: Modifiers::NONE,
+        };
+        // egui 根据跨帧按键状态自动标记 repeat。
+        for pressed in [true, true, false] {
+            tick(&ctx, &mut app, vec![key_event(pressed)]);
+            assert!(!app.placing_node(), "{key:?}");
+            assert_eq!(app.canvas.selected, [0], "{key:?}");
+            assert!(app.undo.is_empty() && app.doc == before);
+        }
+        tick(&ctx, &mut app, vec![key_event(true)]);
+        if key == Key::Escape {
+            assert!(app.canvas.selected.is_empty() && app.doc == before);
+        } else {
+            assert_eq!(app.undo.len(), 1);
+            assert_eq!(
+                list(&app.doc["nodes"]).len() + 1,
+                list(&before["nodes"]).len()
+            );
+            app.history(false);
+            assert_eq!(app.doc, before);
+        }
+    }
+    Ok(())
+}
+
 #[test]
 fn shelf_refresh_focus_scope_and_drop_guards() -> Result<()> {
     let (ctx, mut app, row) = setup()?;

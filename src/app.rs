@@ -2461,7 +2461,22 @@ impl App {
         if self.tab_shortcut(ctx) {
             return;
         }
-        if key(Key::Escape) {
+        // 取消放置或拖线后，同一键的自动重复不能继续删除原选区或退出子图。
+        // 仅限画布上的这些操作，文本框的退格和方向键仍按原速重复。
+        let pressed_once = |k| {
+            ctx.input(|i| {
+                i.events.iter().any(|event| {
+                    matches!(
+                        event,
+                        egui::Event::Key { key, pressed: true, repeat: false, .. } if *key == k
+                    )
+                })
+            })
+        };
+        if pressed_once(Key::Escape) {
+            if self.canvas.cancel_wire() {
+                return;
+            }
             if self.canvas.wires.take().is_some() {
                 // 子图中的第一次 Esc 只取消框选，不同时返回父图。
                 self.canvas.cancel_drag();
@@ -2697,7 +2712,7 @@ impl App {
         if key(Key::F) {
             self.canvas.fit = true;
         }
-        if (key(Key::Delete) || key(Key::Backspace))
+        if (pressed_once(Key::Delete) || pressed_once(Key::Backspace))
             && let Err(e) = self.action(if self.canvas.wires.is_some() {
                 Action::DeleteWires
             } else {

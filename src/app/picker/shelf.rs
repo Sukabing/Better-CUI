@@ -512,28 +512,28 @@ impl App {
         if !self.placing_node() {
             return;
         }
-        // 原生窗口失焦、右击、Esc 或其它弹窗需要立即解除捕获，避免恢复后误落点。
-        let escape = ctx.input(|i| i.key_pressed(Key::Escape));
-        if escape
+        // 对齐原版 LGraphCanvas 的悬浮放置。放置期间删除键的目标是临时节点，
+        // 必须在通用快捷键之前消费按下事件，避免误删原有选区或同时退出子图。
+        let cancelled = ctx.input_mut(|i| {
+            let before = i.events.len();
+            i.events.retain(|event| {
+                !matches!(
+                    event,
+                    egui::Event::Key {
+                        key: Key::Escape | Key::Delete | Key::Backspace,
+                        pressed: true,
+                        ..
+                    }
+                )
+            });
+            before != i.events.len()
+        });
+        if cancelled
             || !self.canvas_clipboard(ctx)
             || egui::Popup::is_any_open(ctx)
             || ctx.input(|i| !i.focused || i.pointer.secondary_pressed())
         {
             self.node_library.cancel();
-            if escape {
-                ctx.input_mut(|i| {
-                    i.events.retain(|e| {
-                        !matches!(
-                            e,
-                            egui::Event::Key {
-                                key: Key::Escape,
-                                pressed: true,
-                                ..
-                            }
-                        )
-                    })
-                });
-            }
             ctx.request_repaint();
         }
     }

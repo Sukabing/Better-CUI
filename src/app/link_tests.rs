@@ -534,6 +534,62 @@ fn pick_key(ctx: &Context, a: &mut App, key: Key) {
     }
 }
 
+/// 从子图边界拖向可连接的真实插槽。取消后即使松手也不能提交连线，
+/// 只有松开 Esc 再按一次才回父图。重复拖线对照确保测试命中了有效插槽。
+#[test]
+fn subgraph_escape_cancels_wire_before_navigation() -> Result<()> {
+    let ctx = Context::default();
+    let mut a = App::new(parse(crate::SAMPLE)?, None, String::new());
+    for _ in 0..3 {
+        tick(&ctx, &mut a, vec![]);
+    }
+    a.canvas.selected = vec![3, 4];
+    a.action(Action::Pack)?;
+    a.action(Action::Open(4))?;
+    tick(&ctx, &mut a, vec![]);
+    let before = a.doc.clone();
+    let depth = a.undo.len();
+    let [x, y] = pair(&a.g()["inputNode"]["bounding"]);
+    let from = pos2(x + 160., y + 58.) * a.canvas.zoom + a.canvas.offset;
+    let to = pos2(628., 177.) * a.canvas.zoom + a.canvas.offset;
+    let button = |pos, pressed| Input::PointerButton {
+        pos,
+        button: PointerButton::Primary,
+        pressed,
+        modifiers: Modifiers::NONE,
+    };
+    let escape = |pressed| Input::Key {
+        key: Key::Escape,
+        physical_key: None,
+        pressed,
+        repeat: false,
+        modifiers: Modifiers::NONE,
+    };
+    a.canvas.selected = vec![0];
+    tick(
+        &ctx,
+        &mut a,
+        vec![Input::PointerMoved(from), button(from, true)],
+    );
+    tick(&ctx, &mut a, vec![Input::PointerMoved(to)]);
+    assert!(a.canvas.dragging());
+    for pressed in [true, true, false] {
+        tick(&ctx, &mut a, vec![escape(pressed)]);
+        assert_eq!(a.sub, Some(0));
+        assert!(!a.canvas.dragging());
+        assert_eq!(a.canvas.selected, [0]);
+    }
+    tick(&ctx, &mut a, vec![button(to, false)]);
+    assert!(a.doc == before && a.undo.len() == depth && a.search.is_none());
+    gesture(&ctx, &mut a, from, to);
+    assert_eq!(list(&a.g()["inputs"][1]["linkIds"]).len(), 2);
+    a.history(false);
+    assert_eq!(a.doc, before);
+    pick_key(&ctx, &mut a, Key::Escape);
+    assert!(a.sub.is_none() && a.canvas.selected == [4]);
+    Ok(())
+}
+
 #[test]
 fn marquee_toolbar_shared_and_hidden() -> Result<()> {
     for hide in [false, true] {

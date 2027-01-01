@@ -8,14 +8,15 @@ mod mf;
 pub(super) fn supported(movie: &Movie, size: [usize; 2]) -> bool {
     let [w, h] = movie.orientation.dimensions(movie.info.size);
     let [ow, oh] = movie.orientation.dimensions(size);
-    // 只在已有逐像素对照的 2 倍缩小路径启用。悬停、封面、剪辑扫描和
-    // 其它缩放仍沿用 OpenH264。长同步段使两路有限预读难以并行。
+    // 查看器、编辑器、导演和悬停使用同一套 I420 缩放。
+    // 非整倍数保持原解码路径，不能先缩到近似分辨率再做二次插值。
     let keys = movie.times.sync_points();
     movie.info.large_avc()
         && w.is_multiple_of(32)
         && h.is_multiple_of(16)
-        && w == ow * 2
-        && h == oh * 2
+        && [2, 3, 6, 8]
+            .into_iter()
+            .any(|factor| w == ow * factor && h == oh * factor)
         && is_x86_feature_detected!("avx2")
         && keys
             .iter()

@@ -5,7 +5,7 @@ use super::*;
 use std::arch::x86_64::*;
 
 /// 仅处理整倍数缩小且宽度能铺满向量的 I420。非整倍数缩放仍使用 image 的
-/// 原始采样边界。三个常用倍率分别覆盖 4K 查看器、首帧和悬停播放。
+/// 原始采样边界。常用倍率覆盖 4K 查看器、视频编辑器、导演时间线和悬停播放。
 pub(super) fn reduce(frame: &DecodedYUV<'_>, output: [usize; 2]) -> Option<ColorImage> {
     let (sy, su, sv) = frame.strides();
     let (w, h) = frame.dimensions();
@@ -28,7 +28,8 @@ pub(super) fn planar(
     let factor = w.checked_div(ow)?;
     if ow == 0
         || oh == 0
-        || !matches!(factor, 2 | 4 | 6 | 8)
+        || !matches!(factor, 2 | 3 | 4 | 6 | 8)
+        || !h.is_multiple_of(2)
         || !w.is_multiple_of(32)
         || w != ow * factor
         || h != oh * factor
@@ -51,7 +52,11 @@ pub(super) fn planar(
     let mut result = Vec::with_capacity(ow * oh);
     // SAFETY: 已检查运行时指令集。内层只读定长数组，函数返回前不再调用解码器。
     unsafe {
-        rows([y, u, v], [sy, su, sv], factor, output, &mut result);
+        if factor == 3 {
+            thirds([y, u, v], [sy, su, sv], output, &mut result);
+        } else {
+            rows([y, u, v], [sy, su, sv], factor, output, &mut result);
+        }
     }
     Some(ColorImage::new(output, result))
 }
@@ -132,10 +137,91 @@ unsafe fn rows(
     }
 }
 
+/// 3:1 的格子跨越色度边界。一次处理六条源行，正好对应两个输出行，
+/// 这样不必创建 4K RGB 中间图或对相邻色度样本做有损插值。
+#[target_feature(enable = "avx2")]
+unsafe fn thirds(
+    [y, u, v]: [&[u8]; 3],
+    [sy, su, sv]: [usize; 3],
+    [ow, oh]: [usize; 2],
+    result: &mut Vec<C>,
+) {
+    let w = ow * 3;
+    // 每通道三个源行累加不超过 765。三个相邻列的和再加 4 后除 9，
+    // 与 image::thumbnail 的整数舍入相同。首个源行覆盖上次迭代的结果。
+    let mut sums = vec![0u16; w * 6];
+    for pair in 0..oh / 2 {
+        for j in 0..3 {
+            let cy = pair * 3 + j;
+            for block in 0..w / 32 {
+                // SAFETY: planar 已核对平面长度、步幅和 AVX2。只把可见区域
+                // 内的完整块交给向量函数，色度列数恰为亮度的一半。
+                let rgb = unsafe {
+                    colors(
+                        &y[cy * 2 * sy..][..w].as_chunks::<32>().0[block],
+                        &y[(cy * 2 + 1) * sy..][..w].as_chunks::<32>().0[block],
+                        &u[cy * su..][..w / 2].as_chunks::<16>().0[block],
+                        &v[cy * sv..][..w / 2].as_chunks::<16>().0[block],
+                    )
+                };
+                for (channel, rows) in rgb.into_iter().enumerate() {
+                    for (line, bytes) in rows.into_iter().enumerate() {
+                        let row = j * 2 + line;
+                        let offset = ((row / 3) * 3 + channel) * w + block * 32;
+                        let halves = [
+                            _mm256_castsi256_si128(bytes),
+                            _mm256_extracti128_si256::<1>(bytes),
+                        ];
+                        for (part, pixels) in
+                            sums[offset..offset + 32].chunks_exact_mut(16).zip(halves)
+                        {
+                            let values = _mm256_cvtepu8_epi16(pixels);
+                            // SAFETY: 每块正好 16 个已初始化的 u16，使用非对齐读写。
+                            unsafe {
+                                let ptr = part.as_mut_ptr().cast::<__m256i>();
+                                let total = if row % 3 == 0 {
+                                    values
+                                } else {
+                                    _mm256_add_epi16(values, _mm256_loadu_si256(ptr))
+                                };
+                                _mm256_storeu_si256(ptr, total);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        for line in sums.chunks_exact(w * 3) {
+            let (red, gb) = line.split_at(w);
+            let (green, blue) = gb.split_at(w);
+            let avg = |v: &[u16]| ((v[0] + v[1] + v[2] + 4) / 9) as u8;
+            for ((r, g), b) in red
+                .chunks_exact(3)
+                .zip(green.chunks_exact(3))
+                .zip(blue.chunks_exact(3))
+            {
+                result.push(C::from_rgb(avg(r), avg(g), avg(b)));
+            }
+        }
+    }
+}
+
+#[target_feature(enable = "avx2")]
+unsafe fn block(top: &[u8; 32], bottom: &[u8; 32], cb: &[u8; 16], cr: &[u8; 16]) -> [__m256i; 3] {
+    // SAFETY: 调用方已检查 AVX2 和数组长度。相邻字节之和最多 510，两行最多 1020。
+    let pair = |bytes| _mm256_maddubs_epi16(bytes, _mm256_set1_epi8(1));
+    unsafe { colors(top, bottom, cb, cr) }.map(|[a, b]| _mm256_add_epi16(pair(a), pair(b)))
+}
+
 /// 16 个色度样本对应水平相邻的 16 组 2×2 像素。先对每个 RGB 分量
 /// 取整并截断再求和。在 YUV 域直接求均值会使饱和边界变色。
 #[target_feature(enable = "avx2")]
-unsafe fn block(top: &[u8; 32], bottom: &[u8; 32], cb: &[u8; 16], cr: &[u8; 16]) -> [__m256i; 3] {
+unsafe fn colors(
+    top: &[u8; 32],
+    bottom: &[u8; 32],
+    cb: &[u8; 16],
+    cr: &[u8; 16],
+) -> [[__m256i; 2]; 3] {
     // SAFETY: 调用者检查 AVX2，loadu 以实际数组长度为限。
     unsafe {
         let a = _mm256_loadu_si256(top.as_ptr().cast());
@@ -172,16 +258,15 @@ unsafe fn block(top: &[u8; 32], bottom: &[u8; 32], cb: &[u8; 16], cr: &[u8; 16])
         );
         let blue = _mm256_mullo_epi16(u, splat(129));
         [red, green, blue].map(|bias| {
-            // 水平相邻两个 Y 共用色度。先裁剪到 u8，再用相邻乘加求和，
-            // 每对最多 510，两行最多 1020，不会触发乘加指令的有符号饱和。
+            // 水平相邻两个 Y 共用色度。每个通道返回上下两行已裁剪到 u8 的值。
             let left = _mm256_unpacklo_epi16(bias, bias);
             let right = _mm256_unpackhi_epi16(bias, bias);
             let pair = |a, b| {
                 let lo = _mm256_srai_epi16::<6>(_mm256_adds_epi16(a, left));
                 let hi = _mm256_srai_epi16::<6>(_mm256_adds_epi16(b, right));
-                _mm256_maddubs_epi16(_mm256_packus_epi16(lo, hi), _mm256_set1_epi8(1))
+                _mm256_packus_epi16(lo, hi)
             };
-            _mm256_add_epi16(pair(luma[0], luma[1]), pair(luma[2], luma[3]))
+            [pair(luma[0], luma[1]), pair(luma[2], luma[3])]
         })
     }
 }

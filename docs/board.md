@@ -212,3 +212,5 @@ cargo build --release --locked --features metrics
 cargo run --release --locked --features metrics -- --board-smoke --server http://127.0.0.1:18189 --probe
 cargo build --release --locked
 ```
+
+使用本机模型时，参见[图库副本的 Anima 预览复测和 beta57 安装方法](board-real.md)。

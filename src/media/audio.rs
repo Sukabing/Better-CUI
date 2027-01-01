@@ -149,23 +149,41 @@ impl Playback {
         ((copied / channels) as u64, false)
     }
 }
+#[cfg(all(test, windows, feature = "metrics"))]
+mod device_clock;
+
 fn build<T: SizedSample + FromSample<f32>>(
     (device, config, rx, clock, stop, volume): Config<'_>,
 ) -> Result<cpal::Stream> {
     let mut playback = Playback::default();
     let error = stop.clone();
     let channels = usize::from(config.channels);
+    // 仅测试程序挂接输出前的静音检查。在线程创建处取得引用，回调中不访问 TLS。
+    #[cfg(all(test, windows, feature = "metrics"))]
+    let audit = device_clock::observer();
+    #[cfg(all(test, windows, feature = "metrics"))]
+    let failure = audit.clone();
     Ok(device.build_output_stream(
         &config,
-        move |buf: &mut [T], _| {
+        move |buf: &mut [T], _info| {
             let (frames, finished) =
                 playback.fill(buf, &rx, channels, volume.load(Ordering::Relaxed));
+            #[cfg(all(test, windows, feature = "metrics"))]
+            if let Some(audit) = &audit {
+                audit.check(buf, _info);
+            }
             clock.fetch_add(frames, Ordering::Relaxed);
             if finished {
                 stop.store(true, Ordering::Release);
             }
         },
-        move |_| error.store(true, Ordering::Release),
+        move |_| {
+            #[cfg(all(test, windows, feature = "metrics"))]
+            if let Some(audit) = &failure {
+                audit.failed.store(true, Ordering::Release);
+            }
+            error.store(true, Ordering::Release);
+        },
         None,
     )?)
 }
