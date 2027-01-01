@@ -359,7 +359,7 @@ pub fn history(base: &str, id: &str) -> Result<Event> {
 /// 同一输出常被 ComfyUI 缓存命中，多条历史共用一份预览。仅保留当前页，
 /// 包括失败结果（例如过期的临时文件），防止刷新列表时反复下载。
 #[derive(Default)]
-struct Thumbs {
+pub(crate) struct Thumbs {
     loaded: BTreeMap<String, Option<egui::TextureHandle>>,
     pending: Option<Receiver<(String, Option<egui::ColorImage>)>>,
 }
@@ -371,6 +371,19 @@ impl Thumbs {
         );
     }
     fn poll(&mut self, ctx: &egui::Context, page: &Page) {
+        self.poll_visible(ctx, page.rows.iter().filter_map(|r| r.preview.as_deref()));
+    }
+
+    pub(crate) fn texture(&self, url: &str) -> Option<&egui::TextureHandle> {
+        self.loaded.get(url)?.as_ref()
+    }
+
+    /// 素材侧栏可能包含数万项，仅为视口中的文件排队。任务页继续缓存整页。
+    pub(crate) fn poll_visible<'a>(
+        &mut self,
+        ctx: &egui::Context,
+        mut urls: impl Iterator<Item = &'a str> + Clone,
+    ) {
         if let Some(rx) = self.pending.take() {
             match rx.try_recv() {
                 Ok((url, img)) => self.store(ctx, url, img),
@@ -378,16 +391,12 @@ impl Thumbs {
                 Err(_) => {}
             }
         }
-        self.loaded
-            .retain(|url, _| page.rows.iter().any(|r| r.preview.as_ref() == Some(url)));
+        self.loaded.retain(|url, _| urls.clone().any(|v| v == url));
         // 每次最多解码一个，翻页或关闭时不会留下整页的后台下载。
         if self.pending.is_none()
-            && let Some(url) = page
-                .rows
-                .iter()
-                .filter_map(|r| r.preview.as_ref())
+            && let Some(url) = urls
                 .find(|url| !self.loaded.contains_key(*url))
-                .cloned()
+                .map(str::to_owned)
         {
             let (tx, rx) = mpsc::channel();
             self.pending = Some(rx);

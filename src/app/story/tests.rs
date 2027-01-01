@@ -372,3 +372,54 @@ fn compact_page_storyboard_pointer_undo() -> Result<()> {
     assert_eq!(app.doc, doc);
     Ok(())
 }
+
+#[test]
+fn storyboard_layout_palette_click_report_undo() -> Result<()> {
+    let mut a = app()?;
+    let poly = json!([[0., 0.], [1., 0.], [1., 0.3], [0., 0.3]]);
+    let page = json!({"id":"test_3","name":"三格","width":1024,"height":1536,
+        "panels":[poly,[[0.,0.35],[1.,0.35],[1.,0.65],[0.,0.65]],[[0.,0.7],[1.,0.7],[1.,1.],[0.,1.]]]});
+    let mut other = page.clone();
+    other["name"] = json!("对照");
+    other["id"] = json!("other_3");
+    a.catalog = json!({"MossJSONPage":{"input":{"required":{"json_text":["STRING",{}],"seed_override":["INT",{}],
+        "layout_override":["STRING",{"better_cui_layouts":[page,other]}]}}}});
+    let before = a.doc.clone();
+    let ctx = egui::Context::default();
+    a.open_story()?;
+    click(&ctx, &mut a, "整页版式", 950.);
+    click(&ctx, &mut a, "版式 02", 950.);
+    assert_eq!(
+        a.story.as_ref().unwrap().data["layout"]["layout_id"],
+        "other_3"
+    );
+    assert_eq!(a.doc, before);
+    click(&ctx, &mut a, "应用到节点", 950.);
+    let after: V = serde_json::from_str(text(&a.doc["nodes"][0]["widgets_values"][0]))?;
+    assert_eq!(after["layout"]["layout_id"], "other_3");
+    assert_eq!(after["layout"]["seed"], 9007199254740993_u64);
+    a.history(false);
+    assert_eq!(a.doc, before);
+    // 只识别从 REPORT 端口来的唯一、同尺寸、同名历史布局。打开时保持原值。
+    a.doc["links"] = json!([[9, 1, 6, 2, 0, "STRING"]]);
+    a.doc["nodes"][0]["outputs"][6]["links"] = json!([9]);
+    a.doc["nodes"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({"id":2,"type":"ShowText|pysssss",
+        "inputs":[{"link":9}],"widgets_values":["版面=三格 ｜ 1024×1536"]}));
+    a.open_story()?;
+    assert!(!a.story.as_ref().unwrap().dirty());
+    click(&ctx, &mut a, "整页版式", 950.);
+    click(&ctx, &mut a, "采用上次报告版式", 950.);
+    assert_eq!(
+        a.story.as_ref().unwrap().data["layout"]["layout_id"],
+        "test_3"
+    );
+    click(&ctx, &mut a, "按格数自动", 950.);
+    assert_eq!(
+        a.story.as_ref().unwrap().data["layout"]["layout_id"],
+        "auto:3"
+    );
+    Ok(())
+}

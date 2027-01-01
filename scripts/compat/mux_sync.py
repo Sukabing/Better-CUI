@@ -11,8 +11,6 @@ import sys
 from tempfile import TemporaryDirectory
 import wave
 
-from local_mux import packets
-
 FPS, RATE, FRAMES = 24, 48000, 1500
 # 在整秒、跨秒、靠近片头和最后一帧各放单帧标记。两路音频不会在同一帧发声。
 FLASH = (1, 119, 240, 361, 480, 599, 720, 841, 959, 1080, 1201, 1319, 1440, 1499)
@@ -20,7 +18,18 @@ REFERENCE = (23, 142, 263, 384, 505, 626, 747, 868, 989, 1110, 1231, 1352, 1473)
 
 
 def run(*args):
-    return subprocess.check_output(args, stdin=subprocess.DEVNULL, timeout=90)
+    # 4K 长片编码、逐帧探测和解码分开限时，低速 CPU 可能需要数分钟。
+    return subprocess.check_output(args, stdin=subprocess.DEVNULL, timeout=1800)
+
+
+def packets(path, selector):
+    # 多分钟的运动图案可能占数百 MiB。直接在 FFmpeg 内对选中的原始包做流式摘要，
+    # 避免把完整的 H.264 码流复制到测试进程，后续设备内存读数也不依赖 Python 缓冲。
+    digest = run("ffmpeg", "-v", "error", "-i", path, "-map", selector,
+                 "-c", "copy", "-f", "hash", "-hash", "sha256", "-").strip()
+    if not re.fullmatch(rb"SHA256=[0-9a-fA-F]{64}", digest):
+        raise RuntimeError("没有取得轨道负载摘要")
+    return digest
 
 
 def pulses(path, frames):
@@ -52,52 +61,76 @@ def check_sound(path, track, frames):
     return max(offsets)
 
 
-def exercise(root, exe, play, device_test=None):
+def exercise(root, exe, play, device_test=None, *, uhd=False):
     source, result = root / "source.mp4", root / "result.mp4"
     first, original = root / "new.wav", root / "ref.wav"
     pulses(first, FLASH)
     pulses(original, REFERENCE)
     enable = "+".join(f"eq(n,{n})" for n in FLASH)
+    if uhd:
+        # 保留测试图的运动和颜色，只在正中心的 128×128 区域插入闪烁时标。
+        # 边界按 I420 的色度采样对齐，独立参考解码器只分析该区域。
+        pattern = "testsrc2=size=3840x2160"
+        square = "x=1856:y=1016:w=128:h=128:t=fill"
+        marker = f"drawbox={square}:color=black,drawbox={square}:color=white:enable='{enable}'"
+        encoder = ["-threads:v", "4", "-preset", "veryfast", "-crf", "22", "-pix_fmt", "yuv420p",
+                   "-g", "120", "-keyint_min", "120", "-bf", "2", "-sc_threshold", "0",
+                   "-movflags", "+faststart"]
+        crop = "crop=128:128:1856:1016,scale=1:1"
+    else:
+        pattern = "color=black:s=160x96"
+        marker = f"drawbox=color=white:t=fill:enable='{enable}'"
+        encoder = ["-threads:v", "2"]
+        crop = "scale=1:1"
     run("ffmpeg", "-v", "error", "-n", "-f", "lavfi", "-i",
-        f"color=black:s=160x96:r={FPS}:d={FRAMES/FPS}", "-i", original,
-        "-vf", f"drawbox=color=white:t=fill:enable='{enable}'", "-threads:v", "2",
-        "-c:v", "libx264", "-c:a", "aac", source)
+        f"{pattern}:rate={FPS}:duration={FRAMES/FPS}", "-i", original, "-vf", marker,
+        "-c:v", "libx264", *encoder, "-c:a", "aac", source)
     run(exe, "--mux", source, first, result, "--keep-original-audio")
     if (packets(source, "0:v") != packets(result, "0:v")
             or packets(source, "0:a") != packets(result, "0:a:1")):
         raise RuntimeError("原视频或原声码流已改变")
     # 先读显示时间，再独立解出画面标记。关闭帧率修正以免 FFmpeg 自动补齐缺失帧。
     pts = json.loads(run("ffprobe", "-v", "error", "-select_streams", "v:0",
-                         "-show_entries", "frame=pts:stream=time_base", "-of", "json", result))
-    unit = Fraction(pts["streams"][0]["time_base"])
+                         "-show_entries", "frame=pts,key_frame:stream=time_base,width,height,codec_name",
+                         "-of", "json", result))
+    stream, = pts["streams"]
+    size = (stream["width"], stream["height"])
+    if stream["codec_name"] != "h264" or size != ((3840, 2160) if uhd else (160, 96)):
+        raise RuntimeError("视频编码或画幅不符")
+    if uhd and [i for i, f in enumerate(pts["frames"]) if f["key_frame"]] != list(range(0, FRAMES, 120)):
+        raise RuntimeError("4K 输入未保持 120 帧同步间距")
+    unit = Fraction(stream["time_base"])
     if [f["pts"] * unit * FPS for f in pts["frames"]] != list(range(FRAMES)):
         raise RuntimeError("显示时间表缺帧或有偏移")
-    pixels = run("ffmpeg", "-v", "error", "-i", result, "-an", "-vf", "scale=1:1",
+    pixels = run("ffmpeg", "-v", "error", "-hwaccel", "none", "-i", result, "-an", "-vf", crop,
                  "-pix_fmt", "gray", "-fps_mode", "passthrough", "-f", "rawvideo", "-")
     if len(pixels) != FRAMES or tuple(i for i, x in enumerate(pixels) if x > 128) != FLASH:
         raise RuntimeError("闪烁标记不符")
     new = check_sound(result, 0, FLASH)
     old = check_sound(result, 1, REFERENCE)
     print(f"mux_sync frames={FRAMES} fps={FPS} flashes={len(FLASH)} reference={len(REFERENCE)} "
-          f"max_error_samples={new},{old} rate={RATE} packets=match", flush=True)
+          f"max_error_samples={new},{old} rate={RATE} packets=match size={size[0]}x{size[1]}", flush=True)
     if play:
         # 全片窗口仅测无声预览和最后一帧，音轨对齐由上方 PCM 对照独立判定。
         env = {**os.environ, "BETTER_CUI_INTERNAL_ONLY": "1"}
         subprocess.run([exe, "--video-probe-hidden", result, "--full"], env=env,
-                       timeout=240, check=True)
+                       timeout=600, check=True)
 
     if device_test:
         # 与 --play 共用同一个封装结果，序列执行，避免窗口探针对设备计时造成干扰。
         # 回调检查软件增益后再次清空所有声道。整个过程不修改操作系统音量。
         env = {**os.environ, "BETTER_CUI_INTERNAL_ONLY": "1", "BETTER_CUI_DEVICE_CLOCK": "1",
-               "BETTER_CUI_DEVICE_MUX": str(result)}
+               "BETTER_CUI_DEVICE_MUX": str(result), "BETTER_CUI_DEVICE_UHD": "1" if uhd else "0"}
         proc = subprocess.run([device_test, "--ignored", "--exact",
                                "media::audio::device_clock::silent_device_mux",
-                               "--nocapture", "--test-threads=1"], env=env, timeout=180,
+                               "--nocapture", "--test-threads=1"], env=env, timeout=600,
                               stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                               encoding="utf8", errors="replace")
         print(proc.stdout, end="", flush=True)
         proc.check_returncode()
+        if uhd and ("device_mux_decoder=in_process_mf_cpu frames=1500" not in proc.stdout
+                    or "display=3840x2160 preview=1920x1080 tail=match skipped=0" not in proc.stdout):
+            raise RuntimeError("4K 软件解码器、预览尺寸或全片交付不符")
         if ("1 passed" not in proc.stdout or "device_mux track=1 gain=0 silent=true" not in proc.stdout
                 or "frames=1500 skipped=0 flashes=14/14" not in proc.stdout
                 or "tail=match released=true" not in proc.stdout
@@ -108,6 +141,8 @@ def exercise(root, exe, play, device_test=None):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--exe", type=Path, required=True)
+    parser.add_argument("--uhd", action="store_true",
+                        help="4K 运动片，120 帧 GOP。与 --device-test 同用时要求全片 MF CPU 软解")
     parser.add_argument("--play", action="store_true", help="需要 Windows metrics 版，静音播放全片")
     parser.add_argument("--device-test", type=Path, metavar="METRICS_TEST_EXE",
                         help="用 Windows metrics 测试程序额外连接默认声卡，以零增益播放整片")
@@ -116,4 +151,4 @@ if __name__ == "__main__":
         parser.error("本地混流需要 FFmpeg")
     with TemporaryDirectory(prefix="better-sync-") as folder:
         exercise(Path(folder), args.exe.resolve(strict=True), args.play,
-                 args.device_test.resolve(strict=True) if args.device_test else None)
+                 args.device_test.resolve(strict=True) if args.device_test else None, uhd=args.uhd)

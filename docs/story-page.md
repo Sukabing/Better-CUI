@@ -1,6 +1,6 @@
 # MossJSONPage 分镜兼容节点
 
-当 ComfyUI 缺少 `MossJSONPage`，又希望保留八个输出端口及其连线时，可使用 [Better-CUI 兼容包](../integrations/better_cui_compat/)。它按 [Rust 分镜副本](../src/app/story/portable.rs) 的顺序生成单页文字提示词，逐格写入场景、构图、出场名单和台词。它不生成分格坐标，也不重现原插件的报告或版式算法。样本中三个输入和八个输出的名称、顺序、类型与兼容声明一致。工作流没有记录原插件包名与版本，尚未对照原版画面效果。
+当 ComfyUI 缺少 `MossJSONPage`，又希望保留八个输出端口及其连线时，可使用 [Better-CUI 兼容包](../integrations/better_cui_compat/)。默认文字模式按 [Rust 分镜副本](../src/app/story/portable.rs) 的顺序生成单页文字提示词，逐格写入场景、构图、出场名单和台词。默认模式不写分格坐标。另可[明确选择目录版式](#指定目录版式)来生成带坐标的 MOSS JSON。样本中三个输入和八个输出的名称、顺序、类型与兼容声明一致。工作流没有记录原插件包名与版本，尚未取得同名节点的实现，不能保证原版的自动排版、报告或画面效果。
 
 需要让工作流脱离兼容包运行时，参见[在编辑器中制作通用副本](json-page.md)。
 
@@ -34,18 +34,18 @@
 
 | 槽位 | 输出 | 取值 |
 | --- | --- | --- |
-| 0 | PROMPT · STRING | 英文标签，保留原文及对白顺序 |
+| 0 | PROMPT · STRING | 默认生成英文标签的文字提示词。目录版式输出 MOSS JSON |
 | 1、2 | WIDTH、HEIGHT · INT | 以像素计，每项 1 到 16384，仍须满足下游约束 |
 | 3 | SEED · INT | `-1` 表示读取 `layout.seed`，其他覆盖值直接生效，包括 0。最终种子范围为 0 到 2⁵³−1 |
 | 4、5 | STEPS · INT、CFG · FLOAT | 采样步数 1 到 10000，CFG 为 0 到 100 的有限数 |
 | 6 | REPORT · STRING | 带 Better-CUI 标记的格数、宽高、种子、步数、CFG、版式和尺寸来源 |
 | 7 | NEGATIVE · STRING | 从 `layout.negative` 原样读取。执行图有此接线时要求非空白，未接线且省略时为空串 |
 
-非空的 `layout_override` 优先于 `layout.layout_id`。仅接受 `auto:N` 或 `page_N`，N 必须等于分镜格数。未知版式、重名 JSON 字段和未支持的结构字段会报错。顶层 `extra` 仅作附带数据，模板忽略其内容。
+非空的 `layout_override` 优先于 `layout.layout_id`。文字模式接受 `auto:N` 或 `page_N`，N 必须等于分镜格数。未知版式、重名 JSON 字段和未支持的结构字段会报错。顶层 `extra` 仅作附带数据，模板忽略其内容。
 
 角色 1 至 128 个，名称非空且唯一。分镜 1 至 256 格，每格出场名单和对白各至多 128 项，`lines` 可省略。出场名单和发言人按文字保留，不要求全部列入角色表。正文和生成的提示词各限 256 KiB，按 UTF-8 字节计算。
 
-## 为什么建议显式填写尺寸
+## 文字模式为什么建议显式填写尺寸
 
 `layout.width` 和 `layout.height` 必须同时填写或同时省略。明确给出两项时，报告显示 `size_source=layout`，适合仅发送 API 执行图的客户端。
 
@@ -54,6 +54,47 @@
 仅选择 REPORT 分支时，执行图会裁掉接收宽高的节点。此时模板只核对原画布的直连和具名备用值，报告显示 `size_source=report_workflow`。该操作不会恢复或执行生成分支。使用其他端口时仍要求执行图中的尺寸连线或正文里的明确宽高。
 
 **每次执行都会重新检查本节点。** 画布元数据可能改变而 API 参数完全相同，沿用缓存会返回旧尺寸，或漏掉新增的负面提示词连线。因此下游节点也可能重复计算，运行大型模型前应确认这一成本。
+
+## 指定目录版式
+
+兼容包可以按需调用 [ComfyUI-MossPanelDataset 的固定版本](https://github.com/sepiablue-ai/ComfyUI-MossPanelDataset/tree/89f12fe8ea22604d2e587695d669060ec4d26d3b)。在一份本机工作流里，保存的报告包含具体版式名、尺寸和三个构图名。它们与这个目录中的一页和三个构图分别吻合。原来的版式字段只写了格数，无法据此还原其自动选版规则。安装目录后，`auto:N` 和 `page_N` 仍输出原文字模板。
+
+在后端停止时，把 `$package` 设为已安装的兼容包目录，即含 `story.py` 的目录。下面的[安装脚本](../scripts/compat/stage_story_layout.py)在本机核对七个文件的 SHA-256，保留上游 MIT 许可和编译器，不安装图片、模型、Web 路由或额外节点。仅明确指定 `--fetch` 时联网。若已有该提交的源文件，可改为 `--source "$env:MOSS_PANEL_SOURCE"`，目录需要保留原始换行。已有 `_panel_dataset` 时脚本拒绝覆盖。
+
+~~~powershell
+$package = Join-Path $env:COMFY_ROOT "custom_nodes/zz_better_cui_compat"
+python -B -s -X utf8 scripts/compat/stage_story_layout.py --package $package --fetch
+~~~
+
+重启后端并确认加载的是兼容节点。在线画布按 R 刷新节点目录后，分镜编辑器可据服务声明展示版式选择器。离线模式需要保存了版式声明的新节点快照。选择器只读取本次后端的 `input.required.layout_override[1].better_cui_layouts`，每个条目包含目录 ID、日文名、英文名、宽高和按阅读顺序排列的归一化多边形。它不包含角色、场景、台词或样例图片。缺少数据、目录不完整或解析失败时不公布选择器数据，文字模板仍可运行。安装或修复可选包后须重启后端再刷新。
+
+在分镜编辑器打开 **整页版式**。横向滚动缩略图可查看同格数的所有版面，蓝色轮廓对应当前分镜，序号按目录的阅读顺序显示。悬停查看名称、ID 和尺寸。正文已有的宽高与目录冲突时，相应缩略图不可选。编辑器打开时固定目录，刷新后重新进入才会使用新目录。
+
+- 点击缩略图只修改草稿的版式 ID。点击 **按格数自动** 恢复 `auto:N` 文字模板。
+- 仅当本节点的 REPORT 唯一直连 ShowText，旧报告中的名称和宽高能唯一匹配，且格数及正文尺寸符合时，才显示 **采用上次报告版式**。旧报告可能对应更早的文档，点击前请核对缩略图和画幅。
+- **应用到节点** 后可以一次撤销。返回并放弃草稿不会更改正文。以上操作都不会提交工作流。
+
+也可在节点的 **layout_override** 中明确填写目录 ID，例如 `catalog_3_straight_01`，也可选择目录中的日文或英文完整名称。填写 `layout.layout_id` 效果相同，外层覆盖优先。版面名称、坐标和尺寸取自[版式目录](https://github.com/sepiablue-ai/ComfyUI-MossPanelDataset/blob/89f12fe8ea22604d2e587695d669060ec4d26d3b/data/layouts.json)。这一路径不需要下游备用值。正文如有宽高，须成对填写并与所选版式一致。先核对报告中的尺寸再运行采样分支。
+
+下面的合成示例可以粘贴到 `json_text`。将外层覆盖设成上述 ID，得到 1024×1536 的三格页。清空外层覆盖后，会按 `auto:3` 返回普通文字。
+
+~~~json
+{
+  "characters": [{"name": "A", "appearance": "blue"}, {"name": "B", "appearance": "red"}],
+  "panels": [
+    {"scene_en": "At the station", "composition": "solo_16", "actors": ["A"]},
+    {"scene_en": "On the train", "composition": "solo_22", "actors": ["A"]},
+    {"scene_en": "At the lake", "composition": "duo_30", "actors": ["A", "B"],
+     "lines": [{"speaker": "A", "text": "早上好！"}]}
+  ],
+  "layout": {"layout_id": "auto:3", "style": "", "width": 1024, "height": 1536,
+             "seed": 42, "steps": 25, "cfg": 3.5}
+}
+~~~
+
+- 目录版式支持 2 到 6 格。每格 `composition` 可留空，或填[构图目录](https://github.com/sepiablue-ai/ComfyUI-MossPanelDataset/blob/89f12fe8ea22604d2e587695d669060ec4d26d3b/data/compositions.json)中的 ID 或完整名称。选择构图时，人物框按 `actors` 顺序分配，人数必须与该构图一致。未知构图会报错。
+- 每格至多三位已登记角色、三句对白，发言人须在该格出场。上游[编译器](https://github.com/sepiablue-ai/ComfyUI-MossPanelDataset/blob/89f12fe8ea22604d2e587695d669060ec4d26d3b/dataset.py)计算人物、画框和气泡坐标，使用以页面中心为原点的 `yxyx` 像素顺序。兼容包保留这些数据。上游默认黑白漫画，非空 `style` 只附加到整页说明，未复刻未知的原插件风格转换或负面提示词生成。
+- 在仓库根目录运行 `python -B -s -X utf8 scripts/compat/story_page_test.py --layout-source "$env:MOSS_PANEL_SOURCE"` 可以离线复测。196 份版式的画框与独立坐标换算一致，涵盖 120 种构图。选择器的 196 项元数据与上游多边形和阅读顺序逐一匹配。损坏的目录不会破坏文字模板。上述三格样本在 ID、日文全名和英文全名下均与上游直接编译的 JSON 完全一致，逐项核对了三格、四个人物框和一个对白框。对照只验证提示词和坐标，未加载 MOSS 生成模型。
 
 ## 验证
 
@@ -71,6 +112,10 @@ python -B -s -X utf8 scripts/compat/story_page_test.py
 
 本轮通过 6 项单元测试。在 ComfyUI 0.45.0 CPU 环境中，独立加载 [story.py](../integrations/better_cui_compat/story.py)，用实时目录编译[合成分镜](../examples/storyboard-copy.json)的 8 个节点。连续两次提交同一份 API 图，仅改变画布备用宽度，逐次核对 5 个文本预览和 PNG 文件头，得到 128×64 与 160×64。图片来自 `EmptyImage`，仅验证宽高和缓存行为。第三次只导出并运行两节点的报告分支，确认尺寸为 160×64，未运行图片分支。过程未加载模型，未执行私人工作流。
 
+
+### 核对目录版式的联机传递
+
+在前面的 `--cpu` 命令后追加 `--layout-source "$env:MOSS_PANEL_SOURCE" --no-wmi`。脚本先把摘要符合要求的目录装入这次测试的临时插件。再从隔离后端取回 196 项声明，用 Rust 导出八节点合成图，向后端提交。除默认的三次检查外，额外核对八个坐标框所在的完整提示词、种子、步数、CFG、版式报告和通过 `/view` 读回的 1024×1536 PNG。预览来自 EmptyImage，只验证画幅接线。未提交私人分镜或调用生产模型。
 
 ### 用分镜参数采样
 

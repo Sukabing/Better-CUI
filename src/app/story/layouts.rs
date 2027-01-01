@@ -1,0 +1,336 @@
+//! 只画后端实际声明的版式。目录随编辑器冻结，后台刷新不能改变用户正要点选的格子。
+//! 选择只修改草稿中的 ID，不拷贝目录、生成提示词或触发任务。
+use super::*;
+use egui::{Align2, FontId, Sense, Shape, Stroke};
+
+struct Page {
+    id: String,
+    name: String,
+    english: String,
+    width: u64,
+    height: u64,
+    panels: Vec<Vec<Pos2>>,
+}
+
+impl Page {
+    /// 目录来自网络或离线 JSON。限制顶点总数并拒绝超出整页的坐标，
+    /// 避免把损坏数据交给 CPU 光栅器，也不靠裁剪伪造一个可选的布局。
+    fn parse(value: &V) -> Option<Self> {
+        let id = value["id"].as_str()?;
+        let name = value["name"].as_str()?;
+        let english = text(&value["name_en"]);
+        let width = value["width"].as_u64()?;
+        let height = value["height"].as_u64()?;
+        let polygons = value["panels"].as_array()?;
+        if id.is_empty()
+            || id.len() > 128
+            || !id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+            || name.is_empty()
+            || name.len() > 256
+            || english.len() > 256
+            || !(1..=16384).contains(&width)
+            || !(1..=16384).contains(&height)
+            || !(1..=32).contains(&polygons.len())
+        {
+            return None;
+        }
+        let mut panels = Vec::new();
+        for polygon in polygons {
+            let points = polygon.as_array()?;
+            if !(3..=32).contains(&points.len()) {
+                return None;
+            }
+            let mut ring = Vec::new();
+            for point in points {
+                let [x, y] = point.as_array()?.as_slice() else {
+                    return None;
+                };
+                let (x, y) = (x.as_f64()?, y.as_f64()?);
+                if !(0.0..=1.0).contains(&x) || !(0.0..=1.0).contains(&y) {
+                    return None;
+                }
+                ring.push(Pos2::new(x as f32, y as f32));
+            }
+            panels.push(ring);
+        }
+        Some(Self {
+            id: id.to_owned(),
+            name: name.to_owned(),
+            english: english.to_owned(),
+            width,
+            height,
+            panels,
+        })
+    }
+
+    fn matches(&self, id: &str) -> bool {
+        !id.is_empty() && (id == self.id || id == self.name || id == self.english)
+    }
+
+    fn fits(&self, layout: &V) -> bool {
+        match (layout.get("width"), layout.get("height")) {
+            (None, None) => true,
+            (Some(w), Some(h)) => w == self.width && h == self.height,
+            _ => false,
+        }
+    }
+
+    fn card(
+        &self,
+        ui: &mut Ui,
+        index: usize,
+        selected: usize,
+        current: bool,
+        enabled: bool,
+    ) -> bool {
+        let (rect, response) = ui.allocate_exact_size(
+            vec2(70., 118.),
+            if enabled {
+                Sense::click()
+            } else {
+                Sense::hover()
+            },
+        );
+        if ui.is_rect_visible(rect) {
+            let painter = ui.painter();
+            let accent = if enabled { BLUE } else { C::GRAY };
+            let fill = if current {
+                C::from_rgb(36, 79, 129)
+            } else if response.hovered() && enabled {
+                C::from_rgb(61, 69, 82)
+            } else {
+                C::from_rgb(28, 31, 38)
+            };
+            painter.rect_filled(rect, 5., fill);
+            let aspect = self.width as f32 / self.height as f32;
+            let size = vec2(62f32.min(90. * aspect), 90f32.min(62. / aspect));
+            let page = egui::Rect::from_center_size(rect.center_top() + vec2(0., 49.), size);
+            painter.rect_filled(
+                page,
+                1.,
+                if enabled {
+                    C::from_gray(234)
+                } else {
+                    C::from_gray(130)
+                },
+            );
+            // 只描边，斜格和凹多边形也不要求三角剖分。编号取阅读顺序，不能按 x 排序。
+            for (i, poly) in self.panels.iter().enumerate() {
+                let points = poly
+                    .iter()
+                    .map(|p| page.min + vec2(p.x * size.x, p.y * size.y))
+                    .collect::<Vec<_>>();
+                let bounds = egui::Rect::from_points(&points);
+                let stroke = if i == selected && enabled {
+                    Stroke::new(1.6, C::from_rgb(20, 107, 204))
+                } else {
+                    Stroke::new(0.8, C::from_gray(48))
+                };
+                painter.add(Shape::closed_line(points, stroke));
+                if bounds.width() >= 10. && bounds.height() >= 11. {
+                    painter.text(
+                        bounds.center(),
+                        Align2::CENTER_CENTER,
+                        i + 1,
+                        FontId::proportional(9.),
+                        stroke.color,
+                    );
+                }
+            }
+            painter.text(
+                rect.center_bottom() - vec2(0., 12.),
+                Align2::CENTER_CENTER,
+                format!("版式 {:02}", index + 1),
+                FontId::proportional(12.),
+                if current { C::WHITE } else { accent },
+            );
+        }
+        let warning = if enabled {
+            ""
+        } else {
+            "\n正文尺寸不匹配，未修改尺寸"
+        };
+        response
+            .on_hover_text(format!(
+                "{}\n{}\n{} · {}×{}{}",
+                self.name, self.english, self.id, self.width, self.height, warning
+            ))
+            .clicked()
+    }
+}
+
+#[derive(Default)]
+pub(super) struct Palette {
+    pages: Vec<Page>,
+    previous: Option<usize>,
+    overridden: bool,
+}
+
+impl Palette {
+    pub(super) fn read(catalog: &V, doc: &V, node: &V) -> Self {
+        let values = list(
+            &catalog["MossJSONPage"]["input"]["required"]["layout_override"][1]["better_cui_layouts"],
+        );
+        if values.is_empty() || values.len() > 512 {
+            return Self::default();
+        }
+        let pages: Vec<_> = values.iter().filter_map(Page::parse).collect();
+        let mut ids = HashSet::new();
+        if pages.iter().any(|page| !ids.insert(&page.id)) {
+            return Self::default();
+        }
+        let previous = Self::report(&pages, doc, node);
+        let overridden = !text(&node["widgets_values"][1]).trim().is_empty()
+            || list(&node["inputs"])
+                .iter()
+                .any(|p| p["name"] == "layout_override" && !p["link"].is_null());
+        Self {
+            pages,
+            previous,
+            overridden,
+        }
+    }
+
+    /// 仅识别本节点报告输出直连的唯一 ShowText。旧报告可能已过期，只提供显式选择，
+    /// 名称和画幅需同时命中目录，绝不把角色、场景或其它缓存文本写入节点。
+    fn report(pages: &[Page], doc: &V, node: &V) -> Option<usize> {
+        let mut links = list(&doc["links"])
+            .iter()
+            .filter(|l| slot(l, 1) == &node["id"] && slot(l, 2) == 6);
+        let link = links.next()?;
+        if links.next().is_some() || slot(link, 4) != 0 {
+            return None;
+        }
+        let dst = list(&doc["nodes"])
+            .iter()
+            .find(|n| &n["id"] == slot(link, 3))?;
+        if dst["type"] != "ShowText|pysssss" || &dst["inputs"][0]["link"] != slot(link, 0) {
+            return None;
+        }
+        let cache = &dst["widgets_values"][0];
+        if let Some(named) = dst["widgets_values_named"].get("text_0")
+            && named != cache
+        {
+            return None;
+        }
+        let line = cache.as_str()?.lines().next()?;
+        let (name, size) = line.split_once("版面=")?.1.split_once('｜')?;
+        let mut hits = pages.iter().enumerate().filter(|(_, page)| {
+            page.matches(name.trim()) && format!("{}×{}", page.width, page.height) == size.trim()
+        });
+        let (index, _) = hits.next()?;
+        hits.next().is_none().then_some(index)
+    }
+
+    pub(super) fn show(&self, ui: &mut Ui, layout: &mut V, count: usize, selected: usize) {
+        if self.pages.is_empty() {
+            return;
+        }
+        let choices: Vec<_> = self
+            .pages
+            .iter()
+            .filter(|p| p.panels.len() == count)
+            .collect();
+        ui.horizontal_wrapped(|ui| {
+            ui.strong(format!("{} 格 · {} 种版式", count, choices.len()));
+            if ui.button("按格数自动").clicked() {
+                layout["layout_id"] = json!(format!("auto:{count}"));
+            }
+        });
+        if self.overridden {
+            ui.colored_label(C::LIGHT_YELLOW, "外层版式覆盖优先，正文选择会保留。");
+        }
+        if let Some(page) = self.previous.map(|i| &self.pages[i])
+            && page.panels.len() == count
+            && page.fits(layout)
+            && ui
+                .button("采用上次报告版式")
+                .on_hover_text(format!(
+                    "{} · {}×{}\n历史报告可能已过期，请核对后应用",
+                    page.name, page.width, page.height
+                ))
+                .clicked()
+        {
+            layout["layout_id"] = json!(page.id);
+        }
+        if choices.is_empty() {
+            return;
+        }
+        egui::ScrollArea::horizontal()
+            .id_salt(("layouts", count))
+            .show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    for (i, page) in choices.iter().enumerate() {
+                        if page.card(
+                            ui,
+                            i,
+                            selected,
+                            page.matches(text(&layout["layout_id"])),
+                            page.fits(layout),
+                        ) {
+                            layout["layout_id"] = json!(page.id);
+                        }
+                    }
+                });
+            });
+        if let Some(page) = choices
+            .iter()
+            .find(|page| page.matches(text(&layout["layout_id"])))
+        {
+            ui.label(format!("{} × {} · {}", page.width, page.height, page.name));
+        }
+    }
+}
+
+#[test]
+fn layout_rejects_invalid_points_and_stale_reports() {
+    let meta = json!({"id":"safe","name":"单格","width":128,"height":64,
+        "panels":[[[0.,0.],[1.,0.],[1.,1.],[0.,1.]]]});
+    let page = Page::parse(&meta).unwrap();
+    assert!(!page.fits(&json!({"width":64,"height":128})));
+    let mut invalid = meta.clone();
+    invalid["panels"][0][1][1] = json!(1.2);
+    assert!(Page::parse(&invalid).is_none());
+    let mut doc = json!({"links":[[1,1,6,2,0,"STRING"]],"nodes":[{
+        "id":2,"type":"ShowText|pysssss","inputs":[{"link":1}],
+        "widgets_values":["版面=单格 ｜ 64×128"]}]});
+    let node = json!({"id":1});
+    let pages = [page];
+    assert_eq!(Palette::report(&pages, &doc, &node), None);
+    doc["nodes"][0]["widgets_values"][0] = json!("版面=单格 ｜ 128×64");
+    doc["nodes"][0]["widgets_values_named"] = json!({"text_0":"旧记录"});
+    assert_eq!(Palette::report(&pages, &doc, &node), None);
+    doc["nodes"][0]["widgets_values_named"] = V::Null;
+    doc["links"][0][2] = json!(0);
+    assert_eq!(Palette::report(&pages, &doc, &node), None);
+}
+
+/// 只在内存副本上点选本地三格样本的历史版面，不向后端发送样本或打印其正文。
+#[test]
+#[ignore = "需要本地版式目录与含已知三格报告的副本"]
+fn storyboard_catalog_layouts() -> Result<()> {
+    let path = std::env::var("BETTER_CUI_STORY_WORKFLOW")?;
+    let doc = load(std::path::Path::new(&path))?;
+    let mut app = App::new(doc.clone(), None, String::new());
+    app.catalog =
+        serde_json::from_slice(&std::fs::read(std::env::var("BETTER_CUI_STORY_CATALOG")?)?)?;
+    let idx = list(&doc["nodes"]).iter().position(local).unwrap();
+    app.inspect_node(&doc["nodes"][idx]["id"].to_string())?;
+    app.open_story()?;
+    let editor = app.story.as_ref().unwrap();
+    ensure!(!editor.dirty() && editor.palette.pages.len() == 196);
+    let page = &editor.palette.pages[editor.palette.previous.unwrap()];
+    ensure!(page.id == "catalog_3_straight_01");
+    let mut expected = editor.data.clone();
+    expected["layout"]["layout_id"] = json!(page.id);
+    let ctx = egui::Context::default();
+    for label in ["整页版式", "采用上次报告版式", "应用到节点"] {
+        super::tests::click(&ctx, &mut app, label, 950.);
+    }
+    ensure!(app.story.is_none() && app.undo.len() == 1);
+    ensure!(Editor::new(&app, idx)?.data == expected);
+    app.history(false);
+    ensure!(app.doc == doc);
+    println!("story_palette pages=196 panels=3 previous=matched apply=ok undo=ok");
+    Ok(())
+}

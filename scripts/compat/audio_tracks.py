@@ -65,9 +65,10 @@ def main():
             print(text, end="")
             result.check_returncode()
             phases = re.findall(r"device_phase track=(\d+) speed=([\d.]+) rate=[1-9]\d* readings=[1-9]\d*", text)
-            if (phases != [("2", "1"), ("2", "1"), ("1", "1"), ("1", "0.5"), ("1", "2")]
+            if (phases != [("2", "1"), ("2", "1"), ("1", "1"), ("1", "1"), ("1", "0.5"), ("1", "2")]
                     or not re.search(r"samples=[1-9]\d* peak_local_bytes=0 peak_nonlocal_bytes=0", text)
                     or "1 passed" not in text or not re.search(r"device_clock callbacks=[1-9]\d* ", text)
+                    or "device_reopen failure=injected same_device_retry=ok" not in text
                     or "gain=0 silent=true pause=ok seek=ok switched=ok released=true" not in text):
                 raise RuntimeError("默认声卡的静音回调或播放器时钟验收不完整")
 

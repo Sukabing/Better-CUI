@@ -4,6 +4,7 @@ use super::*;
 use serde_json::value::RawValue;
 use std::collections::HashSet;
 
+mod layouts;
 mod portable;
 mod structure;
 use structure::Change;
@@ -108,6 +109,7 @@ pub(super) struct Editor {
     selected: usize,
     actor: usize,
     layout: bool,
+    palette: layouts::Palette,
     numbers: [String; 3],
     error: String,
     confirm: bool,
@@ -199,6 +201,7 @@ impl Editor {
             selected: 0,
             actor: 0,
             layout: false,
+            palette: layouts::Palette::read(&app.catalog, app.g(), n),
             numbers,
             error: String::new(),
             confirm: false,
@@ -472,6 +475,8 @@ impl Editor {
         ui.add_space(12.);
         if self.layout {
             let layout = &mut self.data["layout"];
+            self.palette
+                .show(ui, layout, self.order.len(), self.selected);
             field(ui, "风格", &mut layout["style"], 1);
             field(ui, "版式 ID", &mut layout["layout_id"], 1);
             for (j, caption) in ["种子", "步数", "CFG"].iter().enumerate() {

@@ -199,14 +199,23 @@ fn media(value: &V) -> Option<&str> {
             .any(|d| host == *d || host.ends_with(&format!(".{d}"))))
     .then_some(raw)
 }
+/// Gelbooru 简略记录可能把缩略图也填到原图字段，不能据此跳过详情。
+fn usable<'a>(p: &'a V, field: &str) -> Option<&'a str> {
+    media(&p[field]).filter(|&s| {
+        p["_gelbooru_preview_only"] != true
+            && !(p["source_site"] == "gelbooru" && p["preview_file_url"] == s)
+    })
+}
+
 fn original(p: &V) -> Option<&str> {
-    ["file_url", "large_file_url"]
-        .into_iter()
-        .filter_map(|k| media(&p[k]))
-        .find(|&s| {
-            p["_gelbooru_preview_only"] != true
-                && !(p["source_site"] == "gelbooru" && p["preview_file_url"] == s)
-        })
+    usable(p, "file_url").or_else(|| usable(p, "large_file_url"))
+}
+
+fn supported_image(ext: &str) -> bool {
+    matches!(
+        ext.to_ascii_lowercase().as_str(),
+        "jpg" | "jpeg" | "png" | "webp" | "tif" | "tiff" | "bmp"
+    )
 }
 fn categories(p: &V) -> [Vec<&str>; 5] {
     let mut seen = HashSet::new();
@@ -256,6 +265,23 @@ impl Rules {
             },
         })
     }
+    /// 插件先对列表中的完整标签串和所有分类执行黑名单，再请求详情。
+    /// 即使详情覆盖了原字段也不能解除列表上的屏蔽，详情中新出现的标签也要检查。
+    fn blacklisted(&self, p: &V) -> bool {
+        !self.blocked.is_empty()
+            && [
+                "tag_string",
+                "tag_string_artist",
+                "tag_string_copyright",
+                "tag_string_character",
+                "tag_string_general",
+                "tag_string_meta",
+            ]
+            .iter()
+            .flat_map(|&k| text(&p[k]).split_whitespace())
+            .any(|t| self.blocked.contains(&t.to_lowercase()))
+    }
+
     fn parse(&self, p: &V) -> Option<Post> {
         let id = key(&p["id"]);
         if !id.parse::<u64>().is_ok_and(|i| i > 0) {
@@ -266,22 +292,10 @@ impl Rules {
             .as_str()
             .filter(|s| !s.is_empty())
             .or_else(|| original.split(['?', '#']).next()?.rsplit('.').next())?;
-        if !matches!(
-            ext.to_lowercase().as_str(),
-            "jpg" | "jpeg" | "png" | "webp" | "tif" | "tiff" | "bmp"
-        ) {
+        if !supported_image(ext) || self.blacklisted(p) {
             return None;
         }
         let groups = categories(p);
-        if groups
-            .iter()
-            .flatten()
-            .copied()
-            .chain(text(&p["tag_string"]).split_whitespace())
-            .any(|t| self.blocked.contains(&t.to_lowercase()))
-        {
-            return None;
-        }
         let tags = groups.map(|g| {
             g.into_iter()
                 .filter(|t| !self.filtered.contains(&normalized(t)))
@@ -337,33 +351,63 @@ pub fn search(
         return Ok((vec![], false));
     }
     let data = posts(client, base, q, page, None)?;
+    let items = select_page(list(&data), &rules, q, cancelled, |id| {
+        posts(client, base, q, 1, Some(id))
+    })?;
+    // 有记录但全部被黑名单过滤时，仍允许翻页。只有后端确实返回空数组才到末页。
+    Ok((items, !list(&data).is_empty()))
+}
+
+/// 手动翻页和按条件抽取共用同一条筛选路径。详情通过回调按需读取，
+/// 无需发起网络请求即可验证被过滤的记录从未触发后续查询。
+fn select_page(
+    data: &[V],
+    rules: &Rules,
+    q: &Query,
+    cancelled: impl Fn() -> bool,
+    mut fetch_detail: impl FnMut(&str) -> Result<V>,
+) -> Result<Vec<Post>> {
     let mut out = Vec::new();
     let mut ids = HashSet::new();
-    for p in list(&data).iter().take(LIMIT) {
+    for p in data.iter().take(LIMIT) {
         if cancelled() {
             break;
         }
         let id = key(&p["id"]);
-        if id.parse::<u64>().is_err() || !ids.insert(id.clone()) {
+        if !id.parse::<u64>().is_ok_and(|v| v > 0) || !ids.insert(id.clone()) {
             continue;
         }
         let mut p = p.clone();
         if q.source == "gelbooru"
             && p["_gelbooru_hydrated"] != true
-            && (original(&p).is_none()
+            // 详情齐备的条件是 file_url 可用且已有分类。large_file_url
+            // 仅供最终选择回退，提前使用会让较小的样图覆盖真正的原图。
+            && (usable(&p, "file_url").is_none()
                 || [0, 1, 2, 4]
                     .iter()
                     .all(|&i| text(&p[format!("tag_string_{}", CATEGORIES[i])]).is_empty()))
         {
-            let detail = posts(client, base, q, 1, Some(&id))?;
-            let Some(item) = list(&detail)
+            // 仅预览的简略记录可能还没有最终文件类型，等详情回来再判定。
+            if rules.blacklisted(&p)
+                || (p["_gelbooru_preview_only"] != true
+                    && p["file_ext"]
+                        .as_str()
+                        .is_some_and(|ext| !ext.is_empty() && !supported_image(ext)))
+            {
+                continue;
+            }
+            let detail = fetch_detail(&id)?;
+            if let Some(item) = list(&detail)
                 .iter()
                 .find(|v| key(&v["id"]) == id)
                 .and_then(V::as_object)
-            else {
+            {
+                p.as_object_mut().context("无效条目")?.extend(item.clone());
+            } else if !detail.as_array().is_some_and(Vec::is_empty) {
+                // 原版在详情为空数组时沿用列表记录，仍须通过下方分级与原图检查。
+                // 返回了其他 ID 或无效数据不能视作空结果，避免误选。
                 continue;
-            };
-            p.as_object_mut().context("无效条目")?.extend(item.clone());
+            }
         }
         if q.allows_rating(&p["rating"])
             && let Some(post) = rules.parse(&p)
@@ -371,8 +415,7 @@ pub fn search(
             out.push(post)
         }
     }
-    // 有记录但全部被黑名单过滤时，仍允许翻页。只有后端确实返回空数组才到末页。
-    Ok((out, !list(&data).is_empty()))
+    Ok(out)
 }
 
 /// 每批从当前筛选起点取最多三页。只读帖子数据，不请求缩略图。输出仍交给
@@ -494,6 +537,77 @@ mod tests {
             api_tags(r"blue sky, tree \(leaf\), order:rank"),
             "blue_sky tree_(leaf) order:rank"
         );
+    }
+
+    #[test]
+    fn gallery_gelbooru_filters_before_detail_and_prefers_full_size() -> Result<()> {
+        let rules = Rules {
+            blocked: HashSet::from(["skip".into()]),
+            filtered: HashSet::new(),
+        };
+        let query = Query {
+            source: "gelbooru",
+            ..Default::default()
+        };
+        // 所有候选都是合成数据。详情会清空列表标签，若只在合并后检查，
+        // 第 1、2 条将错误地出现在结果里。第 4 条只在详情中带有屏蔽标签。
+        let mut rows: Vec<_> = (1..=7).map(|id| json!({
+            "id":id, "source_site":"gelbooru", "rating":"g", "file_ext":"png",
+            "tag_string_artist":"fixture", "preview_file_url":"https://img3.gelbooru.com/preview.png"
+        })).collect();
+        rows[0]["tag_string"] = json!("SKIP");
+        rows[1]["tag_string_artist"] = json!("Skip");
+        rows[2]["large_file_url"] = json!("https://img3.gelbooru.com/sample.png");
+        rows[4]["file_url"] = json!("https://img3.gelbooru.com/known.png");
+        rows[5]["file_ext"] = json!("mp4");
+        rows[6]["large_file_url"] = json!("https://img3.gelbooru.com/fallback.png");
+        let mut requested = Vec::new();
+        let result = select_page(
+            &rows,
+            &rules,
+            &query,
+            || false,
+            |id| {
+                requested.push(id.to_string());
+                if id == "7" {
+                    return Ok(json!([]));
+                }
+                Ok(json!([{
+                    "id": id, "file_url":"https://img3.gelbooru.com/full.png",
+                    "tag_string":"", "tag_string_artist":"new",
+                    "tag_string_meta": if id == "4" { "skip" } else { "" }
+                }]))
+            },
+        )?;
+        assert_eq!(requested, ["3", "4", "7"]);
+        assert_eq!(result.len(), 3);
+        assert_eq!(result[0].id, "3");
+        assert_eq!(result[0].original, "https://img3.gelbooru.com/full.png");
+        assert_eq!(result[1].id, "5");
+        assert_eq!(result[2].id, "7");
+        assert_eq!(result[2].original, "https://img3.gelbooru.com/fallback.png");
+        // 同一条可回退的记录遇到错 ID、占位图或无效分级时，均不能进入候选。
+        let check = |row: &V, detail: V| {
+            select_page(
+                std::slice::from_ref(row),
+                &rules,
+                &query,
+                || false,
+                |_| Ok(detail.clone()),
+            )
+        };
+        let row = &mut rows[6];
+        assert!(check(row, json!([{"id":8}]))?.is_empty());
+        assert!(check(row, V::Null)?.is_empty());
+        row["rating"] = json!("unknown");
+        assert!(check(row, json!([]))?.is_empty());
+        row["rating"] = json!("g");
+        row["_gelbooru_preview_only"] = json!(true);
+        assert!(check(row, json!([]))?.is_empty());
+        row["_gelbooru_preview_only"] = json!(false);
+        row["large_file_url"] = row["preview_file_url"].clone();
+        assert!(check(row, json!([]))?.is_empty());
+        Ok(())
     }
 
     #[test]

@@ -37,7 +37,7 @@ vae/Qwen/qwen_image_vae.safetensors
 
 已装有同名调度器时请沿用原有版本。若 KSampler 的列表缺少 `beta57`，可以把独立目录 [better_cui_beta57](../integrations/better_cui_beta57/) 放到 ComfyUI 的 `custom_nodes` 下，重启后端并在 Better-CUI 按 R 刷新。它与四项节点兼容包分开安装，移除后重启即可恢复。无需改写工作流或将调度器改成 `beta`。
 
-依据 [RES4LYF 对 beta57 的说明](https://github.com/ClownsharkBatwing/RES4LYF/wiki/Model-Nodes/c431413a2a4ae548a28d6b524e6b3ee3af3f1d4b)，本包调用 ComfyUI 自带的 `beta_scheduler`，指定 alpha 为 0.5、beta 为 0.7。注册只在后端发现该包时发生，会给同一服务中的所有用户增加这个选项。已存在的同名条目、默认顺序和处理器原样保留。测试使用 ComfyUI 0.45.0 的调度器接口，其他版本若缺少该接口会明确报错。
+依据 [RES4LYF 对 beta57 的说明](https://github.com/ClownsharkBatwing/RES4LYF/wiki/Model-Nodes/c431413a2a4ae548a28d6b524e6b3ee3af3f1d4b)，本包调用 ComfyUI 自带的 `beta_scheduler`，指定 alpha 为 0.5、beta 为 0.7。若已有插件只注册了菜单或处理器，后端会输出一条警告并保留现状。此时请同时检查下拉框和实际采样，菜单中有名称无法保证后端能执行。注册只在后端发现该包时发生，会给同一服务中的所有用户增加这个选项。已存在的同名条目、默认顺序和处理器原样保留。测试使用 ComfyUI 0.45.0 的调度器接口，其他版本若缺少该接口会明确报错。
 
 ```powershell
 & $py -B -s -X utf8 scripts/compat/beta57_test.py --no-wmi

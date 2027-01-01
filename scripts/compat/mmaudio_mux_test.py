@@ -1,5 +1,6 @@
-"""本地 CPU 回归。只生成测试图和短脉冲，不加载服务、工作流、模型或任何用户素材。"""
+"""本地 CPU 回归。只生成测试片和短脉冲，不加载服务、工作流、模型或任何用户素材。"""
 
+from fractions import Fraction
 import hashlib
 import importlib.util
 import json
@@ -107,6 +108,103 @@ class Timeline(unittest.TestCase):
         self.assertEqual(out[16000], 1)
         self.assertAlmostEqual(float(out[17600]), .5, places=3)
         self.assertEqual(out[19200], 0)
+
+    def test_sync_roundoff(self):
+        # 29/25*25 会得到 28.999…；即使批次完整，上游按 duration 截取时也会丢最后一帧。
+        seen = []
+
+        class Probe:
+            FUNCTION = "run"
+            RETURN_TYPES = ("AUDIO",)
+
+            def run(self, images, duration, **kwargs):
+                seen.append((len(images), int(duration * 25)))
+                return ({"sample_rate": 16000, "waveform": torch.zeros(1, 1, round(duration * 16000))},)
+
+        nodes = SimpleNamespace(NODE_CLASS_MAPPINGS={"MMAudioSampler": Probe},
+                                before_node_execution=lambda: None)
+        counts = [29, 57, 58, 113, 114, 115, 116]
+        # 以整数除法作为独立基准，检查常用整数帧率下整个分块范围的取整方向。
+        for fps in (12, 24, 25, 30, 48, 50, 60, 120):
+            for n in range(1, 4097):
+                self.assertEqual(int(mma._sync_duration(n, fps) * 25), n * 25 // fps, (n, fps))
+        self.assertEqual(int(mma._sync_duration(29, 25.00001) * 25), 28)
+        with patch.dict(sys.modules, {"nodes": nodes}):
+            for n in counts:
+                mma.MMAudioTimelineSampler().sample(
+                    None, None, torch.zeros(n, 1, 1, 3), 25, f"0-{n / 25}: cue", 0, 1, 1.)
+        self.assertEqual(seen, [(n, n) for n in counts])
+
+    def test_minute_mux(self):
+        # 仅复用 02 的时长、载入帧率和五段边界。手工列出预期分块，避免用被测函数自证。
+        cues = (0, 12, 28, 42, 52, 60)
+        bounds = (0, 6, 12, 20, 28, 35, 42, 47, 52, 60)
+        labels = (0, 0, 1, 1, 2, 2, 3, 3, 4)
+        fps, rate = 25, 44100
+        timeline = "\n".join(f"{a}-{b}: cue{i}" for i, (a, b) in enumerate(zip(cues, cues[1:])))
+        expected = torch.zeros(1, 2, rate * cues[-1])
+        marks = []
+        calls = []
+        for i, start in enumerate(bounds[:-1]):
+            # 左右声道各在块内不同位置插入一个脉冲，便于发现整块移动、错序或声道互换。
+            offsets = (rate // 4 + i * 397, rate // 2 + i * 251)
+            marks.append(offsets)
+            for ch, offset in enumerate(offsets):
+                expected[0, ch, start * rate + offset] = .9
+
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            source = root / "source.mp4"
+            ffmpeg("-f", "lavfi", "-i", "testsrc2=size=64x48:rate=25:duration=60",
+                   "-threads", "2", "-c:v", "mpeg4", source)
+            raw = ffmpeg("-threads", "2", "-i", source, "-filter_threads", "1", "-vf", "scale=8:6",
+                         "-pix_fmt", "rgb24", "-threads", "1", "-f", "rawvideo", "-")
+            batch = torch.frombuffer(bytearray(raw), dtype=torch.uint8).reshape(-1, 6, 8, 3).float() / 255
+            self.assertEqual(len(batch), fps * cues[-1])
+            frames = [[a * fps, b * fps] for a, b in zip(bounds, bounds[1:])]
+
+            case = self
+
+            class Probe:
+                FUNCTION = "run"
+                RETURN_TYPES = ("AUDIO",)
+
+                def run(self, images, duration, seed, prompt, **kwargs):
+                    i = len(calls)
+                    first, stop = frames[i]
+                    case.assertTrue(torch.equal(images, batch[first:stop]))
+                    case.assertEqual((seed, prompt), (42 + i, f"cue{labels[i]}"))
+                    calls.append(round(duration * rate))
+                    # 模拟模型按步长补齐，在尾部写入非零哨兵，任何漏裁都会破坏完整 PCM 相等性。
+                    wave = torch.zeros(1, 2, calls[-1] + 512)
+                    wave[..., -512:] = -.5
+                    for ch, offset in enumerate(marks[i]):
+                        wave[0, ch, offset] = .9
+                    return ({"sample_rate": rate, "waveform": wave},)
+
+            nodes = SimpleNamespace(NODE_CLASS_MAPPINGS={"MMAudioSampler": Probe},
+                                    before_node_execution=lambda: None)
+            with patch.dict(sys.modules, {"nodes": nodes}):
+                audio, info = mma.MMAudioTimelineSampler().sample(None, None, batch, fps, timeline, 42, 1, 1.)
+            self.assertEqual(calls, [(b - a) * rate for a, b in zip(bounds, bounds[1:])])
+            self.assertEqual(json.loads(info), {"frames": frames, "fps": fps,
+                                                "sample_rate": rate, "samples": expected.shape[-1]})
+            self.assertTrue(torch.equal(audio["waveform"], expected))
+            path, _ = mma._mux(audio, source.name, "result", "192k", False, root, root)
+            self.assertEqual(video_hash(source), video_hash(path))
+            video, sound = streams(path)
+            self.assertEqual(int(video["nb_frames"]), len(batch))
+            self.assertEqual((sound["codec_name"], int(sound["sample_rate"])), ("aac", rate))
+            for stream in (video, sound):
+                self.assertEqual(int(stream["start_pts"]), 0)
+                self.assertEqual(int(stream["duration_ts"]) * Fraction(stream["time_base"]), cues[-1])
+
+            # AAC 最后一帧允许解码器保留编码填充，轨道时长仍须精确，逐段核对解码后峰位。
+            pcm = decode(path, 0)
+            self.assertTrue(0 <= len(pcm) - expected.shape[-1] < 1024)
+            for i, (start, stop) in enumerate(zip(bounds, bounds[1:])):
+                peaks = pcm[start * rate:stop * rate].abs().argmax(dim=0)
+                self.assertTrue((abs(peaks - torch.tensor(marks[i])) < 5).all(), (i, peaks))
 
 
 class Mux(unittest.TestCase):

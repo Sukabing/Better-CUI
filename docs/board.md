@@ -12,7 +12,7 @@
 - **后端支持扩展布局**时，新建节点会沿用目录里的随机开关、数量、种子和策略默认值，并补齐图库编辑器所需的隐藏字段。导入旧固定列表会明确关闭随机开关，即使扩展版默认开启随机也会保留原列表。
 - **仍需随机选图**时，可连接匹配的扩展版后端，或在固定版后端使用下方的「按条件抽取并运行」。若只想在已有候选中挑选，可选择列表抽取。
 
-本机工作流记录的[插件版本](https://github.com/Aaalice233/ComfyUI-Danbooru-Gallery/blob/bd310af9b292da7a5b491c7b3c485d560a4857cf/py/danbooru_gallery/danbooru_gallery.py#L1728-L1753)只声明固定选图。前端测试在内存中按已保存的端口补充三个随机参数声明，并验证一份本机工作流在两种目录下的恢复。未运行原扩展的随机算法，未把模拟目录计入直接兼容率。[复测记录](board-api-test.txt)
+本机工作流记录的[插件版本](https://github.com/Aaalice233/ComfyUI-Danbooru-Gallery/blob/bd310af9b292da7a5b491c7b3c485d560a4857cf/py/danbooru_gallery/danbooru_gallery.py#L1728-L1753)只声明固定选图。[另外核对的上游提交](https://github.com/Aaalice233/ComfyUI-Danbooru-Gallery/blob/663897c74d5aabf4437ae31381c16328472dc8f5/py/danbooru_gallery/danbooru_gallery.py#L2069-L2094)同样未声明随机输入。前端测试在内存中按已保存的端口补充三个随机参数声明，并验证一份本机工作流在两种目录下的恢复。未运行原扩展的随机算法，未把模拟目录计入直接兼容率。[复测记录](board-api-test.txt)
 
 ## 运行时临时抽取
 
@@ -32,6 +32,16 @@
 ~~~
 
 本轮在隔离服务用[合成样例](../examples/board-branches.json)回放了两次按钮点击，分别只接提示词、同时接图片和提示词。两次各访问三页，排除了重复编号、重复地址、黑名单与分级不符的条目。每批种子 42、43 分别抽到编号 102、101，下一种子为 44。四次排队均返回预期文本，两张色卡的颜色与抽取顺序一致，四份历史记录与实际执行吻合。缩略图请求为零，纯文本任务的候选与执行图均没有图片地址。验证过程只使用本机合成图库，没有访问线上图库。
+
+### 列表过滤与详情补全
+
+按[固定版的列表过滤](https://github.com/Aaalice233/ComfyUI-Danbooru-Gallery/blob/bd310af9b292da7a5b491c7b3c485d560a4857cf/js/danbooru_gallery/danbooru_gallery.js#L2187-L2222)和[详情补全逻辑](https://github.com/Aaalice233/ComfyUI-Danbooru-Gallery/blob/bd310af9b292da7a5b491c7b3c485d560a4857cf/js/danbooru_gallery/danbooru_gallery.js#L2238-L2297)，Gelbooru 列表中已命中黑名单的帖子不会再请求详情。已有分类但只有 `large_file_url` 时仍查询详情，优先采用 `file_url`。详情返回空数组时，沿用列表中通过分级和媒体地址检查的记录，允许使用 `large_file_url`，仍排除仅供预览的占位图。非空详情不含匹配 ID 时跳过该条，网络或响应格式错误会中止本页查询。Better-CUI 还会复查详情里新增的屏蔽标签，手动预览与运行时抽取共用这套规则。
+
+[离线对照](../scripts/compat/board_hydration.py)需要 Node.js，将 [固定提交的原始 JS](https://raw.githubusercontent.com/Aaalice233/ComfyUI-Danbooru-Gallery/bd310af9b292da7a5b491c7b3c485d560a4857cf/js/danbooru_gallery/danbooru_gallery.js) 以未转换换行符的原始字节保存在本机，设置 `$js` 指向该文件。脚本核对 SHA-256 后只运行列表过滤、详情判断和地址选择函数，七条帖子和详情都在内存中生成。原版过滤后剩下 3、4、5、7 号，仅查询 3、4、7 号详情。3 号取得原图，4 号在详情中才出现屏蔽标签，7 号遇到空数组后保留列表中的图片。额外复查后保留 3、5、7 号。可选的 `--test-exe` 运行同一组 Rust 测试，无需启动服务。
+
+~~~powershell
+.\target\test-venv\Scripts\python.exe -B -s -X utf8 scripts/compat/board_hydration.py --js $js --test-exe $testExe
+~~~
 
 ### 先预览一页再确认
 

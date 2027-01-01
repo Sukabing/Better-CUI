@@ -18,6 +18,7 @@ use std::{
 };
 
 mod api_export;
+mod assets;
 mod board_dialog;
 mod box_editor;
 mod branch_check;
@@ -110,6 +111,7 @@ pub struct App {
     dirty: Option<bool>,
     submitting: Option<jobs::Batch>,
     pub jobs: jobs::Drawer,
+    assets: Option<assets::Shelf>,
     models: models::Library,
     completion: models::completion::Completion,
     library: library::Library,
@@ -263,6 +265,7 @@ impl App {
             rx,
             busy: false,
             jobs: Default::default(),
+            assets: None,
             models: Default::default(),
             completion: Default::default(),
             library: Default::default(),
@@ -2567,7 +2570,9 @@ impl App {
                     };
                     match key {
                         Key::H | Key::V if m.is_none() && !i.pointer.any_down() => Some((*key, *m)),
-                        Key::N | Key::M | Key::W | Key::R if m.is_none() => Some((*key, *m)),
+                        Key::N | Key::M | Key::W | Key::R | Key::A if m.is_none() => {
+                            Some((*key, *m))
+                        }
                         Key::M if *m == (egui::Modifiers::ALT | egui::Modifiers::SHIFT) => {
                             Some((*key, *m))
                         }
@@ -2585,6 +2590,7 @@ impl App {
                             self.start(false);
                         }
                     }
+                    Key::A => self.toggle_assets(),
                     Key::N => self.toggle_nodes(),
                     Key::W => self.toggle_library(),
                     Key::M if m.is_none() => self.toggle_models(),
@@ -3167,6 +3173,9 @@ impl App {
             }
             if ui.available_width()>730. && ui.add_enabled(online,Button::selectable(self.library.open,"工作流库")).on_hover_text("浏览后端保存的工作流   W").clicked(){
                 self.toggle_library();
+            }
+            if ui.available_width()>800. && ui.add_enabled(online,Button::selectable(self.assets.is_some(),"素材")).on_hover_text("生成和导入的素材   A").clicked(){
+                self.toggle_assets();
             }
             if ui.add_enabled(online, Button::selectable(self.models.open, "模型")).on_hover_text("模型库   M").clicked() {
                 self.toggle_models();
@@ -4474,6 +4483,7 @@ impl App {
                 });
             });
         });
+        self.assets_panel(ui);
         self.node_library_panel(ui);
         self.library_panel(ui);
         if self.models.open {

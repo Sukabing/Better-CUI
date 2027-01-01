@@ -5,6 +5,7 @@ from pathlib import Path
 import sys
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
+from unittest import TestCase
 
 
 def main():
@@ -50,7 +51,18 @@ def main():
         assert not better_cui_beta57.register(samplers)
         assert samplers.SCHEDULER_HANDLERS["beta57"] is sentinel
         assert samplers.SCHEDULER_NAMES == original + ["beta57"]
-        print(f"beta57 cases=14 core=match different_from_beta={different} existing=preserved")
+        # 名称和实现只装了其中一边时，不能静默假设已有插件可用，也不能覆盖它。
+        for menu in (True, False):
+            names = ["beta57"] if menu else []
+            handlers = {} if menu else {"beta57": sentinel}
+            api = SimpleNamespace(SCHEDULER_NAMES=names, SCHEDULER_HANDLERS=handlers,
+                                  KSampler=SimpleNamespace(SCHEDULERS=names))
+            before = names.copy(), handlers.copy()
+            with TestCase().assertLogs("better_cui_beta57", level="WARNING") as log:
+                assert not better_cui_beta57.register(api)
+            assert (names, handlers) == before and len(log.output) == 1
+            assert f"SCHEDULER_HANDLERS={not menu}" in log.output[0]
+        print(f"beta57 cases=14 core=match different_from_beta={different} existing=preserved partial_warnings=2")
 
 
 if __name__ == "__main__":

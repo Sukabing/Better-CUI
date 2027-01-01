@@ -1,7 +1,7 @@
 //! 仅在用户启用声音时打开系统默认输出设备。音频线程只从有界队列
 //! 取样，缺数据时送静音，不做文件或进程操作，也不改变系统音量。
 use super::{
-    Codec, Info, Player,
+    Codec, Info, Player, Speed,
     decode::{Pipe, draw_waveform},
 };
 use anyhow::{Context, Result, bail};
@@ -18,8 +18,8 @@ use std::{
     path::Path,
     sync::{
         Arc,
-        atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering},
-        mpsc::{Receiver, TryRecvError},
+        atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering},
+        mpsc::{self, Receiver, Sender, TryRecvError},
     },
 };
 
@@ -27,13 +27,29 @@ use std::{
 /// 直到声音接收端释放，切换时不能把旧管道的数据送进新轨。
 type Decoded = (Option<Pipe>, Receiver<Vec<u8>>);
 
+#[cfg(test)]
 pub(super) fn decode_track(player: &Player, rate: u32, channels: u16) -> Result<Decoded> {
-    let path = &player.source.path;
-    let start = player.origin;
-    let track = player.track;
+    decode(
+        &player.source.path,
+        player.info.codec,
+        player.origin,
+        player.track,
+        rate,
+        channels,
+    )
+}
+
+fn decode(
+    path: &Path,
+    codec: Codec,
+    start: f64,
+    track: usize,
+    rate: u32,
+    channels: u16,
+) -> Result<Decoded> {
     // 外部探测的容器可能交织多个音频流和视频包。通用音频文件读取器没有
     // 容器级轨道选择与时间偏移，不能把 0 号音轨当成独立的音频文件打开。
-    if player.info.codec == Codec::Ffmpeg {
+    if codec == Codec::Ffmpeg {
         anyhow::ensure!(!super::internal_only(), "此媒体的声音需要兼容解码器");
     } else {
         match track_samples(path, start, rate, channels, track) {
@@ -46,59 +62,179 @@ pub(super) fn decode_track(player: &Player, rate: u32, channels: u16) -> Result<
     Ok((Some(pipe), rx))
 }
 
-pub struct Sink {
-    _stream: cpal::Stream,
-    _pipe: Option<Pipe>,
-    clock: Arc<AtomicU64>,
-    stopped: Arc<AtomicBool>,
-    rate: u32,
-    volume: Arc<AtomicU8>,
+/// 每个播放器首次启用声音时才创建一个设备线程。切轨、拖动和变速共用它，
+/// 即使系统枚举或关闭设备很慢，也不能阻塞画布或同时打开几十个流。
+pub(super) struct Worker(Sender<Request>);
+
+struct Request {
+    source: Arc<super::Original>,
+    codec: Codec,
+    start: f64,
+    track: usize,
+    speed: Speed,
+    state: Arc<State>,
+    // 仅界面持有发送端。释放 Sink 时自动断开，唤醒当前设备线程。
+    release: Receiver<()>,
 }
-impl Sink {
-    pub fn new(player: &Player) -> Result<Self> {
+
+#[derive(Default)]
+struct State {
+    clock: AtomicU64,
+    rate: AtomicU32,
+    volume: AtomicU8,
+    cancelled: AtomicBool,
+    stopped: AtomicBool,
+    failed: AtomicBool,
+    startup_error: std::sync::OnceLock<String>,
+    #[cfg(all(test, windows, feature = "metrics"))]
+    audit: Option<Arc<device_clock::Audit>>,
+}
+
+pub struct Sink {
+    state: Arc<State>,
+    _release: Sender<()>,
+}
+
+impl Drop for Sink {
+    fn drop(&mut self) {
+        // 回调可能已拿到旧块。无需等待驱动退出，提交前会再次检查本次请求的状态。
+        self.state.cancelled.store(true, Ordering::Release);
+    }
+}
+
+impl Worker {
+    fn spawn() -> Result<Self> {
+        let (tx, rx) = mpsc::channel::<Request>();
+        std::thread::Builder::new()
+            .name("preview-audio".into())
+            .spawn(move || {
+                for request in rx {
+                    let state = &request.state;
+                    if state.cancelled.load(Ordering::Acquire) {
+                        continue;
+                    }
+                    #[cfg(all(test, windows, feature = "metrics"))]
+                    let _guard = state.audit.as_ref().map(|audit| audit.opening());
+                    // CPAL 流不保证可跨线程转移。创建、等待关闭以及析构在同一个线程完成。
+                    // request 持有原文件，直至流和可能存在的 FFmpeg 管道都已回收。
+                    match request.open() {
+                        Ok(Some(resources)) => {
+                            let _ = request.release.recv();
+                            drop(resources);
+                        }
+                        Ok(None) => {}
+                        Err(e) => {
+                            let _ = state.startup_error.set(format!("{e:#}"));
+                        }
+                    }
+                }
+            })
+            .context("声音设备线程启动失败")?;
+        Ok(Self(tx))
+    }
+}
+
+impl Request {
+    /// 打开默认设备前后都允许取消。过期请求不启动解码，尤其不能在切换后突然出声。
+    fn open(&self) -> Result<Option<(cpal::Stream, Option<Pipe>)>> {
         let device = cpal::default_host()
             .default_output_device()
             .context("未找到音频设备")?;
         let config = device.default_output_config()?;
         let rate = config.sample_rate().0;
-        let (pipe, rx) = decode_track(player, rate, config.channels())?;
-        let rx = player.speed.stream(rx, rate, config.channels());
-        let volume = Arc::new(AtomicU8::new(player.volume));
-        let clock = Arc::new(AtomicU64::new(0));
-        let stopped = Arc::new(AtomicBool::new(false));
-        let params = (
-            &device,
-            config.config(),
-            rx,
-            clock.clone(),
-            stopped.clone(),
-            volume.clone(),
-        );
+        anyhow::ensure!(rate > 0 && config.channels() > 0, "无效的音频输出格式");
+        let state = &self.state;
+        if state.cancelled.load(Ordering::Acquire) {
+            return Ok(None);
+        }
+        let (pipe, rx) = decode(
+            &self.source.path,
+            self.codec,
+            self.start,
+            self.track,
+            rate,
+            config.channels(),
+        )?;
+        #[cfg(all(test, windows, feature = "metrics"))]
+        if state.audit.is_some() {
+            anyhow::ensure!(pipe.is_none(), "设备测试不能退回外部管道");
+        }
+        if state.cancelled.load(Ordering::Acquire) {
+            return Ok(None);
+        }
+        let rx = self.speed.stream(rx, rate, config.channels());
+        state.rate.store(rate, Ordering::Release);
+        let params = (&device, config.config(), rx, state.clone());
         let stream = match config.sample_format() {
             SampleFormat::F32 => build::<f32>(params)?,
             SampleFormat::I16 => build::<i16>(params)?,
             SampleFormat::U16 => build::<u16>(params)?,
             _ => bail!("设备音频格式不受支持"),
         };
+        if state.cancelled.load(Ordering::Acquire) {
+            return Ok(None);
+        }
         stream.play()?;
+        Ok(Some((stream, pipe)))
+    }
+}
+
+impl Sink {
+    pub fn new(player: &mut Player) -> Result<Self> {
+        let state = Arc::new(State {
+            volume: AtomicU8::new(player.volume),
+            // 在启动方获取测试线程的观察者。设备线程没有设置该线程局部变量。
+            #[cfg(all(test, windows, feature = "metrics"))]
+            audit: device_clock::observer(),
+            ..Default::default()
+        });
+        let (tx, release) = mpsc::channel();
+        let request = Request {
+            source: player.source.clone(),
+            codec: player.info.codec,
+            start: player.origin,
+            track: player.track,
+            speed: player.speed,
+            state: state.clone(),
+            release,
+        };
+        let worker = match &mut player.audio_worker {
+            Some(worker) => worker,
+            worker => worker.insert(Worker::spawn()?),
+        };
+        if worker.0.send(request).is_err() {
+            player.audio_worker = None;
+            bail!("音频设备线程已退出");
+        }
         Ok(Self {
-            _stream: stream,
-            _pipe: pipe,
-            clock,
-            stopped,
-            rate,
-            volume,
+            state,
+            _release: tx,
         })
     }
+
     pub fn set_volume(&self, volume: u8) {
-        self.volume.store(volume, Ordering::Relaxed);
+        self.state.volume.store(volume, Ordering::Relaxed);
     }
-    /// 即使已经读到文件尾也返回最终提交的样本数。先读停止标志，
-    /// 与回调发布的最后一个块配对，避免切回墙钟时丢失末尾的播放时间。
+
+    /// 只查看当前请求的错误。已取消请求即使迟到报错，也不能让新音轨静音。
+    pub fn error(&self) -> Option<&str> {
+        if self.state.failed.load(Ordering::Acquire) {
+            Some("音频输出中断，请检查默认设备并重新开启声音")
+        } else {
+            self.state.startup_error.get().map(String::as_str)
+        }
+    }
+
+    /// 初始化期间尚无有效采样率，时钟固定在请求位置，不能把设备延迟计入媒体时间。
+    /// 先读停止标志，与回调发布的最后一个块配对，避免切回墙钟时丢失音频尾部。
     pub fn elapsed(&self) -> (f64, bool) {
-        let ended = self.stopped.load(Ordering::Acquire);
+        let ended = self.state.stopped.load(Ordering::Acquire);
+        let rate = self.state.rate.load(Ordering::Acquire);
+        if rate == 0 {
+            return (0., false);
+        }
         (
-            self.clock.load(Ordering::Relaxed) as f64 / self.rate as f64,
+            self.state.clock.load(Ordering::Relaxed) as f64 / rate as f64,
             ended,
         )
     }
@@ -107,9 +243,7 @@ type Config<'a> = (
     &'a cpal::Device,
     cpal::StreamConfig,
     Receiver<Vec<u8>>,
-    Arc<AtomicU64>,
-    Arc<AtomicBool>,
-    Arc<AtomicU8>,
+    Arc<State>,
 );
 /// CPAL 缓冲区长度与解码块长无关。保留跨回调的读指针，缺数据时
 /// 填零但不前进；音轨自身的静音则随普通 PCM 一起计入播放时钟。
@@ -153,36 +287,35 @@ impl Playback {
 mod device_clock;
 
 fn build<T: SizedSample + FromSample<f32>>(
-    (device, config, rx, clock, stop, volume): Config<'_>,
+    (device, config, rx, state): Config<'_>,
 ) -> Result<cpal::Stream> {
     let mut playback = Playback::default();
-    let error = stop.clone();
+    let error = state.clone();
     let channels = usize::from(config.channels);
-    // 仅测试程序挂接输出前的静音检查。在线程创建处取得引用，回调中不访问 TLS。
-    #[cfg(all(test, windows, feature = "metrics"))]
-    let audit = device_clock::observer();
-    #[cfg(all(test, windows, feature = "metrics"))]
-    let failure = audit.clone();
     Ok(device.build_output_stream(
         &config,
         move |buf: &mut [T], _info| {
             let (frames, finished) =
-                playback.fill(buf, &rx, channels, volume.load(Ordering::Relaxed));
+                playback.fill(buf, &rx, channels, state.volume.load(Ordering::Relaxed));
+            if state.cancelled.load(Ordering::Acquire) {
+                buf.fill(T::EQUILIBRIUM);
+                return;
+            }
             #[cfg(all(test, windows, feature = "metrics"))]
-            if let Some(audit) = &audit {
+            if let Some(audit) = &state.audit {
                 audit.check(buf, _info);
             }
-            clock.fetch_add(frames, Ordering::Relaxed);
+            state.clock.fetch_add(frames, Ordering::Relaxed);
             if finished {
-                stop.store(true, Ordering::Release);
+                state.stopped.store(true, Ordering::Release);
             }
         },
         move |_| {
             #[cfg(all(test, windows, feature = "metrics"))]
-            if let Some(audit) = &failure {
+            if let Some(audit) = &error.audit {
                 audit.failed.store(true, Ordering::Release);
             }
-            error.store(true, Ordering::Release);
+            error.failed.store(true, Ordering::Release);
         },
         None,
     )?)
@@ -441,4 +574,65 @@ fn speed_gain_changes_inside_pcm_block_without_clock_reset() {
         assert_eq!(buf, [expected, -expected]);
     }
     assert_eq!(state.fill(&mut [0f32; 2], &rx, 2, 10), (0, true));
+}
+
+/// 用真实通道拦住打开设备的请求，不依赖物理声卡。迟到的回调和错误不能继续控制播放器。
+#[test]
+fn pending_device_switch_rejects_stale_clock_and_recovers() -> Result<()> {
+    let (_, mut source) =
+        super::local(&Path::new(env!("CARGO_MANIFEST_DIR")).join("examples/timing.mp4"))?;
+    // 仅借用文件的生命周期，测试专注于声音时钟，不启动视频线程。
+    let info = source.media.as_mut().unwrap();
+    info.video = false;
+    info.tracks.count = 2;
+    info.tracks.default = 0;
+    let mut p = Player::new(Arc::new(source), 160);
+    let (tx, rx) = mpsc::channel();
+    p.audio_worker = Some(Worker(tx));
+    let ctx = egui::Context::default();
+    p.set_volume(0);
+    p.set_muted(false);
+    p.seek(0.5);
+    p.update(&ctx);
+    let old = rx.try_recv()?;
+    // 即使墙钟前进一分钟，未收到任何样本之前也不能自动结束或跳过片头。
+    p.clock = Some(std::time::Instant::now() - Duration::from_secs(60));
+    p.update(&ctx);
+    assert_eq!(p.position(), 0.5);
+    p.select_track(1);
+    assert!(old.state.cancelled.load(Ordering::Acquire));
+    assert!(matches!(
+        old.release.try_recv(),
+        Err(TryRecvError::Disconnected)
+    ));
+    p.update(&ctx);
+    let current = rx.try_recv()?;
+    assert_eq!((current.start, current.track), (0.5, 1));
+    old.state.startup_error.set("过期设备".to_owned()).unwrap();
+    old.state.clock.store(48000, Ordering::Relaxed);
+    p.set_volume(3);
+    p.update(&ctx);
+    assert_eq!(current.state.volume.load(Ordering::Acquire), 3);
+    assert!(p.error.is_empty() && !p.muted && p.position() == 0.5);
+    current.state.rate.store(48000, Ordering::Release);
+    current.state.clock.store(12000, Ordering::Release);
+    p.update(&ctx);
+    assert_eq!(p.position(), 0.75);
+    current.state.failed.store(true, Ordering::Release);
+    p.update(&ctx);
+    assert!(p.audio.is_none() && p.muted && p.error.contains("音频输出中断"));
+    assert_eq!(p.position(), 0.75);
+    assert!(p.playing && p.clock.is_some());
+    p.set_muted(false);
+    p.update(&ctx);
+    let retry = rx.try_recv()?;
+    assert!(p.error.is_empty());
+    retry
+        .state
+        .startup_error
+        .set("设备不可用".to_owned())
+        .unwrap();
+    p.update(&ctx);
+    assert!(p.muted && p.error.contains("设备不可用") && p.position() == 0.75);
+    Ok(())
 }

@@ -1,8 +1,9 @@
 """可选的八端口 MossJSONPage 兼容节点，采用 Better-CUI 原生分镜副本的模板。
 
-只处理调用者交付的 JSON 和本次工作流元数据，无模型、文件、网络或进程操作。
-不能从版式名称推出画幅，也不尝试重现未知插件的排版器。
+默认只处理调用者交付的 JSON 和工作流元数据。明确指定目录版式才读取已安装的
+MossPanelDataset 编译器与数据。节点不下载文件，不启动进程，也不加载模型。
 """
+from functools import lru_cache
 import json
 import math
 
@@ -98,6 +99,81 @@ def _describe(data, layout_id):
     return result
 
 
+@lru_cache(maxsize=1)
+def _palette():
+    """从本机安装的目录生成 Rust 选择器声明。按阅读顺序发送归一化多边形，不传场景数据。"""
+    try:
+        from ._panel_dataset import composition, dataset
+        # 可选数据包缺失或安装不完整时仍须正常公布三个原有输入。预检两份目录，
+        # 避免显示一个缺少构图文件、随后无法解释已有场景的选择器。
+        if not composition.records():
+            return None
+        entries = []
+        ids = set()
+        for item in dataset.load_catalog():
+            spec = item["specification"]
+            dataset.validate_layout(spec)
+            labels = {key: _text(item[key], key) for key in ("id", "name", "name_en")}
+            _require(all(v.strip() for v in labels.values()) and labels["id"] not in ids
+                     and labels["id"] == spec["id"], "目录版式编号或名称错误")
+            ids.add(labels["id"])
+            panels = [dataset.panel_polygon(panel) for panel in spec["panels"]]
+            entries.append({**labels, "width": _integer(spec["width"], "width", 1, 16384),
+                            "height": _integer(spec["height"], "height", 1, 16384),
+                            "panels": panels})
+        # ComfyUI 会多次请求 INPUT_TYPES。验证只做一次，调用者各自拿到一个独立副本，
+        # 避免插件就地修改声明时污染下一次刷新。更换目录后需重新启动服务。
+        return json.dumps(entries, allow_nan=False, separators=(",", ":")) if entries else None
+    except Exception:
+        # 此处仅隔离可选目录的初始化错误。显式版式执行仍需通过上游编译器，不能静默回退。
+        return None
+
+
+def _geometry(data, identifier):
+    """显式布局才使用上游坐标。保留它的分格、构图框和气泡指向，不从 auto 猜版式。"""
+    _require(_palette(), "版式编译器未安装或数据不完整，请核对固定版 MossPanelDataset 或使用 auto:格数")
+    from ._panel_dataset import composition, dataset
+    # 只接受数据集中的完整名称或 ID，输入不参与路径拼接，也不解析成文件。
+    page = dataset.load_layout(identifier)
+    _require(len(page["panels"]) == len(data["panels"]), "所选版式格数与正文不符")
+    width, height = page["width"], page["height"]
+    layout = data["layout"]
+    if "width" in layout or "height" in layout:
+        _require((_integer(layout.get("width"), "width", 1, 16384),
+                  _integer(layout.get("height"), "height", 1, 16384)) == (width, height),
+                 "正文尺寸与目录版式不一致，请核对 width、height")
+
+    # 上游只接受注册的角色、在场发言人和每格至多三句台词，统一交由原编译器校验。
+    # composition 使用与 MossMangaPanel 相同的描述和相对坐标。顺序对应 actors，
+    # 不能按角色表或发言人重新排序，否则气泡会指向另一位角色。
+    cast = {role["name"]: role["appearance"] for role in data["characters"]}
+    panels, selected = [], []
+    for index, source in enumerate(data["panels"], 1):
+        panel = {"scene": source["scene_en"], "actors": source["actors"],
+                 "dialogue": source.get("lines", [])}
+        _require(panel["scene"].strip(), f"第 {index} 格缺少场景描述")
+        choice = source["composition"].strip()
+        if choice:
+            template = composition.load(choice)
+            _require(len(template["boxes"]) == len(panel["actors"]), f"第 {index} 格构图人数不匹配")
+            panel["scene"] += " Composition: " + template["prompt"]
+            panel["composition_boxes"] = template["boxes"]
+            selected.append(template["id"])
+        else:
+            selected.append("-")
+        panels.append(panel)
+    text = dataset.compile_prompt(page, cast=cast, panels=panels)
+    style = layout["style"].strip()
+    if style:
+        # 原始编译器没有风格参数。仅追加调用者明确提供的风格，几何和对白逐项保留。
+        structured = json.loads(text)
+        structured["summary"]["caption"] += " Style: " + style
+        text = dataset.dumps(structured)
+    _require(_size(text) <= _LIMIT, "生成的提示词超过 256 KiB")
+    detail = f'{page["name"]} [{page["id"]}] compositions={",".join(selected)}'
+    return text, width, height, detail, page["name"]
+
+
 def _edges(graph, uid):
     """只取当前执行图以本节点为来源的边。不能把未提交分支里的值当作运行输入。"""
     for key, target in graph.items():
@@ -180,17 +256,20 @@ def _dimensions(layout, uid, edges, extra):
 class StoryPage:
     CATEGORY = "Better-CUI/compat"
     DESCRIPTION = ("独立分镜文字模板。支持 auto:格数 或 page_格数。建议明确填写 layout.width、height。"
-                   "不包含原插件的画格几何排版。")
+                   "已安装可选版式包时可填写完整目录 ID 或名称以生成 MOSS 坐标。")
     RETURN_NAMES = ("PROMPT", "WIDTH", "HEIGHT", "SEED", "STEPS", "CFG", "REPORT", "NEGATIVE")
     RETURN_TYPES = ("STRING", "INT", "INT", "INT", "INT", "FLOAT", "STRING", "STRING")
     FUNCTION = "compose"
 
     @classmethod
     def INPUT_TYPES(cls):
+        options = {"default": ""}
+        if palette := _palette():
+            options["better_cui_layouts"] = json.loads(palette)
         return {
             "required": {
                 "json_text": ("STRING", {"multiline": True, "dynamicPrompts": False}),
-                "layout_override": ("STRING", {"default": ""}),
+                "layout_override": ("STRING", options),
                 "seed_override": ("INT", {"default": -1, "min": -1, "max": _MAX_SEED}),
             },
             "hidden": {"uid": "UNIQUE_ID", "graph": "PROMPT", "extra": "EXTRA_PNGINFO"},
@@ -207,22 +286,35 @@ class StoryPage:
         layout = data["layout"]
         count = len(data["panels"])
         layout_id = _text(layout_override, "layout_override").strip() or layout.get("layout_id")
-        _require(layout_id in (f"auto:{count}", f"page_{count}"),
-                 "版式只支持 auto:格数 或 page_格数，请核对数量和覆盖值")
+        # auto 与 page_N 始终保留原有文字模板。不能因后来安装了编译器而改变既有图。
+        layout_id = _text(layout_id, "版式")
+        plain = layout_id in (f"auto:{count}", f"page_{count}")
+        _require(plain or not layout_id.startswith(("auto:", "page_")), "请核对版式格数和覆盖值")
         override = _integer(seed_override, "seed_override", -1, _MAX_SEED)
         seed = _integer(layout.get("seed") if override == -1 else override, "seed", 0, _MAX_SEED)
         steps = _integer(layout.get("steps"), "steps", 1, 10000)
         cfg = layout.get("cfg")
         _require(type(cfg) in (int, float) and 0 <= cfg <= 100 and math.isfinite(cfg), "cfg 需要 0 至 100")
         edges = list(_edges(graph or {}, str(uid)))
-        (width, height), origin = _dimensions(layout, str(uid), edges, extra)
+        # 两种模式共享原来对角色名、场景字段、对白和大小的检查。
+        prompt = _describe(data, layout_id)
+        label = "兼容模板"
+        if plain:
+            (width, height), origin = _dimensions(layout, str(uid), edges, extra)
+        else:
+            prompt, width, height, layout_id, name = _geometry(data, layout_id)
+            # 延续旧 ShowText 的首行约定，重跑报告后仍能按名称及画幅选择上次版面。
+            origin, label = "panel_dataset", "目录版式"
         negative = _text(layout.get("negative", ""), "negative")
         _require(_size(negative) <= _LIMIT, "负面提示词超过 256 KiB")
         _require(not any(edge[3] == 7 for edge in edges) or negative.strip(),
                  "NEGATIVE 输出已接线，请在 layout.negative 填写负面提示词")
-        report = (f"Better-CUI · 分镜兼容模板 · {count} 格 · {width}×{height}\n"
+        size = f"{width}×{height}"
+        if not plain:
+            size = f"版面={name} ｜ {size}"
+        report = (f"Better-CUI · 分镜{label} · {count} 格 · {size}\n"
                   f"seed={seed} steps={steps} cfg={cfg} layout={layout_id} size_source={origin}")
-        return _describe(data, layout_id), width, height, seed, steps, float(cfg), report, negative
+        return prompt, width, height, seed, steps, float(cfg), report, negative
 
 
 NODE_CLASS_MAPPINGS = {_NODE: StoryPage}

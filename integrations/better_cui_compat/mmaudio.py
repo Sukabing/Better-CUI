@@ -97,11 +97,21 @@ def _plan(timeline, fps, frames, split=8., minimum=0., maximum=8.):
     return parts
 
 
+def _sync_duration(frames, fps):
+    """避免先除后乘把完整的同步帧向下截断，同时保留真正的小数帧。"""
+    duration = frames / fps
+    # 例：29 / 25 * 25 得到 28.999…，上游也会对 duration * 25 取整。
+    # 只在先乘后除能确认跨过整数边界时上移一个浮点单位，不能只补图像批次。
+    if int(duration * 25) < int(frames * 25 / fps):
+        return math.nextafter(duration, math.inf)
+    return duration
+
+
 def _sync_frames(images, fps, left, right):
     """标准采样器取前 25 × 秒数帧，输入其他帧率时必须先让时间范围一致。"""
     import torch
 
-    count = int((right - left) / fps * 25)
+    count = int(_sync_duration(right - left, fps) * 25)
     batch = images[left:right]
     if count == len(batch):
         return batch
@@ -234,7 +244,7 @@ class MMAudioTimelineSampler:
                 if stop > parts[i + 1].end:
                     raise ValueError("重叠时长超过了后续分块")
             left, right = max(0, part.start - context), min(len(images), stop + context)
-            if int((right - left) / fps * 25) < 16:
+            if int(_sync_duration(right - left, fps) * 25) < 16:
                 raise ValueError("MMAudio 同步特征需要至少 16 帧，请延长时段或增大上下文")
             windows.append((left, right, stop))
 
@@ -250,7 +260,7 @@ class MMAudioTimelineSampler:
                     raise ValueError(f"第 {i + 1} 块图像含有非有限值")
                 audio, = run(
                     mmaudio_model=mmaudio_model, feature_utils=feature_utils, images=batch,
-                    duration=(right - left) / fps, steps=steps, cfg=cfg,
+                    duration=_sync_duration(right - left, fps), steps=steps, cfg=cfg,
                     seed=seed if same_seed_for_all else seed + i, prompt=part.prompt,
                     negative_prompt=negative_prompt, mask_away_clip=mask_away_clip,
                     force_offload=force_offload,

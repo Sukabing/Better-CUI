@@ -279,6 +279,7 @@ pub struct Player {
     backend: &'static str,
     decoder: Option<decode::Video>,
     audio: Option<audio::Sink>,
+    audio_worker: Option<audio::Worker>,
     source: Arc<Original>,
     info: Info,
     pub frame: Option<Arc<ColorImage>>,
@@ -328,6 +329,7 @@ impl Player {
                 "ffmpeg_cpu"
             },
             audio: None,
+            audio_worker: None,
             source,
             info,
             frame: None,
@@ -638,6 +640,11 @@ impl Player {
                 self.looping && (self.muted || !self.info.has_audio()),
             )?);
         }
+        if let Some(error) = self.audio.as_ref().and_then(audio::Sink::error) {
+            // 设备启动失败或被移除。保留当前画面和进度，允许用户重试新默认设备。
+            self.error = format!("无法播放声音 · {error}");
+            self.set_muted(true);
+        }
         self.advance_clock(
             Instant::now(),
             self.audio.as_ref().map(audio::Sink::elapsed),
@@ -697,7 +704,11 @@ impl Player {
             self.clock = Some(Instant::now());
             if !self.muted && self.info.has_audio() {
                 match audio::Sink::new(self) {
-                    Ok(sink) => self.audio = Some(sink),
+                    Ok(sink) => {
+                        // 前次输出设备断开后可重新尝试，当前请求单独报告打开错误。
+                        self.error.clear();
+                        self.audio = Some(sink);
+                    }
                     Err(e) => {
                         self.error = format!("无法播放声音 · {e}");
                         self.muted = true;

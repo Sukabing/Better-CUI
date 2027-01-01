@@ -19,13 +19,36 @@ pub(super) fn observer() -> Option<Arc<Audit>> {
 
 #[derive(Default)]
 pub(super) struct Audit {
+    active: AtomicU32,
     calls: AtomicU64,
     nonzero: AtomicBool,
     pub(super) failed: AtomicBool,
     lead_us: AtomicU64,
 }
 
+// 把“界面不再使用”和“设备确已释放”分开检查。等待只在测试线程发生。
+pub(super) struct Guard<'a>(&'a Audit);
+impl Drop for Guard<'_> {
+    fn drop(&mut self) {
+        self.0.active.fetch_sub(1, Ordering::Release);
+    }
+}
+
 impl Audit {
+    pub(super) fn opening(&self) -> Guard<'_> {
+        assert_eq!(self.active.fetch_add(1, Ordering::AcqRel), 0);
+        Guard(self)
+    }
+
+    fn released(&self) -> Result<()> {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while self.active.load(Ordering::Acquire) != 0 {
+            ensure!(Instant::now() < deadline, "未回收声卡");
+            thread::sleep(Duration::from_millis(2));
+        }
+        self.verify()
+    }
+
     /// 在 CPAL 回调中不分配内存、不加锁、不打印。即使软件增益出现回归也必须静音交付。
     pub(super) fn check<T: SizedSample>(&self, buf: &mut [T], info: &cpal::OutputCallbackInfo) {
         if buf.iter().any(|&v| v != T::EQUILIBRIUM) {
@@ -66,18 +89,25 @@ fn advance(
     let mut previous = origin;
     let mut max_late = 0.0_f64;
     let started = Instant::now();
+    let mut max_update = Duration::ZERO;
+    let mut opening_ticks = 0;
     loop {
         ensure!(Instant::now() < deadline, "等待音频回调超时");
         ensure!(player.playing && !player.muted && player.volume == 0 && player.speed == speed);
         let before = player.audio.as_ref().map_or(0., |sink| sink.elapsed().0);
+        let tick = Instant::now();
         player.update(ctx);
+        max_update = max_update.max(tick.elapsed());
+        if player.audio.is_some() && player.position() == origin {
+            opening_ticks += 1;
+        }
         meter.sample()?;
         audit.verify()?;
         ensure!(player.error.is_empty(), "{}", player.error);
         if !player.waiting {
             let sink = player.audio.as_ref().context("设备未启动或提前结束")?;
             let (after, ended) = sink.elapsed();
-            ensure!(!ended && sink.volume.load(Ordering::Relaxed) == 0 && sink._pipe.is_none());
+            ensure!(!ended && sink.state.volume.load(Ordering::Relaxed) == 0);
             let at = player.position();
             ensure!(at >= previous && player.origin == origin);
             let output = (at - origin) / speed.factor();
@@ -101,13 +131,14 @@ fn advance(
                 ensure!(readings > 0 && audit.calls.load(Ordering::Relaxed) > 0);
                 // 此处的差值仅反映已交给界面的帧和已提交的音频，不是显示器或扬声器延迟。
                 println!(
-                    "device_phase track={} speed={} rate={} readings={readings} media_ms={:.2} consumed_ms={:.2} wall_ms={:.2} max_video_late_ms={:.2}",
+                    "device_phase track={} speed={} rate={} readings={readings} media_ms={:.2} consumed_ms={:.2} wall_ms={:.2} max_update_ms={:.3} opening_ticks={opening_ticks} max_video_late_ms={:.2}",
                     player.track + 1,
                     speed.factor(),
-                    sink.rate,
+                    sink.state.rate.load(Ordering::Acquire),
                     (at - origin) * 1000.,
                     output * 1000.,
                     started.elapsed().as_secs_f64() * 1000.,
+                    max_update.as_secs_f64() * 1000.,
                     max_late * 1000.
                 );
                 return Ok(());
@@ -184,6 +215,19 @@ fn silent_device_transport() -> Result<()> {
     assert_eq!((p.track, p.position()), (0, pos));
     assert!(p.audio.is_none() && p.clock.is_none() && p.playing);
     advance(&mut p, &ctx, &mut meter, &audit, Speed::Normal, 0.15)?;
+    // 用真实已启动流注入与 CPAL 错误回调相同的状态，不拔设备、不更改系统设置。
+    // 重开后要真正取得新的样本时钟，旧请求仍被测试持有也不能阻止释放设备。
+    let lost = p.audio.as_ref().unwrap().state.clone();
+    let interrupted = p.position();
+    lost.failed.store(true, Ordering::Release);
+    p.update(&ctx);
+    ensure!(p.muted && p.error.contains("音频输出中断") && p.position() == interrupted);
+    ensure!(p.audio.is_none() && lost.cancelled.load(Ordering::Acquire));
+    audit.released()?;
+    p.set_muted(false);
+    advance(&mut p, &ctx, &mut meter, &audit, Speed::Normal, 0.1)?;
+    ensure!(!Arc::ptr_eq(&lost, &p.audio.as_ref().unwrap().state));
+    println!("device_reopen failure=injected same_device_retry=ok");
     p.set_speed(Speed::Half);
     advance(&mut p, &ctx, &mut meter, &audit, Speed::Half, 0.15)?;
     p.set_speed(Speed::Double);
@@ -199,7 +243,7 @@ fn silent_device_transport() -> Result<()> {
     }
     p.verify_tail(&tail)?;
     assert!(p.audio.is_none() && p.decoder.is_none() && p.clock.is_none());
-    audit.verify()?;
+    audit.released()?;
     meter.report()?;
     println!(
         "device_clock callbacks={} max_cpal_lead_us={} gain=0 silent=true pause=ok seek=ok switched=ok released=true",
@@ -224,11 +268,15 @@ fn silent_device_mux() -> Result<()> {
         std::env::var_os("BETTER_CUI_DEVICE_MUX").context("需要 mux_sync.py 的成片")?,
     );
     ensure!(media::internal_only() && path.ends_with("result.mp4"));
+    // 脚本显式标明片源规格，避免误把低分辨率样片算作 4K 设备验收。
+    let uhd = std::env::var("BETTER_CUI_DEVICE_UHD").as_deref() == Ok("1");
+    let size = if uhd { [3840, 2160] } else { [160, 96] };
+    let preview = if uhd { [1920, 1080] } else { size };
     let mut meter = Meter::new()?;
     let (_, source) = media::local(&path)?;
     let info = source.media.context("缺少视频")?;
     ensure!(
-        info.size == [160, 96]
+        info.size == size
             && info.seconds == SECONDS
             && info.tracks.count == 2
             && info.tracks.default == 0
@@ -256,8 +304,10 @@ fn silent_device_mux() -> Result<()> {
     let mut max_late = 0.0_f64;
     let mut max_start = 0.0_f64;
     let mut max_gap = Duration::ZERO;
+    let mut second_gap = Duration::ZERO;
+    let mut steady_gap = Duration::ZERO;
     // 只保留只读计数器引用，不持有设备。片尾 Player 主动销毁 Sink 后仍可核对总交付量。
-    let mut clock: Option<Arc<AtomicU64>> = None;
+    let mut clock: Option<Arc<State>> = None;
     let mut rate = 0;
     while p.playing {
         ensure!(Instant::now() < deadline, "完整播放超时");
@@ -271,13 +321,13 @@ fn silent_device_mux() -> Result<()> {
         if !p.waiting {
             let at = p.position();
             if let Some(sink) = &p.audio {
-                ensure!(sink.volume.load(Ordering::Relaxed) == 0 && sink._pipe.is_none());
-                let counter = clock.get_or_insert_with(|| sink.clock.clone());
+                ensure!(sink.state.volume.load(Ordering::Relaxed) == 0);
+                let counter = clock.get_or_insert_with(|| sink.state.clone());
                 ensure!(
-                    Arc::ptr_eq(counter, &sink.clock),
+                    Arc::ptr_eq(counter, &sink.state),
                     "连续播放期间重新打开了声卡"
                 );
-                rate = sink.rate;
+                rate = sink.state.rate.load(Ordering::Acquire);
                 let after = sink.elapsed().0;
                 ensure!(
                     p.origin == 0. && before <= at + 1e-9 && at <= after + 1e-9,
@@ -298,7 +348,16 @@ fn silent_device_mux() -> Result<()> {
                 skipped += index - next_frame;
                 next_frame = index + 1;
                 let image = p.frame.as_ref().context("缺少画面像素")?;
-                let white = image[(80, 48)].r() > 128;
+                // 每张画面都检查实际解码器。即使末帧能匹配，途中静默退回
+                // OpenH264 的结果也不能计作 MF 全片播放。
+                if uhd {
+                    ensure!(
+                        p.backend == "in_process_mf_cpu",
+                        "第 {index} 帧未使用 MF 软件解码"
+                    );
+                }
+                ensure!(image.resolution() == preview, "第 {index} 帧预览尺寸错误");
+                let white = image[(preview[0] / 2, preview[1] / 2)].r() > 128;
                 ensure!(white == FLASH.contains(&index), "第 {index} 帧闪烁标志不符");
                 flashes += usize::from(white);
                 // 统计每张新画面首次出现时已过的媒体时间，另统计画面过期仍未替换的时长。
@@ -308,7 +367,14 @@ fn silent_device_mux() -> Result<()> {
                 max_start = max_start.max(offset);
                 let now = Instant::now();
                 if delivered > 0 {
-                    max_gap = max_gap.max(now - last_update);
+                    // 首帧可见后才启动设备。分别记录启动等待与稳定播放，保留含等待的峰值。
+                    let gap = now - last_update;
+                    max_gap = max_gap.max(gap);
+                    if delivered == 1 {
+                        second_gap = gap;
+                    } else {
+                        steady_gap = steady_gap.max(gap);
+                    }
                 }
                 last_update = now;
             }
@@ -323,15 +389,24 @@ fn silent_device_mux() -> Result<()> {
         thread::sleep(Duration::from_millis(2));
     }
     p.verify_tail(&tail)?;
+    println!("device_mux_decoder={} frames={}", p.backend, p.frames);
+    println!(
+        "device_mux_cadence first_to_second_ms={:.2} steady_max_ms={:.2}",
+        second_gap.as_secs_f64() * 1000.,
+        steady_gap.as_secs_f64() * 1000.
+    );
     ensure!(p.audio.is_none() && p.decoder.is_none() && p.clock.is_none() && next_frame == FRAMES);
     ensure!(p.frames + skipped == FRAMES && readings > 0 && rate > 0);
     ensure!(
         audit.calls.load(Ordering::Relaxed) > 0,
         "没有观察到静音回调"
     );
-    let consumed = clock.context("未取得真实声卡时钟")?.load(Ordering::Relaxed);
+    let consumed = clock
+        .context("未取得真实声卡时钟")?
+        .clock
+        .load(Ordering::Relaxed);
     let error = consumed as f64 / f64::from(rate) - SECONDS;
-    audit.verify()?;
+    audit.released()?;
     meter.report()?;
     println!(
         "device_mux track=1 gain=0 silent=true rate={rate} callbacks={} readings={readings} consumed={consumed} error_ms={:.4} wall_ms={:.2} max_cpal_lead_us={} frames={} skipped={skipped} flashes={flashes}/14 max_gap_ms={:.2} max_start_offset_ms={:.2} max_video_late_ms={:.2} tail=match released=true",
@@ -348,6 +423,7 @@ fn silent_device_mux() -> Result<()> {
         error.abs() <= 0.001,
         "实际交付的音频长度与成片相差超过 1 ms"
     );
+    ensure!(skipped == 0 && p.frames == FRAMES, "连续播放发生跳帧");
     ensure!(flashes == FLASH.len(), "有闪烁标记未交付");
     Ok(())
 }

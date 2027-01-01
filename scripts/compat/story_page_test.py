@@ -1,6 +1,6 @@
 """MossJSONPage 兼容模板的契约测试。
 
-默认只用标准库。--cpu 在独立临时目录启动 CPU ComfyUI，固定使用随库示例，
+默认只用标准库。--layout-source 核对离线版式包。--cpu 在独立临时目录启动 CPU ComfyUI，固定使用随库示例，
 不接受外部工作流路径、服务地址或用户模型。运行前请先构建普通发行版。
 """
 import argparse
@@ -54,6 +54,7 @@ class Contract(unittest.TestCase):
 
     def test_output_and_template(self):
         self.assertEqual(list(Page.INPUT_TYPES()["required"]), ["json_text", "layout_override", "seed_override"])
+        self.assertEqual(Page.INPUT_TYPES()["required"]["layout_override"], ("STRING", {"default": ""}))
         self.assertEqual(Page.CATEGORY, "Better-CUI/compat")
         self.assertTrue(math.isnan(Page.IS_CHANGED()))
         result = self.compose()
@@ -149,6 +150,131 @@ class Contract(unittest.TestCase):
                            graph=graph, extra={"workflow": workflow})
 
 
+def three_panels():
+    data = sample()
+    data["layout"] = dict(layout_id="auto:3", style="", seed=42, steps=25, cfg=3.5)
+    data["panels"] = [
+        dict(scene_en="At the station", composition="solo_16", actors=["A"]),
+        dict(scene_en="On the train", composition="solo_22", actors=["A"]),
+        dict(scene_en="At the lake", composition="duo_30", actors=["A", "B"],
+             lines=[dict(speaker="A", text="早上好！")]),
+    ]
+    return data
+
+
+def geometry(folder, source):
+    """用固定的本地源码编译参照，不加载上游 Web API。只提交合成角色与场景。"""
+    from stage_story_layout import stage
+    plugin = folder / "story_geometry"
+    plugin.mkdir()
+    (plugin / "story.py").write_bytes(FILE.read_bytes())
+    stage(plugin, source)
+    sys.path.insert(0, str(folder))
+    try:
+        from story_geometry import story as installed
+        from story_geometry._panel_dataset import composition, dataset
+    finally:
+        sys.path.pop(0)
+
+    data = three_panels()
+    page = dataset.load_layout("catalog_3_straight_01")
+    engine = installed.StoryPage()
+
+    def compose(key):
+        return engine.compose(json.dumps(data), layout_override=key)
+
+    # 直接使用上游编译器生成参考。再核对具体气泡和人物框，防止用相同的错误桥接方式自证。
+    panels = []
+    for panel in data["panels"]:
+        choice = composition.load(panel["composition"])
+        panels.append(dict(scene=panel["scene_en"] + " Composition: " + choice["prompt"],
+                           actors=panel["actors"], composition_boxes=choice["boxes"],
+                           dialogue=panel.get("lines", [])))
+    expected = dataset.compile_prompt(page, cast={"A": "blue", "B": "red"}, panels=panels)
+    example = next(record for record in dataset.load_catalog() if record["id"] == page["id"])
+    for key in (example["id"], example["name"], example["name_en"]):
+        result = compose(key)
+        assert result[0] == expected and result[1:6] == (1024, 1536, 42, 25, 3.5)
+        assert result[6].splitlines()[0].endswith(f"版面={page['name']} ｜ 1024×1536")
+        assert "compositions=solo_16,solo_22,duo_30" in result[6]
+    items = json.loads(expected)["items"]
+    assert [item["bbox"] for item in items] == [
+        [-707, -471, -261, 471], [-662, -179, -298, 179],
+        [-223, -471, 223, 471], [-152, -286, 178, 286],
+        [261, -471, 707, 471], [272, 27, 695, 430],
+        [272, -430, 695, -27], [289, -268, 395, 394],
+    ]
+    assert items[-1]["text"] == "早上好！"
+    data["layout"]["style"] = "ink"
+    styled = json.loads(compose(page["id"])[0])
+    assert styled["items"] == items and styled["summary"]["caption"].endswith("Style: ink")
+    data["layout"].update(width=1024, height=1536)
+    assert compose("")[0] == Page().compose(json.dumps(data))[0]
+    with unittest.TestCase().assertRaisesRegex(ValueError, "版式编译器"):
+        Page().compose(json.dumps(data), layout_override=page["id"])
+    data["layout"]["width"] = 512
+    with unittest.TestCase().assertRaisesRegex(ValueError, "尺寸"):
+        compose(page["id"])
+    data["layout"]["width"] = 1024
+    data["panels"][0]["composition"] = "duo_30"
+    with unittest.TestCase().assertRaisesRegex(ValueError, "构图人数"):
+        compose(page["id"])
+    data["panels"].pop()
+    with unittest.TestCase().assertRaisesRegex(ValueError, "格数"):
+        compose(page["id"])
+    # 对照全目录，交替使用中性场景和一至三人构图。所有页面的每个物体框独立核算。
+    layouts = dataset.load_catalog()
+    choices = composition.catalog()
+    assert (len(layouts), len(choices)) == (196, 120)
+    data["characters"].append(dict(name="C", appearance="green"))
+    # 选择器元数据经过一次与 /object_info 相同的 JSON 序列化，逐一检查上游读序和形状。
+    required = json.loads(json.dumps(engine.INPUT_TYPES()))["required"]
+    assert list(required) == ["json_text", "layout_override", "seed_override"]
+    kind, options = required["layout_override"]
+    assert kind == "STRING" and options["default"] == ""
+    palette = options["better_cui_layouts"]
+    assert len(palette) == len(layouts)
+    for i, layout in enumerate(layouts):
+        spec = layout["specification"]
+        assert palette[i] == dict(id=layout["id"], name=layout["name"], name_en=layout["name_en"],
+                                  width=spec["width"], height=spec["height"],
+                                  panels=[dataset.panel_polygon(p) for p in spec["panels"]])
+        data["panels"] = [dict(scene_en="Meadow", actors=[], composition="") for _ in spec["panels"]]
+        if i < len(choices):
+            choice = choices[i]
+            data["panels"][0].update(actors=list("ABC"[:len(choice["boxes"])]), composition=choice["id"])
+        prompt, w, h, *_ = compose(layout["id"])
+        assert (w, h) == (spec["width"], spec["height"])
+        content = json.loads(prompt)["items"]
+        frames = [item["bbox"] for item in content if item["label"] == "object"]
+        expected_frames = [[round(y*h)-h//2, round(x*w)-w//2, round(b*h)-h//2, round(r*w)-w//2]
+                           for x, y, r, b in (panel["bbox"] for panel in spec["panels"])]
+        assert frames == expected_frames
+        if i < len(choices):
+            assert sum(item["label"] == "character" for item in content) == len(choice["boxes"])
+    # 模拟目录损坏或只有部分文件。只改临时副本，重置缓存模拟重启，不能影响文字模式。
+    exposed = engine.INPUT_TYPES()["required"]["layout_override"][1]["better_cui_layouts"]
+    exposed[0]["panels"][0][0][0] = 99
+    assert engine.INPUT_TYPES()["required"]["layout_override"][1]["better_cui_layouts"] == palette
+    good = dataset.CATALOG.read_bytes()
+    damaged = deepcopy(layouts[0])
+    damaged["specification"]["panels"][0]["id"] = 500
+    for body in (b"{", json.dumps(dict(schema_version=1, layouts=[damaged])).encode("utf8")):
+        dataset.CATALOG.write_bytes(body)
+        installed._palette.cache_clear()
+        assert engine.INPUT_TYPES() == Page.INPUT_TYPES()
+    dataset.CATALOG.write_bytes(good)
+    composition.CATALOG.unlink()
+    installed._palette.cache_clear()
+    assert engine.INPUT_TYPES() == Page.INPUT_TYPES()
+    assert engine.compose(json.dumps(sample())) == Page().compose(json.dumps(sample()))
+    with unittest.TestCase().assertRaisesRegex(ValueError, "版式编译器"):
+        compose(page["id"])
+    print("story_geometry layouts=196 compositions=120 sample_boxes=8 aliases=3 upstream=exact "
+          "palette=match damaged=hidden")
+    return expected
+
+
 def fetch(route, data=None):
     request = Request(URL + route, data=None if data is None else json.dumps(data).encode(),
                       headers={"Content-Type": "application/json"})
@@ -157,18 +283,26 @@ def fetch(route, data=None):
 
 
 @contextmanager
-def isolated(folder):
+def isolated(folder, source, no_wmi):
     # 使用唯一模块名核对端点归属。只启用临时目录中的这一份插件。
     with socket.socket() as guard:
         guard.bind(("127.0.0.1", 18221))
     module = "story_" + os.urandom(8).hex()
     plugin = folder/"stage"/"custom_nodes"/module
     plugin.mkdir(parents=True)
-    (plugin/"__init__.py").write_bytes(FILE.read_bytes())
+    (plugin/"story.py").write_bytes(FILE.read_bytes())
+    (plugin/"__init__.py").write_text("from .story import NODE_CLASS_MAPPINGS\n", "utf8")
+    if source:
+        from stage_story_layout import stage
+        stage(plugin, source)
     (folder/"user").mkdir()
     env = {**os.environ, "TEMP": str(folder), "TMP": str(folder), "PYTHONUTF8": "1",
            "PYTHONDONTWRITEBYTECODE": "1", "PYTHONPATH": str(ROOT/"target/test-venv/Lib/site-packages")}
-    args = [sys._base_executable, "-B", "-s", "target/comfy-test/main.py", "--cpu",
+    python = [sys._base_executable, "-B", "-s"]
+    if no_wmi and os.name == "nt":
+        python += ["-c", "import os,runpy,sys;sys.modules['_wmi']=None;sys.argv.pop(0);"
+                   "sys.path[0]=os.path.dirname(sys.argv[0]);runpy.run_path(sys.argv[0],run_name='__main__')"]
+    args = [*python, "target/comfy-test/main.py", "--cpu", "--offline",
             "--listen", "127.0.0.1", "--port", "18221", "--disable-all-custom-nodes",
             "--whitelist-custom-nodes", module, "--disable-auto-launch", "--database-url", "sqlite:///:memory:",
             "--base-directory", str(folder/"stage"), "--input-directory", str(folder/"input"),
@@ -197,8 +331,20 @@ def isolated(folder):
             process.wait(timeout=30)
 
 
-def cpu(folder, catalog):
-    executable = ROOT / "target/release" / ("Better-CUI.exe" if os.name == "nt" else "Better-CUI")
+def execute(graph, doc):
+    job = json.loads(fetch("/prompt", {"prompt": graph,
+                                       "extra_data": {"extra_pnginfo": {"workflow": doc}}}))["prompt_id"]
+    for _ in range(100):
+        item = json.loads(fetch("/history/"+job)).get(job)
+        if item:
+            break
+        time.sleep(.1)
+    if not item or item["status"]["status_str"] != "success":
+        raise RuntimeError("合成分镜执行失败")
+    return item
+
+
+def cpu(folder, catalog, executable, reference):
     meta = catalog[NAME]
     assert meta["category"] == Page.CATEGORY
     assert meta["output"] == list(Page.RETURN_TYPES) and meta["output_name"] == list(Page.RETURN_NAMES)
@@ -223,15 +369,7 @@ def cpu(folder, catalog):
         target["widgets_values_named"]["width"] = target["widgets_values"][0] = w
         expected = Page().compose(**values, uid="1", graph=graph, extra={"workflow": doc})
         assert expected[1:6] == (w, 64, 42, 24, 4.5)
-        job = json.loads(fetch("/prompt", {"prompt": graph,
-                                           "extra_data": {"extra_pnginfo": {"workflow": doc}}}))["prompt_id"]
-        for _ in range(100):
-            item = json.loads(fetch("/history/"+job)).get(job)
-            if item:
-                break
-            time.sleep(.1)
-        if not item or item["status"]["status_str"] != "success":
-            raise RuntimeError("合成分镜执行失败")
+        item = execute(graph, doc)
         outputs = item["outputs"]
         for key, slot in zip(("2","3","4","5","6"), (0,3,4,5,6)):
             assert outputs[key]["text"][0] == str(expected[slot])
@@ -247,26 +385,64 @@ def cpu(folder, catalog):
                     "--export-api", branch], cwd=ROOT, check=True)
     report = json.loads(branch.read_bytes())
     assert set(report) == {"1", "6"} and all(report[k] == graph[k] for k in report)
-    job = json.loads(fetch("/prompt", {"prompt": report,
-                                       "extra_data": {"extra_pnginfo": {"workflow": doc}}}))["prompt_id"]
-    for _ in range(100):
-        item = json.loads(fetch("/history/"+job)).get(job)
-        if item:
-            break
-        time.sleep(.1)
-    assert item and item["status"]["status_str"] == "success" and set(item["outputs"]) == {"6"}
+    item = execute(report, doc)
+    assert set(item["outputs"]) == {"6"}
     message = item["outputs"]["6"]["text"][0]
     assert "160×64" in message and "size_source=report_workflow" in message
     print(f"story_cpu executions=3 report_only=ok text_outputs=5 preview_widths={results} height=64 models=0 private_graphs=0")
+
+    if not reference:
+        return
+    # 使用真实服务返回的目录和 Rust 导出的八节点图。更换正文以外的字段
+    # 会使整图对照失败，原图中的隐式 128×64 不应覆盖明确选中的版式。
+    layouts = meta["input"]["required"]["layout_override"][1]["better_cui_layouts"]
+    assert len(layouts) == 196
+    workflow = json.loads(EXAMPLE.read_bytes())
+    node = workflow["nodes"][0]
+    body = three_panels()
+    body["layout"]["layout_id"] = "catalog_3_straight_01"
+    encoded = json.dumps(body, ensure_ascii=False)
+    node["widgets_values"] = [encoded, "", -1]
+    expected = dict(json_text=encoded, layout_override="", seed_override=-1)
+    node["widgets_values_named"] = expected
+    src, dest = folder/"geometry.json", folder/"geometry.api.json"
+    src.write_text(json.dumps(workflow), "utf8")
+    subprocess.run([executable, src, "--catalog", file, "--export-api", dest], cwd=ROOT, check=True)
+    actual = json.loads(dest.read_bytes())
+    graph["1"]["inputs"] = expected
+    assert actual == graph
+    outputs = execute(actual, workflow)["outputs"]
+    # 参照由固定版式源码直接编译，在 geometry() 中已独立验证全部气泡与人物框。
+    assert outputs["2"]["text"][0] == reference
+    assert [outputs[str(i)]["text"][0] for i in range(3, 6)] == ["42", "25", "3.5"]
+    report = outputs["6"]["text"][0]
+    assert "1024×1536" in report and report.endswith(
+        "[catalog_3_straight_01] compositions=solo_16,solo_22,duo_30 size_source=panel_dataset")
+    image, = outputs["8"]["images"]
+    assert image["type"] == "temp"
+    png = fetch("/view?"+urlencode(image))
+    assert png[:8] == b"\x89PNG\r\n\x1a\n"
+    assert int.from_bytes(png[16:20], "big") == 1024 and int.from_bytes(png[20:24], "big") == 1536
+    print("story_geometry_cpu layouts=196 nodes=8 boxes=8 prompt=exact preview=1024x1536")
 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--cpu", action="store_true", help="额外运行隔离 ComfyUI 端到端测试")
+    parser.add_argument("--layout-source", type=Path, help="额外对照固定版本的本地 MossPanelDataset 源码")
+    parser.add_argument("--no-wmi", action="store_true", help="Windows 机器信息查询阻塞时使用后备查询")
+    parser.add_argument("--exe", type=Path, default=ROOT / "target/release" /
+                        ("Better-CUI.exe" if os.name == "nt" else "Better-CUI"))
     args = parser.parse_args()
+    reference = None
+    if not __debug__:
+        parser.error("版式对照需要启用 Python 断言")
     if not unittest.TextTestRunner(verbosity=2).run(unittest.defaultTestLoader.loadTestsFromTestCase(Contract)).wasSuccessful():
         raise SystemExit(1)
+    if args.layout_source:
+        with TemporaryDirectory(prefix="better-cui-layout-") as tmp:
+            reference = geometry(Path(tmp), args.layout_source.resolve(strict=True))
     if args.cpu:
         with TemporaryDirectory(prefix="better-cui-story-") as tmp:
-            with isolated(Path(tmp)) as catalog:
-                cpu(Path(tmp), catalog)
+            with isolated(Path(tmp), args.layout_source, args.no_wmi) as catalog:
+                cpu(Path(tmp), catalog, args.exe.resolve(strict=True), reference)

@@ -58,6 +58,7 @@ impl App {
         self.finder = None;
         self.geometry = None;
         self.library = Default::default();
+        self.assets = None;
         self.jobs = Default::default();
         self.models = Default::default();
         self.completion = Default::default();

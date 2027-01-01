@@ -14,7 +14,7 @@ pub(crate) struct Profile {
     pub name: String,
 }
 impl Profile {
-    fn scope<B>(&self, request: RequestBuilder<B>) -> RequestBuilder<B> {
+    pub(in crate::app) fn scope<B>(&self, request: RequestBuilder<B>) -> RequestBuilder<B> {
         if self.id.is_empty() {
             request
         } else {
