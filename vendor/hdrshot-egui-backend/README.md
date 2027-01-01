@@ -7,6 +7,7 @@
 - `src/render.rs` 将明显在当前行区间外的三角形剔除。整帧分行直绘时，至少 128 个三角形的网格在校正绕序时按每 32 个三角形收集纵向范围，范围外的整块可以跳过。分块不改变索引顺序，矩形仍能跨块合并。传入上一帧时不建索引。`with_block_index(false)` 供同机对照。`src/raster/tri.rs` 和 `rect.rs` 对读写的行号做偏移，保留原坐标系的边函数和插值顺序。没有新增裸指针并发写入。
 - `src/color/avx2.rs` 在 AVX2 路径按八个 RGBA 像素处理半透明底色、固定着色纹理和普通图像。纹理尾部四像素直接读写，其余不足一组的纹理尾部使用按像素屏蔽的读写。逐像素插值产生的颜色仍按原顺序取值。CPU 指令集选择方式不变。[对照方法](../../docs/rgba-spans.md)覆盖非整组宽度、透明通道和独立原版光栅器。
 - `src/raster/tri.rs` 对纹理恒定、横向颜色步长为零的渐变行仅计算一次源色。保持 8 位颜色乘法和纵向浮点步进，非零步长沿用逐像素累加。[面板对照](../../docs/panel-cpu.md)检查不同 DPI、轻微斜率和有色纹理。
+- `src/egui_texture.rs` 在原有纹理上连续写入全宽增量，较窄的增量按行写入。保留更新顺序、预乘颜色及 RGBA 和 BGRA 通道顺序。[像素对照](../../src/native/texture_checks.rs)另含只测量纹理更新的用例。在项目根目录运行 `cargo test --release --locked texture_copy_trace -- --ignored --nocapture --test-threads=1` 可交替测量本地版本和独立发布版。
 - 修改分行逻辑后，请在项目根目录运行 `cargo test --release --locked native::checks`。启用 metrics 可按[实测说明](../../docs/raster.md)进行工作流对照。
 
 以下是原始上游说明。

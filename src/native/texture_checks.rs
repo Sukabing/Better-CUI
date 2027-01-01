@@ -1,7 +1,9 @@
 //! 对照发布版逐像素检查预览纹理。离线计时使用同一套顶点、裁剪、纹理与 DPI，
 //! 两条路径交替先后，计入光栅阶段的清屏和纹理更新，不包含 UI 生成与窗口提交。
 use super::*;
-use egui::{Color32, ColorImage, TextureOptions, pos2};
+use egui::{
+    Color32, ColorImage, TextureId, TextureOptions, TexturesDelta, epaint::ImageDelta, pos2,
+};
 
 /// 相邻像素刻意跨越高对比度边界。平滑渐变无法充分暴露 UV 步进或舍入误差。
 fn pattern([w, h]: [usize; 2], alpha: bool) -> ColorImage {
@@ -203,6 +205,130 @@ fn texture_span_parallel_threshold_and_return() {
             if matches!(i, 1 | 5) {
                 assert_eq!(rows, 479);
             }
+        }
+    }
+}
+
+// 两个光栅器会多次借用同一批更新。最后一次使用后清空，避免在断言
+// 失败时由 egui 的未处理增量检查引发第二次 panic。
+struct TextureBatch(TexturesDelta);
+
+impl Drop for TextureBatch {
+    fn drop(&mut self) {
+        self.0.clear();
+    }
+}
+
+fn texture_batch(updates: impl IntoIterator<Item = ImageDelta>) -> TextureBatch {
+    let mut delta = TexturesDelta::default();
+    delta
+        .set
+        .entry(TextureId::Managed(1))
+        .or_default()
+        .extend(updates);
+    TextureBatch(delta)
+}
+
+/// 对照独立发布的光栅器。检查替换整层、中间整行、触及右下角的局部写入，
+/// 同一批次内重叠写入必须保持先后次序，周围未更新的像素也要相同。
+#[test]
+fn texture_copy_matches_published_rgba_and_bgra() {
+    // 二次幂尺寸使逐点最近邻采样的 UV 步长精确，确保实际读取最后一个像素。
+    compare_texture_batches([128, 64], TextureOptions::NEAREST);
+    compare_texture_batches([137, 91], TextureOptions::LINEAR);
+}
+
+fn compare_texture_batches([w, h]: [usize; 2], options: TextureOptions) {
+    let rect = Rect::from_min_size(Pos2::ZERO, vec2(w as f32, h as f32));
+    let mut mesh = egui::Mesh::with_texture(TextureId::Managed(1));
+    mesh.add_rect_with_uv(
+        rect,
+        Rect::from_min_max(Pos2::ZERO, pos2(1., 1.)),
+        Color32::WHITE,
+    );
+    let jobs = [egui::ClippedPrimitive {
+        clip_rect: rect,
+        primitive: egui::epaint::Primitive::Mesh(mesh),
+    }];
+    let patch = |at, size, alpha| ImageDelta::partial(at, pattern(size, alpha), options);
+    let batches = [
+        texture_batch([ImageDelta::full(pattern([w, h], true), options)]),
+        texture_batch([patch([0, 0], [w, h], false)]),
+        texture_batch([patch([0, 13], [w, 27], true)]),
+        texture_batch([
+            patch([19, 17], [w - 19, h - 17], false),
+            patch([31, 24], [20, 8], true),
+        ]),
+        texture_batch([patch([w - 1, h - 1], [1, 1], true)]),
+    ];
+    for (order, reference) in [
+        (ColorFieldOrder::Rgba, old::ColorFieldOrder::Rgba),
+        (ColorFieldOrder::Bgra, old::ColorFieldOrder::Bgra),
+    ] {
+        let mut before = old::EguiSoftwareRender::new(reference).with_caching(false);
+        let mut after = EguiSoftwareRender::new(order).with_caching(false);
+        let mut last = vec![];
+        for (frame, TextureBatch(delta)) in batches.iter().enumerate() {
+            let mut lhs = vec![[0; 4]; w * h];
+            let mut rhs = lhs.clone();
+            before.render(
+                &mut old::BufferMutRef::new(&mut lhs, w, h),
+                &jobs,
+                delta,
+                1.,
+            );
+            after.render(&mut BufferMutRef::new(&mut rhs, w, h), &jobs, delta, 1.);
+            assert!(lhs != last, "未覆盖纹理变化，帧 {frame}");
+            let mismatch = lhs.iter().zip(&rhs).position(|(a, b)| a != b);
+            assert_eq!(mismatch, None, "帧 {frame}");
+            last = lhs;
+        }
+    }
+}
+
+/// 两个光栅器复用各自的纹理。无绘制图元，只测量整层增量，不计图像生成。
+#[test]
+#[ignore = "固定画面性能对照，应在独立进程运行"]
+fn texture_copy_trace() {
+    let options = TextureOptions::NEAREST;
+    for size in [[2161, 1231], [2881, 1641]] {
+        let mut before =
+            old::EguiSoftwareRender::new(old::ColorFieldOrder::Rgba).with_caching(false);
+        let mut after = EguiSoftwareRender::new(ColorFieldOrder::Rgba).with_caching(false);
+        let init = texture_batch([ImageDelta::full(
+            ColorImage::filled(size, Color32::TRANSPARENT),
+            options,
+        )]);
+        let updates = [true, false].map(|alpha| {
+            texture_batch([ImageDelta::partial([0, 0], pattern(size, alpha), options)])
+        });
+        let mut times = [vec![], vec![]];
+        let mut target = [[0; 4]];
+        for i in 0..49 {
+            let TextureBatch(delta) = if i == 0 { &init } else { &updates[i % 2] };
+            for j in [i / 2 % 2, 1 - i / 2 % 2] {
+                let start = Instant::now();
+                if j == 0 {
+                    before.render(
+                        &mut old::BufferMutRef::new(&mut target, 1, 1),
+                        &[],
+                        delta,
+                        1.,
+                    );
+                } else {
+                    after.render(&mut BufferMutRef::new(&mut target, 1, 1), &[], delta, 1.);
+                }
+                if i > 8 {
+                    times[j].push(start.elapsed().as_secs_f64() * 1000.);
+                }
+            }
+        }
+        for (name, mut samples) in ["registry", "local"].into_iter().zip(times) {
+            samples.sort_by(f64::total_cmp);
+            println!(
+                "texture_copy size={size:?} renderer={name} n=40 p50_ms={:.3} p95_ms={:.3}",
+                samples[19], samples[37]
+            );
         }
     }
 }

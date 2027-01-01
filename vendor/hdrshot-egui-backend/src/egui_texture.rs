@@ -16,7 +16,6 @@ pub struct EguiTexture {
     /// height - 1
     pub height_extent: i32,
     pub width: usize,
-    #[allow(dead_code)]
     pub height: usize,
     pub fsize: Vec2,
     pub options: TextureOptions,
@@ -46,6 +45,42 @@ impl EguiTexture {
             fsize: vec2(size[0] as f32, size[1] as f32),
             options,
             uv_zero_val,
+        }
+    }
+
+    /// 全宽增量（包括整张连线图）一次连续写入，其余增量逐行裁出目标切片。
+    /// 保留原来的像素次序和预乘颜色，不在更新过程中分配第二张纹理。
+    pub(super) fn update(
+        &mut self,
+        order: ColorFieldOrder,
+        [x, y]: [usize; 2],
+        [w, h]: [usize; 2],
+        pixels: &[Color32],
+    ) {
+        if w == 0 || h == 0 {
+            return;
+        }
+        assert!(x <= self.width && w <= self.width - x);
+        assert!(y <= self.height && h <= self.height - y);
+        let copy = |dst: &mut [[u8; 4]], src: &[Color32]| {
+            let pairs = dst.iter_mut().zip(src);
+            match order {
+                ColorFieldOrder::Rgba => pairs.for_each(|(d, s)| *d = s.to_array()),
+                ColorFieldOrder::Bgra => {
+                    pairs.for_each(|(d, s)| *d = swizzle_rgba_bgra(s.to_array()))
+                }
+            }
+        };
+        let rows = &mut self.data[y * self.width..(y + h) * self.width];
+        if w == self.width {
+            copy(rows, pixels);
+        } else {
+            for (row, src) in rows
+                .chunks_exact_mut(self.width)
+                .zip(pixels.chunks_exact(w))
+            {
+                copy(&mut row[x..x + w], src);
+            }
         }
     }
 
