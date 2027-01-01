@@ -47,8 +47,7 @@ impl Document {
             Kind::Inline { body, .. } => body.clone(),
             Kind::Document => {
                 // 只读构造好的同服务 URL。限制实际读取量，即使后端没有 Content-Length。
-                let bytes = backend::http()
-                    .get(&asset.url)
+                let bytes = backend::media_request(backend::http().get(&asset.url), &asset.owner)
                     .call()?
                     .body_mut()
                     .with_config()

@@ -205,6 +205,22 @@ def geometry(folder, source):
         [272, -430, 695, -27], [289, -268, 395, 394],
     ]
     assert items[-1]["text"] == "早上好！"
+    # 不带宽高的正文直接取目录画幅。正文种子、外层覆盖（含零）、越过一圈和
+    # 最大安全整数都必须与手选 ID 的上游提示词相同，报告首行仍可恢复具体版式。
+    triple = sorted(l["id"] for l in dataset.load_catalog() if len(l["specification"]["panels"]) == 3)
+    assert len(triple) == 39
+    seeded = deepcopy(data)
+    seeded["layout"]["layout_id"] = "seeded:3"
+    for override in (-1, 0, 1, 39, 2**53 - 1):
+        final = 42 if override == -1 else override
+        selected = engine.compose(json.dumps(seeded), seed_override=override)
+        direct = compose(triple[final % 39])
+        assert selected[:3] == direct[:3] and selected[3] == final
+        assert selected[6].splitlines()[0] == direct[6].splitlines()[0]
+        assert f"selection=seeded:3 candidate={final % 39 + 1}/39" in selected[6]
+    assert engine.compose(json.dumps(seeded), layout_override=page["id"])[0] == expected
+    with unittest.TestCase().assertRaisesRegex(ValueError, "格数"):
+        compose("seeded:2")
     data["layout"]["style"] = "ink"
     styled = json.loads(compose(page["id"])[0])
     assert styled["items"] == items and styled["summary"]["caption"].endswith("Style: ink")
@@ -215,6 +231,8 @@ def geometry(folder, source):
     data["layout"]["width"] = 512
     with unittest.TestCase().assertRaisesRegex(ValueError, "尺寸"):
         compose(page["id"])
+    with unittest.TestCase().assertRaisesRegex(ValueError, "尺寸"):
+        compose("seeded:3")
     data["layout"]["width"] = 1024
     data["panels"][0]["composition"] = "duo_30"
     with unittest.TestCase().assertRaisesRegex(ValueError, "构图人数"):
@@ -232,6 +250,7 @@ def geometry(folder, source):
     assert list(required) == ["json_text", "layout_override", "seed_override"]
     kind, options = required["layout_override"]
     assert kind == "STRING" and options["default"] == ""
+    assert options["better_cui_seeded_layout"] is True
     palette = options["better_cui_layouts"]
     assert len(palette) == len(layouts)
     for i, layout in enumerate(layouts):
@@ -245,6 +264,11 @@ def geometry(folder, source):
             data["panels"][0].update(actors=list("ABC"[:len(choice["boxes"])]), composition=choice["id"])
         prompt, w, h, *_ = compose(layout["id"])
         assert (w, h) == (spec["width"], spec["height"])
+        # 参照按上游原始记录分组，不复用兼容层的候选列表或目录排列顺序。
+        n = len(spec["panels"])
+        ids = sorted(l["id"] for l in layouts if len(l["specification"]["panels"]) == n)
+        selected = engine.compose(json.dumps(data), layout_override=f"seeded:{n}", seed_override=ids.index(layout["id"]))
+        assert selected[:3] == (prompt, w, h) and f'[{layout["id"]}]' in selected[6]
         content = json.loads(prompt)["items"]
         frames = [item["bbox"] for item in content if item["label"] == "object"]
         expected_frames = [[round(y*h)-h//2, round(x*w)-w//2, round(b*h)-h//2, round(r*w)-w//2]
@@ -270,8 +294,10 @@ def geometry(folder, source):
     assert engine.compose(json.dumps(sample())) == Page().compose(json.dumps(sample()))
     with unittest.TestCase().assertRaisesRegex(ValueError, "版式编译器"):
         compose(page["id"])
+    with unittest.TestCase().assertRaisesRegex(ValueError, "版式编译器"):
+        compose(f"seeded:{len(data['panels'])}")
     print("story_geometry layouts=196 compositions=120 sample_boxes=8 aliases=3 upstream=exact "
-          "palette=match damaged=hidden")
+          "palette=match damaged=hidden seeded=196/196")
     return expected
 
 
@@ -393,37 +419,45 @@ def cpu(folder, catalog, executable, reference):
 
     if not reference:
         return
-    # 使用真实服务返回的目录和 Rust 导出的八节点图。更换正文以外的字段
-    # 会使整图对照失败，原图中的隐式 128×64 不应覆盖明确选中的版式。
-    layouts = meta["input"]["required"]["layout_override"][1]["better_cui_layouts"]
-    assert len(layouts) == 196
-    workflow = json.loads(EXAMPLE.read_bytes())
-    node = workflow["nodes"][0]
-    body = three_panels()
-    body["layout"]["layout_id"] = "catalog_3_straight_01"
-    encoded = json.dumps(body, ensure_ascii=False)
-    node["widgets_values"] = [encoded, "", -1]
-    expected = dict(json_text=encoded, layout_override="", seed_override=-1)
-    node["widgets_values_named"] = expected
-    src, dest = folder/"geometry.json", folder/"geometry.api.json"
-    src.write_text(json.dumps(workflow), "utf8")
-    subprocess.run([executable, src, "--catalog", file, "--export-api", dest], cwd=ROOT, check=True)
-    actual = json.loads(dest.read_bytes())
-    graph["1"]["inputs"] = expected
-    assert actual == graph
-    outputs = execute(actual, workflow)["outputs"]
-    # 参照由固定版式源码直接编译，在 geometry() 中已独立验证全部气泡与人物框。
-    assert outputs["2"]["text"][0] == reference
-    assert [outputs[str(i)]["text"][0] for i in range(3, 6)] == ["42", "25", "3.5"]
-    report = outputs["6"]["text"][0]
-    assert "1024×1536" in report and report.endswith(
-        "[catalog_3_straight_01] compositions=solo_16,solo_22,duo_30 size_source=panel_dataset")
-    image, = outputs["8"]["images"]
-    assert image["type"] == "temp"
-    png = fetch("/view?"+urlencode(image))
-    assert png[:8] == b"\x89PNG\r\n\x1a\n"
-    assert int.from_bytes(png[16:20], "big") == 1024 and int.from_bytes(png[20:24], "big") == 1536
-    print("story_geometry_cpu layouts=196 nodes=8 boxes=8 prompt=exact preview=1024x1536")
+    # 同一个三格样本分别手选和按种子命中固定版式。第二次只改变正文版式和
+    # 外层种子。两次都经 Rust 完整导出，不能直接改 API 图跳过控件映射。
+    options = meta["input"]["required"]["layout_override"][1]
+    layouts = options["better_cui_layouts"]
+    assert len(layouts) == 196 and options["better_cui_seeded_layout"] is True
+    key = "catalog_3_straight_01"
+    ids = sorted(p["id"] for p in layouts if len(p["panels"]) == 3)
+    index = ids.index(key)
+    assert len(ids) == 39
+    for mode, override in ((key, -1), ("seeded:3", index)):
+        workflow = json.loads(EXAMPLE.read_bytes())
+        node = workflow["nodes"][0]
+        body = three_panels()
+        body["layout"]["layout_id"] = mode
+        encoded = json.dumps(body, ensure_ascii=False)
+        node["widgets_values"] = [encoded, "", override]
+        expected = dict(json_text=encoded, layout_override="", seed_override=override)
+        node["widgets_values_named"] = expected
+        src, dest = folder/f"geometry-{override}.json", folder/f"geometry-{override}.api.json"
+        src.write_text(json.dumps(workflow), "utf8")
+        subprocess.run([executable, src, "--catalog", file, "--export-api", dest], cwd=ROOT, check=True)
+        actual = json.loads(dest.read_bytes())
+        graph["1"]["inputs"] = expected
+        assert actual == graph
+        outputs = execute(actual, workflow)["outputs"]
+        # 参照由固定版式源码直接编译，在 geometry() 中已独立验证全部气泡与人物框。
+        assert outputs["2"]["text"][0] == reference
+        final = 42 if override == -1 else override
+        assert [outputs[str(i)]["text"][0] for i in range(3, 6)] == [str(final), "25", "3.5"]
+        report = outputs["6"]["text"][0]
+        selection = "" if override == -1 else f" selection=seeded:3 candidate={index + 1}/39"
+        assert "1024×1536" in report and report.endswith(
+            f"[{key}] compositions=solo_16,solo_22,duo_30{selection} size_source=panel_dataset")
+        image, = outputs["8"]["images"]
+        assert image["type"] == "temp"
+        png = fetch("/view?"+urlencode(image))
+        assert png[:8] == b"\x89PNG\r\n\x1a\n"
+        assert int.from_bytes(png[16:20], "big") == 1024 and int.from_bytes(png[20:24], "big") == 1536
+    print(f"story_geometry_cpu layouts=196 nodes=8 boxes=8 prompt=exact preview=1024x1536 seeded={index}")
 
 
 if __name__ == "__main__":

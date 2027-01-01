@@ -2477,6 +2477,9 @@ impl App {
             })
         };
         if pressed_once(Key::Escape) {
+            if self.cancel_asset_drag() {
+                return;
+            }
             if self.canvas.cancel_wire() {
                 return;
             }
@@ -4597,6 +4600,7 @@ impl App {
                     );
                 }
                 self.place_from_library(ui, viewport);
+                self.place_asset(ui, viewport);
                 if let Some((idx, pos)) = drop {
                     let at = self.canvas.world(pos);
                     if let Err(e) = self.apply_model(idx, false, at) {

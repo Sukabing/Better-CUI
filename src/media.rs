@@ -620,15 +620,38 @@ impl Player {
             }
         }
     }
+    /// 让声卡初始化和视频定位并行。等待解码时可以填充有界队列，但不能消费 PCM。
+    /// 仅在播放时钟创建前打开设备，避免较短音轨结束后又从头播放。
+    fn prepare_audio(&mut self) {
+        if self.playing
+            && self.clock.is_none()
+            && self.audio.is_none()
+            && !self.muted
+            && self.info.has_audio()
+        {
+            match audio::Sink::new(self) {
+                Ok(sink) => {
+                    // 前次输出设备断开后可重新尝试，当前请求单独报告打开错误。
+                    self.error.clear();
+                    self.audio = Some(sink);
+                }
+                Err(e) => {
+                    self.error = format!("无法播放声音 · {e}");
+                    self.muted = true;
+                }
+            }
+        }
+    }
     fn advance(&mut self, ctx: &Context) -> Result<()> {
         if self.scrubbing || (!self.playing && !self.waiting) {
             return Ok(());
         }
+        self.prepare_audio();
         if self.info.video && self.decoder.is_none() {
             #[cfg(all(windows, feature = "metrics"))]
             self.cadence.first_request.get_or_insert_with(Instant::now);
             // 恢复播放时视频可能要从同步点重建参考帧。保留暂停画面，
-            // 直到目标帧真正到达再启动播放时钟（包括声卡）。
+            // 直到目标帧真正到达再启动播放时钟。提前打开的声卡此时仍只提交静音。
             self.waiting = true;
             self.decoder = Some(decode::Video::open(
                 &self.source.path,
@@ -674,7 +697,7 @@ impl Player {
             {
                 let expired = (-v.until_next(self.at)).max(0.);
                 self.late = self.late.max(expired / self.speed.factor());
-                // 切轨、变速和解除静音后的首轮必须留给下面的声卡初始化。
+                // 切轨、变速和解除静音后的首轮必须等到目标帧才放行预读队列。
                 // 此时设置墙钟会令新音轨在后续所有帧中一直被跳过。
                 if self.clock.is_some()
                     && self.audio.is_none()
@@ -702,18 +725,9 @@ impl Player {
         }
         if self.clock.is_none() {
             self.clock = Some(Instant::now());
-            if !self.muted && self.info.has_audio() {
-                match audio::Sink::new(self) {
-                    Ok(sink) => {
-                        // 前次输出设备断开后可重新尝试，当前请求单独报告打开错误。
-                        self.error.clear();
-                        self.audio = Some(sink);
-                    }
-                    Err(e) => {
-                        self.error = format!("无法播放声音 · {e}");
-                        self.muted = true;
-                    }
-                }
+            if let Some(sink) = &self.audio {
+                // 视频轮询已真正交付目标帧才放行声音。只有音频的文件在同一轮直接放行。
+                sink.start();
             }
         }
         if self.at >= self.info.seconds {

@@ -22,6 +22,8 @@ pub(crate) struct Asset {
     pub node: String,
     pub name: String,
     pub url: String,
+    // 同一条索引记录的列表、缩略图、原件和文本读取必须保持同一个服务端账号。
+    owner: String,
     kind: Kind,
 }
 
@@ -44,6 +46,7 @@ impl Asset {
             }
             .into(),
             url: String::new(),
+            owner: String::new(),
             kind: Kind::Inline {
                 body: body.into(),
                 partial,
@@ -73,8 +76,24 @@ impl Asset {
             node: node.into(),
             name: name.into(),
             url: backend::image_url(base, desc).ok()?,
+            owner: String::new(),
             kind,
         })
+    }
+
+    /// 只用结构化 UUID 定位索引中的原件。文件名仅用于展示与选解码器；
+    /// 远端返回的 preview_url、thumbnail_url 和磁盘路径都不参与请求。
+    pub(crate) fn indexed(
+        base: &str,
+        owner: &str,
+        id: uuid::Uuid,
+        node: &str,
+        name: &str,
+    ) -> Option<Self> {
+        let mut asset = Self::read(base, node, &serde_json::json!({"filename":name}))?;
+        asset.owner = owner.to_owned();
+        asset.url = format!("{base}/api/assets/{id}/content?disposition=inline");
+        Some(asset)
     }
 
     /// JS Object.entries 先按数组下标升序列出整数键，再按插入顺序列出其余键。
@@ -183,6 +202,14 @@ impl History {
             manifest,
             files: None,
         }
+    }
+
+    /// 独立索引已有同任务的文件清单，且可能包含历史已清空的任务。
+    /// 直接创建查看器，避免为每项回查 /jobs 或错误地把任务号当作文件号。
+    pub(crate) fn indexed(ctx: &Context, id: &str, initial: Asset, assets: Vec<Asset>) -> Self {
+        let mut view = Self::request("", id, initial, false);
+        view.setup(ctx, assets, false);
+        view
     }
 
     /// 指定任务的命令行入口。快照没有事件循环，先同步准备代表图和第一屏静态
@@ -468,7 +495,15 @@ impl Files {
             let item = self.slots[current].asset.clone();
             self.full = Some((
                 current,
-                worker(move || backend::load_output(&backend::http(), &item.url, &item.name, 160)),
+                worker(move || {
+                    backend::scoped_output(
+                        &backend::http(),
+                        &item.url,
+                        &item.name,
+                        160,
+                        &item.owner,
+                    )
+                }),
             ));
         }
         if self.preview.is_none()
@@ -479,8 +514,11 @@ impl Files {
                     && self.full.as_ref().is_none_or(|(k, _)| *k != j)
             })
         {
-            let url = self.slots[i].asset.url.clone();
-            self.preview = Some((i, worker(move || backend::job_thumbnail(&url))));
+            let item = self.slots[i].asset.clone();
+            self.preview = Some((
+                i,
+                worker(move || backend::scoped_thumbnail(&item.url, &item.owner)),
+            ));
         }
         if self.full.is_some() || self.preview.is_some() {
             ctx.request_repaint_after(Duration::from_millis(40));
@@ -563,6 +601,7 @@ mod tests {
             node: "7".into(),
             name: "A.png".into(),
             url: "unused".into(),
+            owner: String::new(),
             kind: Kind::Still,
         };
         let mut viewer = History::request("", "offline", a.clone(), false);

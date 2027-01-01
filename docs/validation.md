@@ -2,7 +2,9 @@
 
 目标是让前端进程的显存占用为 0 字节，并在常用工作流上达到原版的交互、参数和输出体验。前端进程指标与整机显存分别记录。Windows 桌面合成、Python 进程和模型占用不计入前端进程。
 
-[五份兼容副本、双轨 4K 和素材侧栏复测](flow-verification-test.txt)汇总本轮结果。分项说明见[分镜版式](story-page.md)、[导演台](segments.md)、[一分钟混流](mmaudio-mux.md)、[图库](board.md)和[素材侧栏](assets.md)。
+[一分钟真实采样、素材拖放和种子选版](sync-live-test.txt)记录本轮结果。接线沿用第二份兼容副本，使用合成视频和五段环境音描述。[混流成片](mmaudio-real.md)保留源画面及完整 60 秒音轨，同次 VHS 预览少约 23 毫秒尾音。另已验证 [素材栏](assets.md)从同名图片中拖入子目录文件，以及[按种子选择分镜版式](story-page.md)。五份副本可编译，生产图的推理效果与完整交互仍未全部验收。
+
+[五份兼容副本、双轨 4K 和素材侧栏复测](flow-verification-test.txt)记录前一轮结果。分项说明见[分镜版式](story-page.md)、[导演台](segments.md)、[一分钟混流](mmaudio-mux.md)、[图库](board.md)和[素材侧栏](assets.md)。
 
 [MMAudio 双路输出](mmaudio-real.md)、[Anima 和 beta57](board-real.md)以及[分镜正负文本编码](story-page.md)分别说明真实模型、合成素材和随机小模型的测试范围。
 

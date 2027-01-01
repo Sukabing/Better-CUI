@@ -129,19 +129,33 @@ def _palette():
         return None
 
 
-def _geometry(data, identifier):
-    """显式布局才使用上游坐标。保留它的分格、构图框和气泡指向，不从 auto 猜版式。"""
-    _require(_palette(), "版式编译器未安装或数据不完整，请核对固定版 MossPanelDataset 或使用 auto:格数")
+def _geometry(data, identifier, seed):
+    """只在显式选版时使用上游坐标。按种子选版和固定版式共用同一套编译与校验。"""
+    catalog = _palette()
+    _require(catalog, "版式编译器未安装或数据不完整，请核对固定版 MossPanelDataset 或使用 auto:格数")
     from ._panel_dataset import composition, dataset
+    count = len(data["panels"])
+    layout = data["layout"]
+    size = None
+    if "width" in layout or "height" in layout:
+        size = (_integer(layout.get("width"), "width", 1, 16384),
+                _integer(layout.get("height"), "height", 1, 16384))
+    selection = ""
+    if identifier.startswith("seeded:"):
+        _require(identifier == f"seeded:{count}", "请核对版式格数和覆盖值")
+        # 只依赖最终种子和目录 ID，避免文件顺序或全局随机数状态改变同一分镜。
+        # 画幅按正文过滤，不读取下游可能过时的控件值。无匹配项时禁止退回文字。
+        candidates = sorted(p["id"] for p in json.loads(catalog)
+                            if len(p["panels"]) == count and (size is None or (p["width"], p["height"]) == size))
+        _require(candidates, "目录没有符合分镜格数和正文尺寸的版式")
+        index = seed % len(candidates)
+        selection = f" selection={identifier} candidate={index + 1}/{len(candidates)}"
+        identifier = candidates[index]
     # 只接受数据集中的完整名称或 ID，输入不参与路径拼接，也不解析成文件。
     page = dataset.load_layout(identifier)
-    _require(len(page["panels"]) == len(data["panels"]), "所选版式格数与正文不符")
+    _require(len(page["panels"]) == count, "所选版式格数与正文不符")
     width, height = page["width"], page["height"]
-    layout = data["layout"]
-    if "width" in layout or "height" in layout:
-        _require((_integer(layout.get("width"), "width", 1, 16384),
-                  _integer(layout.get("height"), "height", 1, 16384)) == (width, height),
-                 "正文尺寸与目录版式不一致，请核对 width、height")
+    _require(size is None or size == (width, height), "正文尺寸与目录版式不一致，请核对 width、height")
 
     # 上游只接受注册的角色、在场发言人和每格至多三句台词，统一交由原编译器校验。
     # composition 使用与 MossMangaPanel 相同的描述和相对坐标。顺序对应 actors，
@@ -171,7 +185,7 @@ def _geometry(data, identifier):
         text = dataset.dumps(structured)
     _require(_size(text) <= _LIMIT, "生成的提示词超过 256 KiB")
     detail = f'{page["name"]} [{page["id"]}] compositions={",".join(selected)}'
-    return text, width, height, detail, page["name"]
+    return text, width, height, detail + selection, page["name"]
 
 
 def _edges(graph, uid):
@@ -256,7 +270,7 @@ def _dimensions(layout, uid, edges, extra):
 class StoryPage:
     CATEGORY = "Better-CUI/compat"
     DESCRIPTION = ("独立分镜文字模板。支持 auto:格数 或 page_格数。建议明确填写 layout.width、height。"
-                   "已安装可选版式包时可填写完整目录 ID 或名称以生成 MOSS 坐标。")
+                   "已安装版式包时可填写完整目录 ID、名称或 seeded:格数。后者按最终种子选择目录版式。")
     RETURN_NAMES = ("PROMPT", "WIDTH", "HEIGHT", "SEED", "STEPS", "CFG", "REPORT", "NEGATIVE")
     RETURN_TYPES = ("STRING", "INT", "INT", "INT", "INT", "FLOAT", "STRING", "STRING")
     FUNCTION = "compose"
@@ -266,6 +280,7 @@ class StoryPage:
         options = {"default": ""}
         if palette := _palette():
             options["better_cui_layouts"] = json.loads(palette)
+            options["better_cui_seeded_layout"] = True
         return {
             "required": {
                 "json_text": ("STRING", {"multiline": True, "dynamicPrompts": False}),
@@ -302,7 +317,7 @@ class StoryPage:
         if plain:
             (width, height), origin = _dimensions(layout, str(uid), edges, extra)
         else:
-            prompt, width, height, layout_id, name = _geometry(data, layout_id)
+            prompt, width, height, layout_id, name = _geometry(data, layout_id, seed)
             # 延续旧 ShowText 的首行约定，重跑报告后仍能按名称及画幅选择上次版面。
             origin, label = "panel_dataset", "目录版式"
         negative = _text(layout.get("negative", ""), "negative")

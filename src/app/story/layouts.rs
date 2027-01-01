@@ -164,13 +164,13 @@ pub(super) struct Palette {
     pages: Vec<Page>,
     previous: Option<usize>,
     overridden: bool,
+    seeded: bool,
 }
 
 impl Palette {
     pub(super) fn read(catalog: &V, doc: &V, node: &V) -> Self {
-        let values = list(
-            &catalog["MossJSONPage"]["input"]["required"]["layout_override"][1]["better_cui_layouts"],
-        );
+        let options = &catalog["MossJSONPage"]["input"]["required"]["layout_override"][1];
+        let values = list(&options["better_cui_layouts"]);
         if values.is_empty() || values.len() > 512 {
             return Self::default();
         }
@@ -188,6 +188,8 @@ impl Palette {
             pages,
             previous,
             overridden,
+            // 旧兼容包只接受固定目录 ID。仅凭有缩略图不能推断支持新语法。
+            seeded: options["better_cui_seeded_layout"] == true,
         }
     }
 
@@ -233,8 +235,24 @@ impl Palette {
             .collect();
         ui.horizontal_wrapped(|ui| {
             ui.strong(format!("{} 格 · {} 种版式", count, choices.len()));
-            if ui.button("按格数自动").clicked() {
+            if ui.button("按格数生成文字").clicked() {
                 layout["layout_id"] = json!(format!("auto:{count}"));
+            }
+            if self.seeded {
+                // 外接输入可能在排队时才确定种子。草稿仅记录模式，让后端用最终值选版。
+                let token = format!("seeded:{count}");
+                let available = choices.iter().filter(|p| p.fits(layout)).count();
+                let button =
+                    egui::Button::new("按种子选版").selected(text(&layout["layout_id"]) == token);
+                if ui
+                    .add_enabled(available > 0, button)
+                    .on_hover_text(format!(
+                        "按最终种子在 {available} 个匹配格数和尺寸的版式中选择，运行后查看报告。"
+                    ))
+                    .clicked()
+                {
+                    layout["layout_id"] = json!(token);
+                }
             }
         });
         if self.overridden {

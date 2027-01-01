@@ -139,7 +139,7 @@ pub(crate) fn assign(node: &mut V, name: &str) {
     crate::vhs::reset_preview(node);
 }
 
-/// 只从成功的上传回执更新当前后端的下拉选项。这样清预览或撤销重做后，
+/// 从成功的上传回执或用户拖入的后端素材路径更新下拉选项。这样清预览或撤销重做后，
 /// 按需读取仍能找到新文件。不能把工作流里未经服务确认的任意路径加入白名单。
 pub(crate) fn remember_image(catalog: &mut V, name: &str) {
     let Some(meta) = catalog.get_mut("LoadImage") else {

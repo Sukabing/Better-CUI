@@ -1,4 +1,4 @@
-"""CPU 隔离验证原版 H3 导演时间线、潜变量续接、Loop 及视频与双声道解码。
+"""CPU 隔离验证 H3 原版导演时间线、Qwen 图文条件、潜变量续接和音视频编解码。
 
 仅在 --fetch-code 时允许请求 stage_director 固定的上游 ZIP。合成条件和随机参数
 在内存中生成，不读私人工作流或训练权重，不打开声卡，不把结果写入用户目录。
@@ -43,7 +43,7 @@ def director_modules(folder, fetch):
     return core_sampling, h3_latent_continue, MiniMaxH3Director
 
 
-def tiny_model(torch):
+def tiny_model(torch, text_dim=5120):
     """交给 ComfyUI 的原 ModelPatcher，保留 FLOW_AV 双路缩放和文本预处理。"""
     from comfy.model_patcher import ModelPatcher
     from comfy.supported_models import MiniMaxH3
@@ -55,7 +55,7 @@ def tiny_model(torch):
         hidden_size=128, num_layers=1, token_refiner_num_layers=1,
         num_attention_heads=1, attention_head_dim=128, ffn_hidden_size=256,
         time_embed_hidden_size=128, time_embed_dim=64,
-        latents_dim=24, audio_latents_dim=32, text_dim=5120,
+        latents_dim=24, audio_latents_dim=32, text_dim=text_dim,
     ))
     # 普通构造器会使用等待加载检查点的空参数。本测试用 PyTorch 默认初始化。
     config.custom_operations = torch.nn
@@ -214,7 +214,7 @@ def decode(torch, plugin, loops, continued):
     torch.manual_seed(941)
     # 直接装配两头单层的原生 ViT，跳过昂贵的 32 头、36 层默认值。
     # 音频仍经过原版七层 BigVGAN 上采样，每个 40 Hz 潜变量时间步生成 800 个双声道采样点。
-    video = MiniMaxH3VideoVAE(encoder=False, decoder=False)
+    video = MiniMaxH3VideoVAE(ch=32, ch_mult=(1,) * 6, num_res_blocks=1, decoder=False)
     video.post_quant_conv = torch.nn.Conv3d(24, 24, 1)
     video.decoder = ViT3DDecoder(heads=2, dim_head=64, num_layers=1)
     audio = MiniMaxH3AudioVAE(encoder_dim=4, latent_dim=64, decoder_dim=128)
@@ -227,7 +227,9 @@ def decode(torch, plugin, loops, continued):
     for part in video, audio:
         part.eval().requires_grad_(False)
         for name, p in part.named_parameters():
-            if p.ndim > 1 and name.endswith("weight"):
+            if name.startswith("encoder.") and name.endswith(".alpha"):
+                p.fill_(1.)
+            elif p.ndim > 1 and name.endswith("weight"):
                 torch.nn.init.xavier_uniform_(p)
             elif ("norm" in name and name.endswith("weight")) or name.endswith((".scale1", ".scale2")):
                 p.fill_(1.)
@@ -235,11 +237,18 @@ def decode(torch, plugin, loops, continued):
                 p.zero_()
 
     class ChannelsLast:
-        """仅适配 VAE.decode 的通道顺序。保留原始输出以便独立核对 Loop 的首尾裁剪。"""
+        """输入采用 ComfyUI IMAGE 或音频的通道后置约定。保留原始输出以便独立核对 Loop 的首尾裁剪。"""
         def __init__(self, decoder):
             self.pieces = []
             self.model = decoder
             self.audio_sample_rate = getattr(decoder, "sample_rate", None)
+
+        def encode(self, frames):
+            # 视频连续帧属于同一批次。音频保持原有批次和双声道维度。
+            if self.audio_sample_rate:
+                return self.model.encode(frames.movedim(-1, 1))
+            pixels = frames.movedim(-1, 0).unsqueeze(0)
+            return self.model.encode(pixels * 2 - 1)
 
         def decode(self, z):
             self.input = z.clone()
@@ -280,26 +289,130 @@ def decode(torch, plugin, loops, continued):
     return va, aa
 
 
-def timeline(torch, model, va, aa, director):
-    """实际调用 Director.execute。以三组人工文本条件检查全跑、选择运行与裁尾。"""
+def tiny_clip(torch):
+    """真实 H3 分词器与缩小的 ComfyUI Qwen3-VL。词表、边界标记和位置编码保持不变。"""
+    from unittest.mock import patch
+    import comfy.sd
+    from comfy.text_encoders import minimax, qwen3vl
+    from comfy.supported_models_base import ClipTarget
+
+    torch.manual_seed(2204)
+    cpu = torch.device("cpu")
+    opts = dict(load_device=cpu, offload_device=cpu, initial_device=cpu, dtype=torch.float32,
+                qwen3vl_32b_model_config=dict(num_hidden_layers=2, hidden_size=128, intermediate_size=256,
+                                              num_attention_heads=1, num_key_value_heads=1))
+    # 文本层通过 CLIP 的标准配置调整。视觉参数由模块内的表决定，只在创建
+    # 这个模型时临时缩小，随即恢复，不改变磁盘上的 ComfyUI 或其余模型。
+    vision = dict(hidden_size=128, intermediate_size=256, num_heads=2, depth=2, deepstack_visual_indexes=[0])
+    target = ClipTarget(minimax.MiniMaxH3Tokenizer, minimax.te())
+    with patch.dict(qwen3vl.QWEN3VL_VISION, qwen3vl_32b=vision):
+        clip = comfy.sd.CLIP(target, model_options=opts, disable_dynamic=True)
+    model = clip.cond_stage_model.qwen3vl_32b.transformer
+    # 默认操作符等待加载检查点，随机测试需要逐项初始化包括位置表和归一化。
+    assert model.model.config.hidden_size == 128 and model.num_layers == 2
+    for key, p in model.named_parameters():
+        if p.ndim > 1:
+            torch.nn.init.normal_(p, std=.03)
+        elif key.endswith("weight"):
+            p.fill_(1.)
+        else:
+            p.zero_()
+    return clip
+
+
+def multimedia(torch, core, clip, model, va, aa):
+    """从官方节点的像素和音频输入开始，核对语言侧、VAE 侧和最终去噪结果。"""
+    from comfy_extras.nodes_minimax_h3 import (
+        MiniMaxH3ImageToVideo, MiniMaxH3AddGuide, MiniMaxH3ReferenceToVideo)
+
+    def check_tags(condition, length, starts):
+        hidden, meta = condition[0]
+        # 64×64 输入分成 16 个视觉块再合并到 4 个位置。块前后两个边界
+        # 也使用图像标签，普通文字及参考音频的编号使用文本标签。
+        expected = torch.ones(length, dtype=torch.long)
+        for i in starts:
+            expected[i:i + 6] = 0
+        assert torch.equal(meta["minimax_token_tags"], expected)
+        assert tuple(hidden.shape) == (1, length, 128)
+        assert hidden.device.type == "cpu" and hidden.isfinite().all() and hidden.std() > 0
+
+    frames = torch.rand((39, 64, 64, 3), generator=torch.Generator().manual_seed(563))
+    # 使用两个异位脉冲核对声道。3201 个样本刚好超过 4 个时间步，应补零到第 5 步。
+    wave = torch.zeros((1, 2, 3201))
+    wave[0, 0, 120:200] = .5
+    wave[0, 1, 2300:2440] = -.3
+    audio = {"waveform": wave, "sample_rate": 32000}
+    sound = aa.model.encode(wave)
+    assert tuple(sound.shape) == (1, 32, 2, 5) and sound.isfinite().all()
+    assert not torch.allclose(sound[:, :, 0], sound[:, :, 1])
+    assert torch.equal(sound, aa.model.encode(torch.nn.functional.pad(wave, (0, 799))))
+    # 原版 H3 不给文本套 chat 模板。两个对白边界各自是单个扩展词元。
+    prompt = "天空 <d>light rain</d>"
+    tokens = clip.tokenize(prompt)["qwen3vl_32b"][0]
+    assert [i for i, _ in tokens] == [101916, 220, 151669, 4145, 11174, 151670]
+    check_tags(clip.encode_from_tokens_scheduled(clip.tokenize(prompt)), 6, [])
+    cond, latent = MiniMaxH3ImageToVideo.execute(
+        clip, va, prompt, 64, 64, 39, first_frame=frames[:1], last_frame=frames[-1:]).args
+    check_tags(cond, 30, [6, 18])
+    # 官方节点即使输入已是目标尺寸，仍经 PIL 的 Lanczos 路径并在转换
+    # 为 RGB8 时向下取整。按这一实际像素精度独立重建上游 VAE 的输入。
+    expected_pixels = (frames * 255).floor() / 255
+    expected_pixels = expected_pixels.movedim(-1, 1).contiguous().movedim(1, -1)
+    anchors = cond[0][1]["minimax_keyframes"]
+    assert [k["resolved_frame_index"] for k in anchors] == [0, 38]
+    for k in anchors:
+        i = k["resolved_frame_index"]
+        assert torch.equal(k["latent"], va.encode(expected_pixels[i:i + 1]))
+
+    # 帧索引 -2 对应第 37 帧。65 个音频时间步只余 floor(65 - 37×40/24) = 3。
+    guided = MiniMaxH3AddGuide.execute(cond, latent, -2, audio_vae=aa, audio=audio).args[0]
+    guide = guided[0][1]["minimax_keyframes"][-1]
+    assert guide["resolved_frame_index"] == 37 and len(anchors) == 2
+    assert torch.equal(guide["audio_latent"], sound[..., :3])
+    result = sample(torch, core, model, latent, guided, [])
+    reference = explicit_nodes(model, latent, guided, [], 1., 71, "euler")
+    for actual, target in zip(result["samples"].unbind(), reference["samples"].unbind(), strict=True):
+        torch.testing.assert_close(actual, target, rtol=0., atol=0.)
+    print("h3_clip raw_tokens=6 picture_positions=12 anchors=0,38 audio_anchor=37 audio_ticks=3 direct_nodes=exact")
+
+    # 参考视频以 2 fps 进入 Qwen，39 帧取第 0、12、24、36 帧，分两组。
+    # 原声和独立音频在文本侧只有编号，声音内容必须经各自的 VAE 潜变量起作用。
+    def encode_refs(standalone):
+        return MiniMaxH3ReferenceToVideo.execute(
+            clip, prompt, 64, 64, 39, vae=va, audio_vae=aa, ref_images={"ref_image_1": frames[:1]},
+            ref_videos={"ref_video_1": frames}, ref_video_audios={"ref_video_audio_1": audio},
+            ref_audios={"ref_audio_1": standalone}).args
+
+    refs, latent = encode_refs(audio)
+    check_tags(refs, 58, [6, 29, 41])
+    blocks = refs[0][1]["minimax_refs"]
+    assert [b["kind"] for b in blocks] == ["image", "video_audio", "audio"]
+    assert torch.equal(blocks[0]["latent"], anchors[0]["latent"])
+    assert blocks[1]["latent_t"] == 12 and torch.equal(blocks[1]["latent"], va.encode(expected_pixels))
+    assert all(b["ref_audio_t"] == 5 and torch.equal(b["audio_latent"], sound) for b in blocks[1:])
+    changed, _ = encode_refs(dict(audio, waveform=wave.flip(1)))
+    check_tags(changed, 58, [6, 29, 41])
+    assert torch.equal(refs[0][0], changed[0][0])
+    swapped = changed[0][1]["minimax_refs"]
+    assert torch.equal(swapped[1]["audio_latent"], sound)
+    torch.testing.assert_close(swapped[2]["audio_latent"], sound.flip(2))
+    a = sample(torch, core, model, latent, refs, [])
+    b = sample(torch, core, model, latent, changed, [])
+    for before, after in zip(a["samples"].unbind(), b["samples"].unbind(), strict=True):
+        assert not torch.allclose(before, after)
+    print("h3_refs picture=1 video_frames=39 qwen_pairs=2 soundtrack=1 extra_audio=1 "
+          "padded_samples=799 channel_swap=text_same,video_changed,audio_changed")
+
+
+def timeline(torch, model, va, aa, director, clip):
+    """直接用 Director.execute 编码合成文本，检查全跑、选择运行与裁尾。"""
     import folder_paths
-
-    class FixtureText:
-        """只代替训练过的文本编码器。每个提示词对应确定且不同的 5120 维输入。"""
-        def tokenize(self, prompt, images):
-            assert not images and prompt in ("A", "B", "C", "D")
-            return prompt
-
-        def encode_from_tokens_scheduled(self, tokens):
-            prompts.append(tokens)
-            generator = torch.Generator().manual_seed(ord(tokens))
-            return [[torch.randn(1, 3, 5120, generator=generator), {}]]
+    from unittest.mock import patch
 
     # 默认「保完整」让后两段保留 73 - 22 = 51 帧。关闭后各保留 39 帧，
     # 第三段的相位对齐还会从第二段末尾裁去 5 帧。首段均从 41 帧裁至 39。
     video, audio = [], []
     for keep, partial in ((True, False), (True, True), (False, False)):
-        prompts = []
         va.pieces.clear()
         aa.pieces.clear()
         names = "ADC" if partial else "ABC"
@@ -313,12 +426,14 @@ def timeline(torch, model, va, aa, director):
             ),
             segments=[dict(frameCount=n, prompt=name) for n, name in zip((41, 39, 35), names, strict=True)],
         )
-        frames, sounds, fps, count, _, report, _ = director().execute(
-            model=model, video_vae=va, audio_vae=aa, clip=FixtureText(), task_type="t2v",
-            global_prompt="", frame_rate=24, width=64, height=64, ref_max_size=256,
-            total_frames=115, timeline_data=json.dumps(data), unique_id=uid, steps=4,
-            seed=54, clear_vram_between_segments=False,
-        )
+        with patch.object(clip, "tokenize", wraps=clip.tokenize) as tokenize:
+            frames, sounds, fps, count, _, report, _ = director().execute(
+                model=model, video_vae=va, audio_vae=aa, clip=clip, task_type="t2v",
+                global_prompt="", frame_rate=24, width=64, height=64, ref_max_size=256,
+                total_frames=115, timeline_data=json.dumps(data), unique_id=uid, steps=4,
+                seed=54, clear_vram_between_segments=False,
+            )
+        prompts = [c.args[0] for c in tokenize.call_args_list]
         assert "".join(prompts) == ("D" if partial else names)
         assert len(va.pieces) == len(aa.pieces) == len(prompts)
         if partial:
@@ -356,6 +471,52 @@ def timeline(torch, model, va, aa, director):
         torch.testing.assert_close(wave, torch.cat(parts, dim=-1), atol=0., rtol=0.)
         print(f"h3_timeline keep={int(keep)} partial={int(partial)} prompts={''.join(prompts)} "
               f"frames={count} samples={wave.shape[-1]} cuts=match audio=exact")
+
+
+def image_timeline(torch, model, va, aa, director, clip):
+    """两段分别提供首帧。后段应由其独立首帧锚定，不能被续接重绘的上下文替代。"""
+    from unittest.mock import patch
+    import folder_paths
+    from PIL import Image
+
+    root = Path(folder_paths.get_input_directory())
+    assert root.resolve().is_relative_to(Path(folder_paths.get_output_directory()).resolve().parent)
+    root.mkdir(parents=True, exist_ok=True)
+    segments = []
+    expected = []
+    for i, rgb in enumerate(((245, 84, 50), (32, 177, 212))):
+        name = f"card-{i}.png"
+        Image.new("RGB", (64, 64), rgb).save(root / name)
+        expected.append(torch.tensor(rgb).float().view(1, 1, 1, 3).expand(1, 64, 64, 3) / 255.)
+        segments.append(dict(frameCount=39, prompt="天空", genImage=dict(imageFile=name, width=64, height=64)))
+    data = dict(timelineMode="image_batch", editMode="segment", segments=segments, output=dict(
+        continuityEnabled=True, continuityMode="continue", continuityOverlapFrames=22,
+        continuityKeepTail=True, exportMode="all", audioMode="generate", mode="fixed", width=64, height=64))
+    va.pieces.clear()
+    aa.pieces.clear()
+    with patch.object(clip, "tokenize", wraps=clip.tokenize) as tokenize:
+        frames, sounds, fps, count, _, _, _ = director().execute(
+            model=model, video_vae=va, audio_vae=aa, clip=clip, task_type="i2v", global_prompt="",
+            frame_rate=24, width=64, height=64, ref_max_size=256, total_frames=78,
+            timeline_data=json.dumps(data), unique_id="image", steps=4,
+            seed=54, clear_vram_between_segments=False,
+        )
+    assert len(frames) == len(sounds) == 1 and fps == 24 and count == 78
+    assert tuple(frames[0].shape) == (78, 64, 64, 3)
+    assert sounds[0]["sample_rate"] == 32000 and tuple(sounds[0]["waveform"].shape) == (1, 2, 104000)
+    assert len(va.pieces) == len(aa.pieces) == 2
+    path = Path(folder_paths.get_output_directory()) / "minimax_seg_cache" / "image"
+    for i, (call, image) in enumerate(zip(tokenize.call_args_list, expected, strict=True)):
+        assert call.args[0] == "天空"
+        first, = call.kwargs["images"]
+        assert torch.equal(first, image)
+        meta = json.loads((path / f"seg_{i:04d}.handoff.json").read_bytes())
+        assert meta["sample_frames"] == meta["export_frames"] == 39 and meta["trim_frames"] == 0
+        assert not meta.get("phase_align_trim")
+        assert torch.equal(frames[0][39 * i + 16 : 39 * (i + 1)], va.pieces[i].movedim(1, -1)[0, 16:])
+    reference = torch.cat([a / (a.std() * 5).clamp_min(1.) for a in aa.pieces], dim=-1)
+    assert torch.equal(sounds[0]["waveform"], reference)
+    print("h3_image_timeline frames=39+39 samples=104000 fresh_anchors=2 trim=0 audio=exact")
 
 
 def main():
@@ -407,7 +568,13 @@ def main():
             continued = continuation(torch, core, cont, model, empty, text)
             comfy.model_management.unload_all_models()
             va, aa = decode(torch, plugin, loops, continued)
-            timeline(torch, model, va, aa, director)
+            # 前面的接口对照保持原生 5120 维。此处同时缩小 DiT 的输入和 Qwen
+            # 的输出宽度，二者直接相连，不使用随机向量替换实际编码结果。
+            model = tiny_model(torch, text_dim=128)
+            clip = tiny_clip(torch)
+            multimedia(torch, core, clip, model, va, aa)
+            timeline(torch, model, va, aa, director, clip)
+            image_timeline(torch, model, va, aa, director, clip)
             comfy.model_management.unload_all_models()
             assert not comfy.model_management.current_loaded_models
             print(f"h3_director revision={stage_director.REV[:8]} cpu=true random=true pretrained=false")

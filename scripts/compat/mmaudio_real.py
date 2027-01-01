@@ -5,12 +5,14 @@
 """
 import argparse
 from array import array
+from fractions import Fraction
 import hashlib
 import io
 import json
 import math
 import os
 from pathlib import Path
+import re
 import shutil
 import socket
 import subprocess
@@ -36,6 +38,32 @@ MODEL = "mmaudio_small_44k.pth"
 VAE = "mmaudio_vae_44k_fp16.safetensors"
 SYNC = "mmaudio_synchformer_fp16.safetensors"
 CLIP = "apple_DFN5B-CLIP-ViT-H-14-384_fp16.safetensors"
+
+
+# 仅保留已核对副本的时间边界，绝不拼接原始文本。九个分块独立列出，
+# 防止重复使用兼容节点的分段算法而掩盖越界、重叠或少一帧。
+MINUTE_CUES = (0, 12, 28, 42, 52, 60)
+MINUTE_BLOCKS = (0, 6, 12, 20, 28, 35, 42, 47, 52, 60)
+MINUTE_EFFECTS = ("quiet footsteps crossing a gravel path", "wind rustling dry autumn leaves",
+                  "light rain tapping on a window", "waves rolling onto a pebble beach",
+                  "a small stream flowing over rocks")
+
+
+def minute_timeline(original):
+    """仅验证本机原始时间线中的数值。通过后直接返回内置合成样例。"""
+    if not isinstance(original, str):
+        raise ValueError("一分钟测试需要文字时间线")
+    ranges = []
+    for line in original.splitlines():
+        if re.match(r"^\s*[+.\d-]", line) and ":" in line:
+            pair = re.match(r"^\s*(\d+(?:\.\d+)?)\s*-\s*(\d+(?:\.\d+)?)\s*:", line)
+            if not pair:
+                raise ValueError("时间线边界格式无法确认，未提交")
+            ranges.append(tuple(Fraction(v) for v in pair.groups()))
+    expected = list(zip(MINUTE_CUES, MINUTE_CUES[1:]))
+    if ranges != expected:
+        raise ValueError("时间线与核对过的一分钟五段样例不符，未提交")
+    return "\n".join(f"{a}-{b}: {effect}" for (a, b), effect in zip(expected, MINUTE_EFFECTS, strict=True))
 
 
 def source(path, fetch, url, digest):
@@ -96,7 +124,7 @@ def stage(work, args):
     (work / "user/users.json").write_text(json.dumps({account: "MMAudio"}), "utf-8")
     (work / "user" / account).mkdir()
     subprocess.run(["ffmpeg", "-v", "error", "-nostdin", "-n", "-f", "lavfi", "-i",
-                    "testsrc2=size=128x128:rate=25:duration=2", "-c:v", "libx264",
+                    f"testsrc2=size=128x128:rate=25:duration={60 if args.minute else 2}", "-c:v", "libx264",
                     "-threads", "2", "-pix_fmt", "yuv420p", str(work / "input/test.mp4")],
                    check=True, timeout=60)
     return account
@@ -147,8 +175,8 @@ def stage_vhs(plugins):
         path.write_bytes(data)
 
 
-def workflow_graph(work, exe, workflow, catalog, precision):
-    """只在本机读取兼容副本。核对 Rust 导出的全图，只允许已知的两秒合成测试参数进入 /prompt。"""
+def workflow_graph(work, exe, workflow, catalog, precision, minute=False):
+    """只在本机读取兼容副本。核对 Rust 导出的全图，只允许已知的合成测试参数进入 /prompt。"""
     # 原图引用的原片并不在隔离服务中。只导出，不要求当前服务能打开原片。
     # 捕获并丢弃程序诊断，以免原片路径、提示词或节点标题被写进公开日志。
     definitions = work / "object_info.json"
@@ -189,6 +217,8 @@ def workflow_graph(work, exe, workflow, catalog, precision):
     # 这些字段允许使用任意原始值，但不允许缺失或改成连线。后端绝不接收原有路径、
     # 提示词、种子或额外输入。其余每个值及边均与固定的测试合同逐项比较。
     base = graph(precision)
+    if minute:
+        base["5"]["inputs"]["timeline"] = minute_timeline(prompt[sampler]["inputs"].get("timeline"))
     replacements = {
         load: {"video": "test.mp4"},
         model: {"base_precision": precision},
@@ -230,7 +260,83 @@ def workflow_graph(work, exe, workflow, catalog, precision):
     return prompt, (audio, combine, mux, report, preview)
 
 
-def check_vhs(outputs, ids, work, account, movie):
+def timed_audio(path):
+    """用轨道时间基核实无损输出总长，再导出单声道 PCM 检查实际内容。"""
+    stream, = json.loads(subprocess.check_output([
+        "ffprobe", "-v", "error", "-show_streams", "-of", "json", path
+    ], timeout=30))["streams"]
+    if stream["codec_name"] != "flac" or stream["sample_rate"] != "44100":
+        raise ValueError("SaveAudio 的编码或采样率不符")
+    return int(stream["duration_ts"]) * Fraction(stream["time_base"])
+
+
+def decode_audio(path):
+    pcm = subprocess.check_output(["ffmpeg", "-v", "error", "-nostdin", "-i", str(path),
+                                   "-map", "0:a:0", "-f", "f32le", "-ac", "1", "-"], timeout=30)
+    return array("f", pcm)
+
+
+def minute_tracks(path, reference, video, sound, preview):
+    """按原生轨道时间基计算尾差。单独核对两个有损音轨在九个时间窗的内容。"""
+    import numpy as np
+
+    # 总帧数与平均帧率相同，仍可能存在重复时间戳或缺帧。按显示序逐帧核对。
+    frames = json.loads(subprocess.check_output([
+        "ffprobe", "-v", "error", "-select_streams", "v:0", "-show_entries", "frame=pts",
+        "-of", "json", path
+    ], timeout=30))["frames"]
+    unit = Fraction(video["time_base"])
+    if len(frames) != 1500 or any(int(f["pts"]) * unit * 25 != i for i, f in enumerate(frames)):
+        raise ValueError("一分钟视频的逐帧显示时间不符")
+    if sound["channels"] != 1:
+        raise ValueError("一分钟音效应保留单声道")
+    if any(int(stream["start_pts"]) != 0 for stream in (video, sound)):
+        raise ValueError("视频或声音未从零开始")
+    if int(video["duration_ts"]) * Fraction(video["time_base"]) != 60:
+        raise ValueError("视频实际时长不等于 60 秒")
+    ticks = int(sound["duration_ts"]) * Fraction(sound["time_base"]) * 44100
+    delta = ticks - len(reference)
+    # VHS -shortest 以完整 AAC 帧终止，可能截掉不足一个编码帧。兼容混流严格对齐。
+    if delta.denominator != 1 or not (-1023 if preview else 0) <= delta <= 0:
+        raise ValueError(f"音轨长度误差超出允许范围，偏差 {delta} 个采样点")
+    decoded = decode_audio(path)
+    if not 0 <= len(decoded) - ticks < 1024 or not all(map(math.isfinite, decoded)):
+        raise ValueError("AAC 解码长度或末帧填充不符")
+    scores = []
+    for a, b in zip(MINUTE_BLOCKS, MINUTE_BLOCKS[1:]):
+        # 按绝对采样点比较。不能仅凭非静音就接受复制错段或整体移位的音轨。
+        first, last = a * 44100, min(b * 44100, int(ticks))
+        x, y = reference[first:last], decoded[first:last]
+        energy = math.sqrt(sum(v*v for v in x) * sum(v*v for v in y))
+        if not energy:
+            raise ValueError("AAC 或无损参考分块静音")
+        scores.append(sum(i*j for i, j in zip(x, y, strict=True)) / energy)
+    # 仅检测原始切点附近的偏移，绝不用找到的峰位修正样本。每个窗口两侧各取
+    # 100 ms，覆盖一个 AAC 帧的错位范围，按各候选窗口的实际能量归一化。
+    x, y = (np.asarray(a, dtype=np.float64) for a in (reference, decoded))
+    seams = []
+    for cut in MINUTE_BLOCKS[1:-1]:
+        at = cut * 44100
+        ref = x[at - 4410:at + 4410]
+        area = y[at - 4410 - 1024:at + 4410 + 1024]
+        energy = np.concatenate(([0.], np.cumsum(area * area)))
+        denom = np.sqrt((ref @ ref) * (energy[len(ref):] - energy[:-len(ref)]))
+        if not np.all(denom > 0):
+            raise ValueError(f"{cut} 秒切点附近静音")
+        corr = np.correlate(area, ref, mode="valid") / denom
+        lag = int(corr.argmax()) - 1024
+        if lag or corr[1024] < .5:
+            raise ValueError(f"{cut} 秒切点偏移 {lag} 点，零偏移相关度 {corr[1024]}")
+        seams.append(corr[1024])
+    branch = "vhs" if preview else "mux"
+    print(f"mmaudio_track path={branch} start_pts=0 video_s=60 audio_delta_samples={delta} "
+          f"chunks={len(scores)} min_similarity={min(scores):.5f} pts=1500 "
+          f"seams={len(seams)} lag=0 min_seam={min(seams):.5f}", flush=True)
+    if min(scores) < .5:
+        raise ValueError("AAC 与 FLAC 对应时窗的波形相关程度过低")
+
+
+def check_vhs(outputs, ids, work, account, movie, reference, seconds):
     """VHS 用缩放后的帧重新编码，兼容混流则复用源视频。两条通路应分别在历史中出现。"""
     audio, combine, _, _, preview = ids
     if (outputs[preview]["text"] != [str(movie)] or not outputs[audio]["audio"]
@@ -249,11 +355,21 @@ def check_vhs(outputs, ids, work, account, movie):
         ], timeout=30))["streams"]
         video, sound = streams
         if ((video["width"], video["height"]) != size or video["codec_name"] != "h264"
-                or video["nb_read_frames"] != "50" or video["avg_frame_rate"] != "25/1"
+                or int(video["nb_read_frames"]) != seconds * 25 or video["avg_frame_rate"] != "25/1"
                 or sound["codec_name"] != "aac" or sound["sample_rate"] != "44100"
-                or abs(float(sound["duration"]) - 2.) > .1):
+                or abs(float(sound["duration"]) - seconds) > .1):
             raise ValueError("VHS 或混流输出的分辨率、帧数或音频格式不符")
-    print("mmaudio_workflow exported=11 roots=5 history=5 vhs=320x480 mux=128x128 frames=50 aac=44100")
+        if seconds == 60:
+            minute_tracks(path, reference, video, sound, path == downloaded)
+    if seconds == 60:
+        # 另一条 VHS 分支对图像做缩放和重编码，只对兼容混流分支核对压缩包。
+        def digest(path):
+            return subprocess.check_output(["ffmpeg", "-v", "error", "-nostdin", "-i", path, "-map", "0:v:0",
+                                            "-c", "copy", "-f", "hash", "-hash", "sha256", "-"], timeout=30)
+        if digest(work / "input/test.mp4") != digest(movie):
+            raise ValueError("混流改写了源视频码流")
+        print("mmaudio_minute cues=5 video_packets=match")
+    print(f"mmaudio_workflow exported=11 roots=5 history=5 vhs=320x480 mux=128x128 frames={seconds*25} aac=44100")
 
 
 def execute(work, account, server, precision, args):
@@ -289,7 +405,7 @@ def execute(work, account, server, precision, args):
         for name in ("VHS_LoadVideo", "VHS_VideoInfoLoaded", "VHS_VideoCombine"):
             if catalog.get(name, {}).get("python_module") != f"custom_nodes.{VHS}":
                 raise RuntimeError(f"未载入原版 {name}，请检查 VHS 依赖")
-        prompt, ids = workflow_graph(work, args.exe, args.workflow, catalog, precision)
+        prompt, ids = workflow_graph(work, args.exe, args.workflow, catalog, precision, args.minute)
         _, _, mux, report, _ = ids
     else:
         prompt = graph(precision)
@@ -297,7 +413,7 @@ def execute(work, account, server, precision, args):
     ticket = api("/prompt", {"prompt": prompt})
     key = ticket["prompt_id"]
     print(f"mmaudio_real plugin={REV[:7]} precision={precision} queued=1", flush=True)
-    deadline = time.monotonic() + 900
+    deadline = time.monotonic() + (2400 if args.minute else 900)
     while time.monotonic() < deadline:
         if server.poll() is not None:
             raise RuntimeError("后端意外退出，请检查可用内存和模型版本")
@@ -314,17 +430,20 @@ def execute(work, account, server, precision, args):
         raise RuntimeError("隔离推理未完成")
     outputs = job["outputs"]
     info = json.loads(outputs[report]["text"][0])
-    if info != {"fps": 25., "frames": [[0, 25], [25, 50]], "sample_rate": 44100, "samples": 88200}:
-        raise ValueError("分块边界、采样率或总采样数与两秒输入不符")
+    bounds = MINUTE_BLOCKS if args.minute else (0, 1, 2)
+    seconds = bounds[-1]
+    frames = [[a*25, b*25] for a, b in zip(bounds, bounds[1:])]
+    if info != {"fps": 25., "frames": frames, "sample_rate": 44100, "samples": seconds * 44100}:
+        raise ValueError("分块边界、采样率或总采样数与合成片不符")
 
-    # 直接读取原生 SaveAudio 的无损导出。逐段确认非静音和样本数，不为特定显卡锁定波形。
+    # 直接读取原生 SaveAudio 的无损导出。逐块确认非静音和样本数，不为特定显卡锁定波形。
     flac, = (work / "output").glob("sample*.flac")
-    pcm = subprocess.check_output(["ffmpeg", "-v", "error", "-nostdin", "-i", str(flac),
-                                   "-f", "f32le", "-ac", "1", "-"], timeout=30)
-    samples = array("f", pcm)
-    if (len(samples) != 88200 or not all(map(math.isfinite, samples))
-            or not any(samples[:44100]) or not any(samples[44100:])):
+    samples = decode_audio(flac)
+    if (len(samples) != seconds * 44100 or not all(map(math.isfinite, samples))
+            or any(not any(samples[a*44100:b*44100]) for a, b in zip(bounds, bounds[1:]))):
         raise ValueError("实际导出的音轨时长异常、为空或含无效样本")
+    if args.minute and timed_audio(flac) != seconds:
+        raise ValueError("SaveAudio 导出的 FLAC 轨道时长不符")
     item, = outputs[mux]["gifs"]
     path = Path(item["filename"])
     if (item["type"] != "output" or item["subfolder"] or path.name != str(path)
@@ -335,9 +454,19 @@ def execute(work, account, server, precision, args):
         if response.read() != (work / "output" / path).read_bytes():
             raise ValueError("历史查看器下载的成片与实际输出不一致")
     if ids:
-        check_vhs(outputs, ids, work, account, work / "output" / path)
-    print("mmaudio_real calls=2 steps=2 frames=50 rate=44100 samples=88200 "
-          "non_silent=2 preview=verified")
+        if set(ids) != set(outputs):
+            raise ValueError("时间线历史的输出节点集合不符")
+        check_vhs(outputs, ids, work, account, work / "output" / path, samples, seconds)
+    if args.export_minute:
+        # 只发布已核对的合成媒体。VHS 写入的执行参数来自脱敏后重新构建的请求。
+        # 复测时严禁覆盖已有输出，目录不包含任何服务日志、配置或原工作流。
+        args.export_minute.mkdir()
+        for filename, src in (("mux.mp4", work / "output" / path),
+                              ("vhs.mp4", work / "preview.mp4"), ("reference.flac", flac)):
+            with (args.export_minute / filename).open("xb") as out:
+                out.write(src.read_bytes())
+    print(f"mmaudio_real calls={len(frames)} steps=2 frames={seconds*25} rate=44100 samples={len(samples)} "
+          f"non_silent={len(frames)} preview=verified")
 
 
 def main():
@@ -346,11 +475,18 @@ def main():
     parser.add_argument("--plugin-zip", type=Path, help="固定提交的官方 ZIP")
     parser.add_argument("--vocoder-config", type=Path, help="单独存放的官方 BigVGAN 配置，校验固定摘要")
     parser.add_argument("--workflow", type=Path, help="本地 MMAudio 时间线兼容副本，启用脱敏的 VHS 全图验证")
+    parser.add_argument("--minute", action="store_true", help="核对五段时间边界并测试一分钟合成片，需指定 --workflow")
+    parser.add_argument("--temp-root", type=Path, default=ROOT / "target", help="本次独立服务使用的临时父目录")
     parser.add_argument("--exe", type=Path, help="用于导出副本 API 的 Better-CUI 可执行文件")
     parser.add_argument("--fetch-code", action="store_true", help="允许下载插件源码与缺少的配置")
     parser.add_argument("--cpu", action="store_true", help="使用 CPU 和 fp32，默认 CUDA 和 fp16")
     parser.add_argument("--no-wmi", action="store_true", help="Windows 机器信息查询阻塞时使用 Python 的后备查询")
+    parser.add_argument("--export-minute", type=Path, help="将核验后的两份合成成片和 FLAC 导出至新目录")
     args = parser.parse_args()
+    if args.export_minute and (not args.minute or args.export_minute.exists()):
+        parser.error("--export-minute 仅支持 --minute 且需要指定不存在的新目录")
+    if args.minute and not args.workflow:
+        parser.error("--minute 需同时提供 --workflow 和 --exe")
     if bool(args.workflow) != bool(args.exe):
         parser.error("--workflow 与 --exe 需同时指定")
     if args.workflow:
@@ -361,7 +497,7 @@ def main():
     with socket.socket() as sock:
         sock.bind(("127.0.0.1", PORT))
 
-    with TemporaryDirectory(prefix="mmaudio-real-", dir=ROOT / "target") as temp:
+    with TemporaryDirectory(prefix="mmaudio-real-", dir=args.temp_root.resolve(strict=True)) as temp:
         work = Path(temp)
         account = stage(work, args)
         # Windows 的虚拟环境启动器会再派生一个 Python。直接持有真实后端进程，

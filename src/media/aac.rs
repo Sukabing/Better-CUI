@@ -27,8 +27,47 @@ pub(super) struct Aac {
     pcm: Option<SampleBuffer<f32>>,
     range: std::ops::Range<usize>,
 }
+/// 从两个采样网格最近的公共起点解码，在重采样后丢弃余数帧。
+/// 例如 44.1 → 48 kHz 时每 147 个源帧对齐 160 个目标帧。直接四舍五入到
+/// 源帧会在 5 ms 处引入半个源帧的误差，后续整段波形都会偏移。
+fn phase(start: f64, input: u32, output: u32) -> (u64, usize) {
+    let (mut a, mut b) = (input, output);
+    while b != 0 {
+        (a, b) = (b, a % b);
+    }
+    let period = u64::from(output / a);
+    let at = (start * f64::from(output)).round() as u64;
+    (
+        (at / period).saturating_mul(u64::from(input / a)),
+        (at % period) as usize,
+    )
+}
+
+#[test]
+fn phase_keeps_the_absolute_output_sample() {
+    assert_eq!(phase(5.995, 44100, 48000), (1798 * 147, 80));
+    for (input, output) in [
+        (44100, 48000),
+        (48000, 44100),
+        (44100, 44100),
+        (32000, 96000),
+    ] {
+        for i in 0..10000_u64 {
+            let (base, skip) = phase(i as f64 / f64::from(output), input, output);
+            assert_eq!(
+                base * u64::from(output),
+                (i - skip as u64) * u64::from(input)
+            );
+        }
+    }
+}
+
 impl Aac {
-    pub fn open(path: &Path, start: f64, index: usize) -> Result<Self> {
+    pub fn open(path: &Path, start: f64, index: usize, output_rate: u32) -> Result<(Self, usize)> {
+        ensure!(
+            output_rate > 0 && start.is_finite() && (0.0..=86401.).contains(&start),
+            "无效音频位置或输出采样率"
+        );
         let file = File::open(path)?;
         let len = file.metadata()?.len();
         let reader = Mp4Reader::read_header(BufReader::new(file), len)?;
@@ -59,7 +98,7 @@ impl Aac {
         let ticks = |sec: f64| (sec * rate as f64).round() as u64;
         let pad = ticks(edit.delay);
         let trim = ticks(edit.skip);
-        let offset = ticks(start);
+        let (offset, discard) = phase(start, rate, output_rate);
         let silence = pad.saturating_sub(offset) * u64::from(channels);
         let skip = trim + offset.saturating_sub(pad);
         let mut total = 0u64;
@@ -88,20 +127,23 @@ impl Aac {
         // AAC 的相邻变换块有重叠。从目标前两个包开始恢复滤波状态，
         // 再定位到首个有效 PCM 样本，不能直接丢弃整个目标包。
         let next = anchor.saturating_sub(2) as u32 + 1;
-        Ok(Self {
-            rate,
-            channels,
-            decoder,
-            id: t.track_id(),
-            next,
-            count,
-            reader,
-            skip,
-            end,
-            silence,
-            pcm: None,
-            range: 0..0,
-        })
+        Ok((
+            Self {
+                rate,
+                channels,
+                decoder,
+                id: t.track_id(),
+                next,
+                count,
+                reader,
+                skip,
+                end,
+                silence,
+                pcm: None,
+                range: 0..0,
+            },
+            discard,
+        ))
     }
     fn packet(&mut self) -> Result<bool> {
         if self.next > self.count || self.skip >= self.end {

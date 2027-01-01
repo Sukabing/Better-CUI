@@ -186,6 +186,21 @@ fn silent_device_transport() -> Result<()> {
     p.set_volume(0);
     p.set_muted(false);
     assert_eq!(p.track, 1);
+    // 人工延迟首帧到达，直接确认硬件回调就绪后没有消耗开头的 PCM。
+    p.prepare_audio();
+    let timeout = Instant::now() + Duration::from_secs(8);
+    while audit.calls.load(Ordering::Acquire) < 3 {
+        ensure!(Instant::now() < timeout, "声卡没有进入预备状态");
+        audit.verify()?;
+        thread::sleep(Duration::from_millis(2));
+    }
+    let sink = p.audio.as_ref().unwrap();
+    ensure!(p.waiting && p.clock.is_none() && !sink.state.started.load(Ordering::Acquire));
+    ensure!(sink.elapsed() == (0., false) && p.position() == 0.);
+    println!(
+        "device_preroll callbacks={} delivered=0 clock=0",
+        audit.calls.load(Ordering::Relaxed)
+    );
     advance(&mut p, &ctx, &mut meter, &audit, Speed::Normal, 0.25)?;
     p.toggle();
     let frozen = p.position();
@@ -304,6 +319,7 @@ fn silent_device_mux() -> Result<()> {
     let mut max_late = 0.0_f64;
     let mut max_start = 0.0_f64;
     let mut max_gap = Duration::ZERO;
+    let mut first_gap = Duration::ZERO;
     let mut second_gap = Duration::ZERO;
     let mut steady_gap = Duration::ZERO;
     // 只保留只读计数器引用，不持有设备。片尾 Player 主动销毁 Sink 后仍可核对总交付量。
@@ -375,6 +391,8 @@ fn silent_device_mux() -> Result<()> {
                     } else {
                         steady_gap = steady_gap.max(gap);
                     }
+                } else {
+                    first_gap = now - started;
                 }
                 last_update = now;
             }
@@ -389,6 +407,10 @@ fn silent_device_mux() -> Result<()> {
         thread::sleep(Duration::from_millis(2));
     }
     p.verify_tail(&tail)?;
+    println!(
+        "device_mux_first_frame_ms={:.2}",
+        first_gap.as_secs_f64() * 1000.
+    );
     println!("device_mux_decoder={} frames={}", p.backend, p.frames);
     println!(
         "device_mux_cadence first_to_second_ms={:.2} steady_max_ms={:.2}",
@@ -426,4 +448,73 @@ fn silent_device_mux() -> Result<()> {
     ensure!(skipped == 0 && p.frames == FRAMES, "连续播放发生跳帧");
     ensure!(flashes == FLASH.len(), "有闪烁标记未交付");
     Ok(())
+}
+
+/// 以真实混流的音轨有效长度检查收尾。VHS 预览在最后一帧中途结束声音，
+/// 59.99 秒定位会直接落在静音尾部，此时不能重复打开音轨、卡住或提前循环。
+#[test]
+#[ignore = "显式指定验证目录、内部解码和默认设备的零增益测试"]
+fn silent_device_minute_tails() -> Result<()> {
+    ensure!(
+        std::env::var("BETTER_CUI_DEVICE_CLOCK").as_deref() == Ok("1") && media::internal_only()
+    );
+    let dir = PathBuf::from(std::env::var_os("BETTER_CUI_MINUTE").context("缺少一分钟测试目录")?);
+    let ctx = egui::Context::default();
+    let mut meter = Meter::new()?;
+    for name in ["mux.mp4", "vhs.mp4"] {
+        let (_, source) = media::local(&dir.join(name))?;
+        ensure!(source.frame_starts.len() == 1500);
+        let source = Arc::new(source);
+        for start in [59.0, 59.96, 59.99] {
+            let (audit, _reset) = observe();
+            let (mut p, tail) = Player::measure_once(source.clone())?;
+            ensure!((p.info.seconds - 60.).abs() < 1e-6);
+            p.set_volume(0);
+            p.set_muted(false);
+            p.seek(start);
+            let mut previous = start;
+            let mut state = None;
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while p.playing {
+                ensure!(Instant::now() < deadline, "片尾播放超时 {name} {start}");
+                p.update(&ctx);
+                meter.sample()?;
+                audit.verify()?;
+                ensure!(
+                    p.error.is_empty() && !p.muted && p.volume == 0,
+                    "片尾设备出错 {}",
+                    p.error
+                );
+                ensure!(
+                    p.at + 1e-9 >= previous && p.at <= 60.000001,
+                    "片尾时钟倒退或越界"
+                );
+                previous = p.at;
+                if let Some(sink) = &p.audio {
+                    let counter = state.get_or_insert_with(|| sink.state.clone());
+                    ensure!(Arc::ptr_eq(counter, &sink.state), "片尾重开设备");
+                }
+                thread::sleep(Duration::from_millis(2));
+            }
+            audit.released()?;
+            p.verify_tail(&tail)?;
+            let clock = state.context("未请求设备")?;
+            let rate = clock.rate.load(Ordering::Acquire);
+            let delivered = clock.clock.load(Ordering::Relaxed);
+            let end = if name == "mux.mp4" {
+                60.
+            } else {
+                2644986. / 44100.
+            };
+            let expected = (end - start).max(0.) * f64::from(rate);
+            ensure!(
+                rate > 0 && (delivered as f64 - expected).abs() <= 2.,
+                "{name} {start} 音频应交付 {expected} 点，实际 {delivered}"
+            );
+            println!(
+                "device_minute file={name} seek={start} rate={rate} delivered={delivered} gain=0 tail=match"
+            );
+        }
+    }
+    meter.report()
 }

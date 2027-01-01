@@ -185,8 +185,23 @@ pub fn image_url(base: &str, desc: &V) -> Result<String> {
 }
 /// 任务栏和历史查看器的缩略图使用相同的解码上限。
 pub(crate) fn job_thumbnail(url: &str) -> Result<egui::ColorImage> {
-    let bytes = http()
-        .get(url)
+    scoped_thumbnail(url, "")
+}
+
+/// 仅接收当前后端派生出的 /view 或 /api/assets/{uuid}/content。禁用重定向的
+/// agent 保证账号头不会随着远端提供的跳转地址发往别的主机。
+pub(crate) fn media_request<B>(
+    request: ureq::RequestBuilder<B>,
+    owner: &str,
+) -> ureq::RequestBuilder<B> {
+    if owner.is_empty() {
+        request
+    } else {
+        request.header("Comfy-User", owner)
+    }
+}
+pub(crate) fn scoped_thumbnail(url: &str, owner: &str) -> Result<egui::ColorImage> {
+    let bytes = media_request(http().get(url), owner)
         .call()?
         .body_mut()
         .with_config()
@@ -202,7 +217,16 @@ pub(crate) fn load_output(
     name: &str,
     edge: u32,
 ) -> Result<(egui::ColorImage, crate::gallery::Original)> {
-    let mut resp = agent.get(url).call()?;
+    scoped_output(agent, url, name, edge, "")
+}
+pub(crate) fn scoped_output(
+    agent: &Agent,
+    url: &str,
+    name: &str,
+    edge: u32,
+    owner: &str,
+) -> Result<(egui::ColorImage, crate::gallery::Original)> {
+    let mut resp = media_request(agent.get(url), owner).call()?;
     if crate::media::extension(name).is_some() {
         return crate::media::read_with_edge(
             name,

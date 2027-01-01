@@ -3,6 +3,7 @@
 使用 target/test-venv 的 Python。本脚本只用仓库样例及 Rust 测试内生成的素材。
 --extended 只执行五项额外检查，需已有 stage.py 校验的本地 TextToList 源码。
 --only 可重复指定短测试名。按 ID 取消测试存在与任务完成的竞速，单独显式选择。
+节点库的首次接线、搜索及逐类 CPU 预览可通过下列三个 --only 项一起运行。
 """
 import argparse
 import json
@@ -63,6 +64,13 @@ EXTENDED = {
     "box_source_queue": (3, "box_source history_restore=match clear_media=released undo=match"),
 }
 CASES.update(EXTENDED)
+# 逐类预览会完整绘制整个目录，独立于常规队列测试。搜索快照只写入隔离目录，
+# 不在此处宣称对照过浏览器端排名。所有三项都要求任务历史没有增加。
+CASES.update({
+    "picker_async_first_connection": (0, ""),
+    "picker_index_reference": (0, "picker_search queries="),
+    "picker_every_preview": (0, "modified=0 submitted=0"),
+})
 
 
 def stage_extra(folder):

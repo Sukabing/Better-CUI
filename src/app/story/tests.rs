@@ -383,7 +383,7 @@ fn storyboard_layout_palette_click_report_undo() -> Result<()> {
     other["name"] = json!("对照");
     other["id"] = json!("other_3");
     a.catalog = json!({"MossJSONPage":{"input":{"required":{"json_text":["STRING",{}],"seed_override":["INT",{}],
-        "layout_override":["STRING",{"better_cui_layouts":[page,other]}]}}}});
+        "layout_override":["STRING",{"better_cui_layouts":[page,other],"better_cui_seeded_layout":true}]}}}});
     let before = a.doc.clone();
     let ctx = egui::Context::default();
     a.open_story()?;
@@ -416,7 +416,12 @@ fn storyboard_layout_palette_click_report_undo() -> Result<()> {
         a.story.as_ref().unwrap().data["layout"]["layout_id"],
         "test_3"
     );
-    click(&ctx, &mut a, "按格数自动", 950.);
+    click(&ctx, &mut a, "按种子选版", 950.);
+    assert_eq!(
+        a.story.as_ref().unwrap().data["layout"]["layout_id"],
+        "seeded:3"
+    );
+    click(&ctx, &mut a, "按格数生成文字", 950.);
     assert_eq!(
         a.story.as_ref().unwrap().data["layout"]["layout_id"],
         "auto:3"

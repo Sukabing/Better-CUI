@@ -43,7 +43,7 @@ def write_json(path, value):
 
 
 @contextmanager
-def backend(root, no_wmi, *, canvas_fixture=None):
+def backend(root, no_wmi, *, canvas_fixture=None, indexed=False):
     # 与 node_stars.check 一样校验本轮随机账号。单独管理进程以便将 --no-wmi、
     # --offline 和资源限制传给后端，并在后续每次运行 Rust 前确认服务身份。
     account = "media_" + uuid4().hex
@@ -84,6 +84,10 @@ def backend(root, no_wmi, *, canvas_fixture=None):
            "--listen", HOST, "--port", str(PORT), "--multi-user", "--disable-auto-launch",
            "--base-directory", str(base), "--disable-all-custom-nodes",
            "--whitelist-custom-nodes", *whitelist, "--database-url", "sqlite:///:memory:"]
+    if indexed:
+        # 素材索引需要跨线程共享数据库。只在指定测试的独立目录建库，避免连接日常数据库。
+        cmd[-1] = "sqlite:///" + (root / "assets.db").resolve().as_posix()
+        cmd.append("--enable-assets")
     with (root / "server.log").open("xb") as log:
         proc = subprocess.Popen(cmd, cwd=root, env=env, stdin=subprocess.DEVNULL, stdout=log,
                                 stderr=subprocess.STDOUT, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))

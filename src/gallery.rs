@@ -96,6 +96,12 @@ pub struct Frame {
     pub original: Option<Arc<Original>>,
 }
 impl Frame {
+    /// 导入预览只缓存缩略像素。测试不能要求它持有供另存或回传使用的原件。
+    #[cfg(test)]
+    pub(crate) fn preview_pixels(&self) -> &egui::ColorImage {
+        &self.pixels
+    }
+
     /// 回传时保留原件及缩略图的共享引用，不能从显示纹理重编码。
     pub(crate) fn still(&self) -> Option<Still> {
         let source = self.original.as_ref()?;

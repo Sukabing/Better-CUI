@@ -1,0 +1,176 @@
+Better-CUI   一分钟模型混流、素材拖放与种子选版
+2027-01-01   Windows x64   ComfyUI 0.45.0   Frontend 1.58.5
+
+构建与范围
+
+cargo fmt --all -- --check
+cargo clippy --release --locked --offline --all-features --all-targets -j5 -- -D warnings
+cargo test --release -j5 --features metrics --locked --offline -- --test-threads=1
+cargo build --release --locked --offline --features metrics
+cargo build --release --locked --offline
+
+下列命令的路径参数采用本机变量。工作流、节点快照、后端日志、模型及成片均不公开。
+实测使用本机兼容副本的结构，向隔离服务提交合成素材和固定测试文本。全部服务仅监听回环地址。
+旧版导出程序使用 a2e8207。新编译版本负责嵌入图导入、素材放置、AAC 解码和设备验收。
+编译期间先跑的界面和联机项目保留各自版本记录。不同构建产物的结果不视为同一文件的重复验证。
+安装版 SHA256 D19E2012DB61B0304CB8D97CF5B51B7374D77CBA3EB34888105C086565F1E1FC
+metrics SHA256 02DCE4CF0A9514ECE22C4763D51BE09F96501CE148D3EAE5C010ED19916617D7
+最终测试版 SHA256 B6D0FD899DD3D544107F1E5214AEF2C00B1E5978827FD98F64FDBBA88DE12A1F
+音频与长片测试版 SHA256 05D8E43E3847B8ACF19EF5E9D81F7B4F53F601E65C8F18137DB126282585F793
+
+test result: ok. 769 passed; 0 failed; 127 ignored; 0 measured; 0 filtered out; finished in 44.91s
+127 项条件测试按函数名去重，本轮复跑 70 项并通过。余下 57 项未在本轮执行。
+音频定位修正前先完成画布、历史、导演、图库与离线原件对照。素材拖放另在最终测试版复跑。
+17 份原件 SHA256 前后逐一相符。四项非阻塞缺失为 DenoMiniMaxH3AccLoader、
+MiniMaxH3LoRACompatibilityLoaderT8Advanced、MiniMaxH3MemoryEfficientSageAttentionPatch、PathchSageAttentionKJ。
+
+一、兼容副本与原件
+
+使用上轮保存的五份兼容副本，离线目录只更新了按种子选择版式的能力标记。
+原始 17 份工作流均未编辑。下列离线结果以扩充目录编译。五份副本仍有四类非阻塞声明缺失。
+后端的原生目录不含用户插件和模型，另用其验证报错定位。结果不代表所有生产图可直接运行。
+examples PASS files=81 graphs=92 nodes=474 links=417
+copies branch_audit root_outputs=17 direct=17 awaiting_page=0 files_with_direct=5/5 additional_files=0 skipped_files=0
+compiled=5/5 missing=4
+PASS files=5 graphs=9 nodes=123 links=148
+originals branch_audit root_outputs=41 direct=30 awaiting_page=5 files_with_direct=14/17 additional_files=1 skipped_files=0
+compiled=13/17 missing=11
+PASS files=17 graphs=28 nodes=495 links=541
+test app::completion_tests::lora_completion_local_graphs ... local_lora_completion files=17 loaders=12 original_rows=66 unchanged=true undo=match submitted=0
+local_files=17 filtered_forms=5 unchanged=true submitted=0
+test app::sections::tests::section_local_all_graphs ... group_audit files=17 graphs=28 nodes=495 slots=1156 queries_per_graph=3 matching_groups=243 unchanged=true submitted=0
+test canvas::fold::tests::fold_layout_local ... fold_layout_local nodes=32 max_delta=0
+test app::sections::favorites::tests::favorite_local_scopes ... favorite_audit files=17 graphs=28 added=28 nested=11 undo=match untouched=true submitted=0
+test canvas::slots::tests::port_layout_catalog ... port_layout_rust catalog=true nodes=60 ports=312 positions=match
+test canvas::slots::tests::port_layout_local_text ... port_layout_local_text nodes=56 blocks=61 saved_widget_ports=88 offline_and_catalog=match_rows
+failure_local files=17 full=0 located=17 no_output=0 submitted=0
+partial_local files=17 full=0 root_outputs=20 compilable=0 additional_files=0 preview_copy=0 submitted=0
+canvas_live passed=2 jobs=0 backend=stopped temp=removed
+
+01   原版 H3 导演、原生分词、两层随机小网络与缩小的 VAE。详见 segments.md。
+三段文生视频、中段重采、控制尾帧、双段首图引导以及有声参考条件均已核验。
+双段 I2V 共 78 帧，每声道 104000 点，拼接后逐样本相符。未测生产权重或画面质量。
+segments history=2 new_tasks=1 api=match order=red-blue frames=16 audio=present sources=unchanged
+
+02   一分钟环境音和声卡
+
+scripts/compat/mmaudio_real.py --workflow $copy02 --exe $previous --minute --export-minute $media
+另需指定本地权重及插件，详见 mmaudio-real.md。使用原版标准插件与 small 44k 的 CUDA 权重。
+临时依赖中缺少 cloudpickle 导致初次加载失败。补齐 3.1.3 后才执行成功。
+11 个节点的五个输出均进入历史。合成源视频、五段环境音描述、两步采样，不使用原始私人素材。
+时间线边界为 0/6/12/20/28/35/42/47/52/60 秒。两路均为 1500 帧、25 FPS，视频 PTS 逐帧核对。
+对原始两个文件额外逐个检查 8 处接缝，窗口各取前后 100 ms。搜索范围为 ±1024 点。
+16 个相关峰的偏移全为 0，局部最低相似度分别为 VHS 0.98079、兼容混流 0.99943。
+VHS 使用固定版 apad 和 -shortest，最后 1014 个点未保留，原 FLAC 该区间有信号。
+兼容混流保留完整 60 秒音效，视频压缩包不变。此项不评价音效语义或听感。
+mmaudio_real plugin=841b307 precision=fp16 queued=1
+mmaudio_track path=vhs start_pts=0 video_s=60 audio_delta_samples=-1014 chunks=9 min_similarity=0.93847
+mmaudio_track path=mux start_pts=0 video_s=60 audio_delta_samples=0 chunks=9 min_similarity=0.99889
+mmaudio_minute cues=5 video_packets=match
+mmaudio_workflow exported=11 roots=5 history=5 vhs=320x480 mux=128x128 frames=1500 aac=44100
+mmaudio_real calls=9 steps=2 frames=1500 rate=44100 samples=2646000 non_silent=9 preview=verified
+
+原始版本在 5.995 秒定位到第 287760 个 48 kHz 输出帧时，会丢失半个 44.1 kHz 源帧的相位。
+修复后从最近的采样网格公共位置重新解码，转换后按目标帧跳过前缀。
+以下 Rust 测试覆盖两路两种采样率，包含 68 个常规位置、16 个半采样位置、12 个片尾位置。
+test media::audio::minute::minute_mmaudio_tracks ... minute_track name=mux.mp4 source_samples=2646000 tail_delta=0
+minute_native rate=44100 samples=2646000 chunks=9 seeks=17 fractional=0 tails=3 min_flac=0.99889 min_seek=0.99888 min_rejoin=0.99987
+minute_native rate=48000 samples=2880000 chunks=9 seeks=17 fractional=8 tails=3 min_flac=0.99896 min_seek=0.99895 min_rejoin=0.99991
+minute_track name=vhs.mp4 source_samples=2644986 tail_delta=-1014
+minute_native rate=44100 samples=2644986 chunks=9 seeks=17 fractional=0 tails=3 min_flac=0.93847 min_seek=0.93869 min_rejoin=0.98920
+minute_native rate=48000 samples=2878897 chunks=9 seeks=17 fractional=8 tails=3 min_flac=0.94143 min_seek=0.94158 min_rejoin=0.99144
+
+默认声卡，回调检查并强制静音。VHS 从 59.99 秒恢复后收到零个有效音频帧，
+此时播放时钟继续到 60 秒。两份视频的最后一帧均与独立定位的解码结果一致。
+device_minute file=mux.mp4 seek=59 rate=48000 delivered=48000 gain=0 tail=match
+device_minute file=mux.mp4 seek=59.96 rate=48000 delivered=1920 gain=0 tail=match
+device_minute file=mux.mp4 seek=59.99 rate=48000 delivered=480 gain=0 tail=match
+device_minute file=vhs.mp4 seek=59 rate=48000 delivered=46897 gain=0 tail=match
+device_minute file=vhs.mp4 seek=59.96 rate=48000 delivered=817 gain=0 tail=match
+device_minute file=vhs.mp4 seek=59.99 rate=48000 delivered=0 gain=0 tail=match
+samples=1184 peak_local_bytes=0 peak_nonlocal_bytes=0
+
+03   分镜兼容层六项单测通过，196 个按种子选版结果与手选相同 ID 的结果逐项一致。
+按 ID 排序后用最终种子取余。此为可选兼容策略。未核实原版自动选版规则或成片质量。
+story_geometry layouts=196 compositions=120 sample_boxes=8 aliases=3 upstream=exact palette=match damaged=hidden seeded=196/196
+story_cpu executions=3 report_only=ok text_outputs=5 preview_widths=[128, 160] height=64 models=0 private_graphs=0
+story_geometry_cpu layouts=196 nodes=8 boxes=8 prompt=exact preview=1024x1536 seeded=12
+test app::story::layouts::storyboard_catalog_layouts ... story_palette pages=196 panels=3 previous=matched apply=ok undo=ok
+test app::story::tests::storyboard_local_roundtrip ... story_local stories=1 panels=3 characters=2 lines=1 original=byte_exact single_field=match reorder=match duplicate_line_role=match undo=match submitted=0
+
+04   图库预览分支往返导出。合成记录和两张测试图仅用于本机服务，未访问在线图库。
+图库和分镜复用了同一个测试端口，初次启动遇到冲突。关闭前一个夹具后单独重跑通过。
+此轮未复跑 Anima 权重、RTX 放大或系统通知。未能核实原插件随机算法。
+board_real branch=12 gallery=fixed loras=off source_images=0
+board_real api=10 roundtrip=match submitted=0
+board_direct prompt_only=true tasks=2 seed=42,43 next=44 text=match
+board_direct prompt_only=false tasks=2 seed=42,43 next=44 text=match
+board_direct tasks=4 queries=2 pages=6 thumbnails=0 synthetic_images=2 histories=match
+
+05   空输入开关的实际后端执行。
+recovery_live executed=3 blocked=3 external_gallery=0
+empty_switch nodes=4 output=empty source_unchanged=1
+
+二、素材侧栏与真实交互
+
+scripts/compat/assets_live.py --test-exe $tests --no-wmi
+scripts/compat/assets_live.py --test-exe $tests --no-wmi --indexed
+普通模式通过 egui 模拟指针事件，检查拖入、替换同类加载器、撤销两次、从输出图打开新标签。
+独立索引模式在具名账户检查两页与同任务双输出。首轮点击查询词时命中了输入框，
+用包含扩展名的标签定位卡片后重测。两张同名异色图通过独立编号读取。
+子目录输入已将服务给出的相对路径加入画布预览的可选项，缩略像素和后端像素分别核对。
+先检查用户操作未上传或提交，再由测试脚本单独提交一次预览以核对像素。
+test app::assets::tests::local_asset_browser ... assets_live inputs=2 outputs=1 preview=ok
+assets_fixture inputs=2 outputs=1 png=exact submitted=1
+assets_index_fixture pages=2 inputs=102 outputs=2 content=exact
+assets_indexed inputs=102 pages=2 outputs=2 groups=1 pixels=ok owner_reset=ok
+assets_nested from_rust=True same_name=2 pixels=exact
+assets_fixture inputs=102 outputs=2 png=exact submitted=2
+
+scripts/compat/canvas_live_suite.py --test-exe $tests --no-wmi --only picker_async_first_connection --only picker_index_reference --only picker_every_preview
+节点库在隔离后端逐类绘制。异步首次接线包含拼写纠正和撤销，搜索采样不代表浏览器排序完全相同。
+test app::picker::tests::picker_index_reference ... picker_search queries=101 p50_us=799 p95_us=1549 max_us=1900
+picker_reference classes=702
+test app::picker::tests::picker_every_preview ... picker_previews classes=706 rendered=706 modified=0 submitted=0
+canvas_live passed=3 jobs=0 backend=stopped temp=removed
+media_history passed=8 jobs=7 backend=stopped temp=removed
+canvas_live passed=24 jobs=58 backend=stopped temp=removed
+canvas_live passed=5 jobs=15 backend=stopped temp=removed
+canvas_live passed=1 jobs=1 backend=stopped temp=removed
+media_decode_suite passed=8 temporary_files=released
+
+三、软件解码与进程显存
+
+64 秒 3840×2160，30 FPS。分别使用系统软件变换和 OpenH264。
+逐帧与参考图比较，另检查跨关键帧定位、反向定位与暂停。
+long_compare required_mf=true frames=1920 pixels=3981312000 changed=0 timestamps=match
+long_gop frames=1920 references=6 stalled_step=match temporary_file=released
+PASS long_gop_pause_seek mf 132.06s
+test media::avc::checks::long_gop_pause_seek ... long_compare required_mf=false frames=1920 pixels=3981312000 changed=0 timestamps=match
+long_gop frames=1920 references=6 stalled_step=match temporary_file=released
+PASS long_gop_pause_seek openh264 109.03s
+media_decode_suite passed=2 temporary_files=released
+
+声卡提前初始化并等到目标帧才放行队列。先测暂停、切轨、倍速和注入设备错误后重开。
+下列数字为软件交付时钟，未测扬声器、显示器或蓝牙延迟。
+device_preroll callbacks=3 delivered=0 clock=0
+device_reopen failure=injected same_device_retry=ok
+device_clock callbacks=142 max_cpal_lead_us=22000 gain=0 silent=true pause=ok seek=ok switched=ok released=true
+samples=590 peak_local_bytes=0 peak_nonlocal_bytes=0
+
+62.5 秒双轨合成片，4K 24 FPS，48 kHz。播放使用强制零增益，禁止外部解码器。
+mux_sync frames=1500 fps=24 flashes=14 reference=13 max_error_samples=0,0 rate=48000 packets=match size=3840x2160
+video_complete=true display=3840x2160 preview=1920x1080 tail=match skipped=0
+device_mux_first_frame_ms=101.62
+device_mux_decoder=in_process_mf_cpu frames=1500
+device_mux_cadence first_to_second_ms=50.96 steady_max_ms=56.96
+samples=24937 peak_local_bytes=0 peak_nonlocal_bytes=0
+device_mux track=1 gain=0 silent=true rate=48000 callbacks=6258 readings=6247 consumed=3000000 error_ms=0.0000 wall_ms=62606.54 max_cpal_lead_us=22000 frames=1500 skipped=0 flashes=14/14 max_gap_ms=56.96 max_start_offset_ms=8.33 max_video_late_ms=0.00 tail=match released=true
+
+五图回放和分镜窗口运行时有编译及视频编码负载。读数只覆盖 Windows 前端进程采样时刻。
+不含采样间瞬态、操作系统合成、推理后端、浏览器或独立验证工具。
+tour files=5 graphs=9
+samples=15603 peak_local_bytes=0 peak_nonlocal_bytes=0
+storyboard_hidden=true
+probe: 3953 frames in 12.00s size=2160x1350 fps=329.4 p50_ms=2.83 p95_ms=4.36 p99_ms=7.05
+samples=3953 peak_local_bytes=0 peak_nonlocal_bytes=0

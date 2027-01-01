@@ -82,6 +82,8 @@ struct State {
     clock: AtomicU64,
     rate: AtomicU32,
     volume: AtomicU8,
+    // 独立于 rate，设备可已就绪但视频仍在从关键帧解码。每次定位使用全新状态。
+    started: AtomicBool,
     cancelled: AtomicBool,
     stopped: AtomicBool,
     failed: AtomicBool,
@@ -212,6 +214,10 @@ impl Sink {
         })
     }
 
+    pub fn start(&self) {
+        self.state.started.store(true, Ordering::Release);
+    }
+
     pub fn set_volume(&self, volume: u8) {
         self.state.volume.store(volume, Ordering::Relaxed);
     }
@@ -253,6 +259,20 @@ struct Playback {
     index: usize,
 }
 impl Playback {
+    fn render<T: SizedSample + FromSample<f32>>(
+        &mut self,
+        buf: &mut [T],
+        rx: &Receiver<Vec<u8>>,
+        channels: usize,
+        state: &State,
+    ) -> (u64, bool) {
+        if !state.started.load(Ordering::Acquire) || state.cancelled.load(Ordering::Acquire) {
+            buf.fill(T::EQUILIBRIUM);
+            return (0, false);
+        }
+        self.fill(buf, rx, channels, state.volume.load(Ordering::Relaxed))
+    }
+
     fn fill<T: SizedSample + FromSample<f32>>(
         &mut self,
         buf: &mut [T],
@@ -286,6 +306,9 @@ impl Playback {
 #[cfg(all(test, windows, feature = "metrics"))]
 mod device_clock;
 
+#[cfg(test)]
+mod minute;
+
 fn build<T: SizedSample + FromSample<f32>>(
     (device, config, rx, state): Config<'_>,
 ) -> Result<cpal::Stream> {
@@ -295,8 +318,8 @@ fn build<T: SizedSample + FromSample<f32>>(
     Ok(device.build_output_stream(
         &config,
         move |buf: &mut [T], _info| {
-            let (frames, finished) =
-                playback.fill(buf, &rx, channels, state.volume.load(Ordering::Relaxed));
+            // 即使增益非零，授权前也不能读取第一个块，尤其不能消耗容器剪辑表的前导静音。
+            let (frames, finished) = playback.render(buf, &rx, channels, &state);
             if state.cancelled.load(Ordering::Acquire) {
                 buf.fill(T::EQUILIBRIUM);
                 return;
@@ -389,8 +412,8 @@ pub(super) fn track_samples(
         .and_then(|s| s.to_str())
         .is_some_and(|s| matches!(s.to_ascii_lowercase().as_str(), "mp4" | "m4v" | "mov"))
     {
-        let audio = super::aac::Aac::open(path, start, track)?;
-        return convert(audio.rate, audio.channels, audio, rate, channels);
+        let (audio, discard) = super::aac::Aac::open(path, start, track, rate)?;
+        return convert(audio.rate, audio.channels, audio, rate, channels, discard);
     }
     anyhow::ensure!(track == 0, "此音轨需要兼容解码器");
     let mut decoder = Decoder::try_from(File::open(path)?)?;
@@ -405,6 +428,7 @@ pub(super) fn track_samples(
         decoder,
         rate,
         channels,
+        0,
     )
 }
 
@@ -414,11 +438,14 @@ fn convert(
     decoder: impl Iterator<Item = f32> + Send + 'static,
     rate: u32,
     channels: u16,
+    discard: usize,
 ) -> Result<Receiver<Vec<u8>>> {
     // 必须在整条固定采样率的音轨上保持相位。逐包创建转换器会在每包
     // 末尾丢失插值样本，播放时钟越走越快，最终使视频和声音不同步。
     anyhow::ensure!(input_rate > 0 && input_channels > 0, "音频规格无效");
     let continuous = SampleRateConverter::new(decoder, input_rate, rate, input_channels);
+    // discard 是输出帧数，先按输入通道跳过完整的交错帧，再映射为设备声道。
+    let continuous = continuous.skip(discard * usize::from(input_channels));
     let mut stream = ChannelCountConverter::new(continuous, input_channels, channels);
     let (tx, rx) = std::sync::mpsc::sync_channel(8);
     std::thread::spawn(move || {
@@ -634,5 +661,62 @@ fn pending_device_switch_rejects_stale_clock_and_recovers() -> Result<()> {
         .unwrap();
     p.update(&ctx);
     assert!(p.muted && p.error.contains("设备不可用") && p.position() == 0.75);
+    Ok(())
+}
+
+/// 直接在内存里模拟提前到达的回调。用非零增益和无符号样本，能发现误消费或把
+/// 二进制零当静音的错误。真正的设备测试单独运行且始终强制静音。
+#[test]
+fn preroll_retains_pcm_and_uses_device_silence() {
+    let state = State::default();
+    state.volume.store(10, Ordering::Relaxed);
+    state.rate.store(48000, Ordering::Release);
+    let (tx, rx) = mpsc::channel();
+    tx.send(
+        [0.5f32, -0.5, 0.25, -0.25]
+            .into_iter()
+            .flat_map(f32::to_le_bytes)
+            .collect(),
+    )
+    .unwrap();
+    drop(tx);
+    let mut p = Playback::default();
+    let mut buf = [0u16; 2];
+    for _ in 0..3 {
+        assert_eq!(p.render(&mut buf, &rx, 2, &state), (0, false));
+        assert_eq!(buf, [32768; 2]);
+    }
+    state.started.store(true, Ordering::Release);
+    let mut buf = [0f32; 2];
+    assert_eq!(p.render(&mut buf, &rx, 2, &state), (1, false));
+    assert_eq!(buf, [0.5, -0.5]);
+    state.cancelled.store(true, Ordering::Release);
+    assert_eq!(p.render(&mut buf, &rx, 2, &state), (0, false));
+    assert_eq!(buf, [0., 0.]);
+}
+
+#[test]
+fn prepared_request_cancelled_before_resume() -> Result<()> {
+    let (_, mut source) =
+        super::local(&Path::new(env!("CARGO_MANIFEST_DIR")).join("examples/timing.mp4"))?;
+    source.media.as_mut().unwrap().tracks = super::Tracks::SINGLE;
+    let mut player = Player::new(Arc::new(source), 160);
+    let (tx, rx) = mpsc::channel();
+    player.audio_worker = Some(Worker(tx));
+    player.set_muted(false);
+    player.seek(0.3);
+    player.prepare_audio();
+    player.prepare_audio();
+    let first = rx.try_recv()?;
+    assert!(rx.try_recv().is_err() && !first.state.started.load(Ordering::Acquire));
+    player.seek(0.7);
+    player.prepare_audio();
+    assert!(first.state.cancelled.load(Ordering::Acquire));
+    let second = rx.try_recv()?;
+    assert_eq!(second.start, 0.7);
+    player.toggle();
+    player.prepare_audio();
+    assert!(second.state.cancelled.load(Ordering::Acquire));
+    assert!(player.audio.is_none() && rx.try_recv().is_err());
     Ok(())
 }

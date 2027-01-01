@@ -371,7 +371,11 @@ impl Thumbs {
         );
     }
     fn poll(&mut self, ctx: &egui::Context, page: &Page) {
-        self.poll_visible(ctx, page.rows.iter().filter_map(|r| r.preview.as_deref()));
+        self.poll_visible(
+            ctx,
+            "",
+            page.rows.iter().filter_map(|r| r.preview.as_deref()),
+        );
     }
 
     pub(crate) fn texture(&self, url: &str) -> Option<&egui::TextureHandle> {
@@ -382,6 +386,7 @@ impl Thumbs {
     pub(crate) fn poll_visible<'a>(
         &mut self,
         ctx: &egui::Context,
+        owner: &str,
         mut urls: impl Iterator<Item = &'a str> + Clone,
     ) {
         if let Some(rx) = self.pending.take() {
@@ -400,8 +405,9 @@ impl Thumbs {
         {
             let (tx, rx) = mpsc::channel();
             self.pending = Some(rx);
+            let owner = owner.to_owned();
             std::thread::spawn(move || {
-                let img = backend::job_thumbnail(&url).ok();
+                let img = backend::scoped_thumbnail(&url, &owner).ok();
                 let _ = tx.send((url, img));
             });
         }

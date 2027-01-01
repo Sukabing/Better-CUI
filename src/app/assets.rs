@@ -1,15 +1,26 @@
-//! 默认本机前端的素材侧栏。已生成文件来自任务代表输出，导入文件来自 input 根目录。
+//! 素材侧栏。按后端功能声明切换独立索引和传统任务列表，翻页过程中固定协议。
 //! 只读浏览时绝不恢复工作流或提交任务。点击时再由现有 CPU 查看器打开原件。
 use super::*;
 use crate::gallery::history::{Asset, History};
 
+mod index;
+mod placement;
+
 const PAGE: usize = 200;
+#[derive(Clone)]
+enum Cursor {
+    Jobs(usize),
+    Index(String),
+}
 
 struct Item {
     id: String,
     asset: Asset,
     count: u64,
     search: String,
+    loader: Option<String>,
+    // 索引模式按任务归为一张卡，保留每个文件，点击时无需再读取历史。
+    indexed: Vec<index::Member>,
 }
 impl Item {
     fn new(id: String, asset: Asset, count: u64) -> Self {
@@ -19,6 +30,8 @@ impl Item {
             asset,
             count,
             search,
+            loader: None,
+            indexed: Vec::new(),
         }
     }
 
@@ -40,11 +53,13 @@ impl Item {
             return None;
         }
         let desc = json!({"type":"input","filename":name,"subfolder":""});
-        Some(Self::new(
+        let mut item = Self::new(
             format!("input-{index}"),
             Asset::read(base, "导入", &desc)?,
             1,
-        ))
+        );
+        item.loader = placement::safe_input(name).then(|| name.into());
+        Some(item)
     }
 
     fn output(base: &str, job: &V) -> Option<Self> {
@@ -67,9 +82,20 @@ impl Item {
 
 struct Page {
     items: Vec<Item>,
-    next: Option<usize>,
+    next: Option<Cursor>,
 }
-fn read(base: &str, owner: &library::Profile, inputs: bool, offset: usize) -> Result<Page> {
+fn read(
+    base: &str,
+    owner: &library::Profile,
+    inputs: bool,
+    cursor: Option<Cursor>,
+) -> Result<Page> {
+    let offset = match cursor {
+        Some(Cursor::Index(after)) => return index::fetch(base, owner, inputs, Some(&after)),
+        Some(Cursor::Jobs(offset)) => offset,
+        None if index::enabled(base, owner)? => return index::fetch(base, owner, inputs, None),
+        None => 0,
+    };
     let path = if inputs {
         "/internal/files/input".to_owned()
     } else {
@@ -101,7 +127,7 @@ fn read(base: &str, owner: &library::Profile, inputs: bool, offset: usize) -> Re
             .is_none_or(|t| t > end as u64);
     Ok(Page {
         items: jobs.iter().filter_map(|j| Item::output(base, j)).collect(),
-        next: more.then_some(end),
+        next: more.then_some(Cursor::Jobs(end)),
     })
 }
 
@@ -111,22 +137,30 @@ pub(super) struct Shelf {
     owner: String,
     items: Vec<Item>,
     ids: BTreeSet<String>,
+    groups: BTreeMap<String, usize>,
+    cursors: BTreeSet<String>,
     view: Vec<usize>,
     query: String,
     kind: usize,
     oldest: bool,
-    next: Option<usize>,
+    next: Option<Cursor>,
     pending: Option<Receiver<Result<Page>>>,
+    drag: Option<placement::Drag>,
+    placement: Option<placement::Pending>,
     error: String,
     thumbs: jobs::Thumbs,
 }
 
 impl Shelf {
-    fn request(&mut self, base: &str, profile: &library::Profile, offset: usize) {
-        if offset == 0 {
+    fn request(&mut self, base: &str, profile: &library::Profile, cursor: Option<Cursor>) {
+        if cursor.is_none() {
+            self.drag = None;
+            self.placement = None;
             self.items.clear();
             self.view.clear();
             self.ids.clear();
+            self.groups.clear();
+            self.cursors.clear();
             self.next = None;
             self.thumbs = Default::default();
         }
@@ -139,7 +173,7 @@ impl Shelf {
         let inputs = self.inputs;
         let profile = profile.clone();
         std::thread::spawn(move || {
-            let _ = tx.send(read(&base, &profile, inputs, offset));
+            let _ = tx.send(read(&base, &profile, inputs, cursor));
         });
     }
 
@@ -173,12 +207,11 @@ impl Shelf {
         };
         match rx.try_recv() {
             Ok(Ok(page)) => {
-                self.items.extend(
-                    page.items
-                        .into_iter()
-                        .filter(|item| self.ids.insert(item.id.clone())),
-                );
-                self.next = page.next;
+                self.next = page.next.filter(|cursor| match cursor {
+                    Cursor::Jobs(_) => true,
+                    Cursor::Index(after) => self.cursors.insert(after.clone()),
+                });
+                self.merge(page.items);
                 self.filter();
             }
             Ok(Err(e)) => self.error = format!("读取素材失败 · {e:#}"),
@@ -202,7 +235,7 @@ impl Shelf {
         ui.horizontal(|ui| {
             ui.heading("素材");
             if ui.button("刷新").clicked() {
-                self.request(base, profile, 0);
+                self.request(base, profile, None);
             }
             if ui.button("关闭").clicked() {
                 keep = false;
@@ -213,7 +246,7 @@ impl Shelf {
                 if ui.selectable_label(self.inputs == flag, label).clicked() && self.inputs != flag
                 {
                     self.inputs = flag;
-                    self.request(base, profile, 0);
+                    self.request(base, profile, None);
                 }
             }
             if ui
@@ -249,10 +282,10 @@ impl Shelf {
             ui.label(format!("{} / {} 项", self.view.len(), self.items.len()));
             if self.pending.is_some() {
                 ui.spinner();
-            } else if let Some(offset) = self.next
+            } else if let Some(cursor) = &self.next
                 && ui.button("加载更多").clicked()
             {
-                self.request(base, profile, offset);
+                self.request(base, profile, Some(cursor.clone()));
             }
         });
         ui.separator();
@@ -267,6 +300,7 @@ impl Shelf {
                     ..(rows.end * columns).min(self.view.len())];
                 self.thumbs.poll_visible(
                     ui.ctx(),
+                    &self.owner,
                     visible
                         .iter()
                         .map(|&i| &self.items[i].asset)
@@ -278,8 +312,15 @@ impl Shelf {
                         for &index in row {
                             let item = &self.items[index];
                             let asset = &item.asset;
-                            let (rect, response) =
-                                ui.allocate_exact_size(vec2(width, 116.), egui::Sense::click());
+                            let (rect, response) = ui.allocate_exact_size(
+                                vec2(width, 116.),
+                                egui::Sense::click_and_drag(),
+                            );
+                            if response.drag_started_by(egui::PointerButton::Primary)
+                                && !asset.textual()
+                            {
+                                self.drag = Some(placement::Drag::new(item, self.inputs));
+                            }
                             let painter = ui.painter();
                             painter.rect_filled(
                                 rect,
@@ -339,12 +380,16 @@ impl Shelf {
                                 C::WHITE,
                             );
                             if response.on_hover_text(&asset.name).clicked() {
-                                *viewer = Some(Box::new(History::request(
-                                    base,
-                                    &item.id,
-                                    asset.clone(),
-                                    item.count > 1,
-                                )));
+                                *viewer = Some(Box::new(if item.indexed.is_empty() {
+                                    History::request(base, &item.id, asset.clone(), item.count > 1)
+                                } else {
+                                    History::indexed(
+                                        ui.ctx(),
+                                        &item.id,
+                                        asset.clone(),
+                                        item.indexed.iter().map(|f| f.asset.clone()).collect(),
+                                    )
+                                }));
                             }
                         }
                     });
@@ -364,7 +409,7 @@ impl App {
         self.models.open = false;
         self.node_library.hide();
         let mut shelf = Shelf::default();
-        shelf.request(&self.base, &self.library.profile, 0);
+        shelf.request(&self.base, &self.library.profile, None);
         self.assets = Some(shelf);
     }
 
@@ -467,7 +512,9 @@ mod tests {
         Ok(())
     }
 
+    #[track_caller]
     fn wait(ctx: &Context, a: &mut App, ready: impl Fn(&App) -> bool) -> Result<()> {
+        let caller = std::panic::Location::caller();
         let start = std::time::Instant::now();
         loop {
             tick(ctx, a, vec![]);
@@ -479,7 +526,22 @@ mod tests {
             }
             ensure!(
                 start.elapsed() < Duration::from_secs(10),
-                "等待素材视图超时"
+                "等待素材视图超时 {caller} · 页 {:?} · 查看器 {:?} · {}",
+                a.assets.as_ref().map(|s| (
+                    s.inputs,
+                    s.items.len(),
+                    s.view.len(),
+                    s.pending.is_some(),
+                    s.next.is_some()
+                )),
+                a.jobs
+                    .viewer
+                    .as_ref()
+                    .and_then(|v| v.gallery.test_opened().map(|(g, i)| (
+                        i,
+                        v.gallery.nodes[g][i].still().map(|s| s.pixels.resolution())
+                    ))),
+                a.status
             );
             std::thread::sleep(Duration::from_millis(10));
         }
@@ -548,9 +610,160 @@ mod tests {
             keypress(&ctx, &mut a, Key::Escape);
             ensure!(a.jobs.viewer.is_none() && a.assets.is_some());
         }
+        // 普通输入使用原文件名，首次请求目录后才允许创建。再拖不同卡片到
+        // 同一节点时只替换一个控件，原图和两次撤销后的图必须相同。
+        let target = a.canvas.viewport.left_top() + vec2(65., 70.);
+        for (label, offset) in [("样片 A.png", 0.), ("blue.png", 12.)] {
+            let p = text_control(&ctx, &mut a, label, 0.);
+            gesture(&ctx, &mut a, p, target + vec2(offset, offset));
+            wait(&ctx, &mut a, |app| {
+                app.assets.as_ref().is_some_and(|s| s.placement.is_none())
+            })?;
+            ensure!(
+                list(&a.doc["nodes"]).len() == list(&doc["nodes"]).len() + 1
+                    && a.doc["nodes"].as_array().unwrap().last().unwrap()["widgets_values"][0]
+                        == label,
+                "拖放失败 · {}",
+                a.status
+            );
+        }
+        a.history(false);
+        a.history(false);
+        ensure!(a.doc == doc && a.undo.is_empty());
+        let p = text_control(&ctx, &mut a, "生成", 0.);
+        gesture(&ctx, &mut a, p, p);
+        wait(&ctx, &mut a, |app| {
+            app.assets.as_ref().is_some_and(|s| s.items.len() == 1)
+        })?;
+        let p = text_control(&ctx, &mut a, "card_00001_", 0.);
+        let old_tab = a.tabs.id();
+        gesture(&ctx, &mut a, p, target);
+        wait(&ctx, &mut a, |app| {
+            app.assets.as_ref().is_some_and(|s| s.placement.is_none())
+        })?;
+        ensure!(
+            a.tabs.id() != old_tab && list(&a.doc["nodes"]).len() == 2,
+            "原件未打开新标签 · {}",
+            a.status
+        );
         keypress(&ctx, &mut a, Key::A);
-        ensure!(a.assets.is_none() && a.doc == doc && a.undo.is_empty());
+        ensure!(a.assets.is_none() && a.undo.is_empty());
         println!("assets_live inputs=2 outputs=1 preview=ok");
+        Ok(())
+    }
+
+    // 检查独立索引创建的查看器。缩略图始终是占位对象，只有收到原件后才取像素。
+    fn preview(ctx: &Context, a: &mut App, size: [usize; 2], rgb: [u8; 3]) -> Result<()> {
+        println!("assets_viewer expected={size:?}");
+        wait(ctx, a, |app| {
+            app.jobs.viewer.as_ref().is_some_and(|v| {
+                let Some((group, i)) = v.gallery.test_opened() else {
+                    return false;
+                };
+                v.gallery.nodes[group][i].still().is_some_and(|s| {
+                    s.pixels.resolution() == size
+                        && s.pixels.pixels().iter().all(|p| p.to_array()[..3] == rgb)
+                })
+            })
+        })
+    }
+
+    #[test]
+    #[ignore = "由 scripts/compat/assets_live.py --indexed 启动带资产库的后端"]
+    fn indexed_asset_browser() -> Result<()> {
+        let base = std::env::var("BETTER_CUI_ASSETS_TEST")?;
+        ensure!(base == "http://127.0.0.1:18236");
+        let mut a = App::new(json!({"nodes":[], "links":[], "version":0.4}), None, base);
+        a.library.profile.id = std::env::var("BETTER_CUI_ASSETS_OWNER")?;
+        let ctx = Context::default();
+        let doc = a.doc.clone();
+        for _ in 0..3 {
+            tick(&ctx, &mut a, vec![]);
+        }
+        keypress(&ctx, &mut a, Key::A);
+        wait(&ctx, &mut a, |app| {
+            app.assets.as_ref().is_some_and(|s| {
+                s.items.len() == 1
+                    && s.items[0].count == 2
+                    && s.thumbs.texture(&s.items[0].asset.url).is_some()
+            })
+        })?;
+        let click = |a: &mut App, label: &str| {
+            let p = text_control(&ctx, a, label, 0.);
+            gesture(&ctx, a, p, p);
+        };
+        // 输出节点的执行顺序由服务决定。按服务实际封面检查首项和下一项。
+        let output = &a.assets.as_ref().unwrap().items[0];
+        ensure!(output.indexed.len() == 2);
+        let first = output.asset.name.clone();
+        click(&mut a, &first);
+        let mut expected = [([128, 80], [32, 192, 128]), ([80, 64], [160, 48, 112])];
+        if first == "extra_00001_.png" {
+            expected.reverse();
+        }
+        preview(&ctx, &mut a, expected[0].0, expected[0].1)?;
+        keypress(&ctx, &mut a, Key::ArrowRight);
+        preview(&ctx, &mut a, expected[1].0, expected[1].1)?;
+        keypress(&ctx, &mut a, Key::Escape);
+        click(&mut a, "导入");
+        wait(&ctx, &mut a, |app| {
+            app.assets
+                .as_ref()
+                .is_some_and(|s| s.inputs && s.items.len() == 100 && s.next.is_some())
+        })?;
+        click(&mut a, "加载更多");
+        wait(&ctx, &mut a, |app| {
+            app.assets
+                .as_ref()
+                .is_some_and(|s| s.items.len() == 102 && s.next.is_none())
+        })?;
+        click(&mut a, "样片 A.png");
+        preview(&ctx, &mut a, [96, 64], [226, 76, 54])?;
+        keypress(&ctx, &mut a, Key::Escape);
+        let shelf = a.assets.as_mut().unwrap();
+        shelf.query = "fixture-000".into();
+        shelf.filter();
+        ensure!(shelf.view.len() == 1);
+        // 搜索框也会绘制查询词。用含扩展名的标签定位卡片，避免点回输入框。
+        click(&mut a, "fixture-000.png");
+        preview(&ctx, &mut a, [32, 32], [0, 31, 60])?;
+        keypress(&ctx, &mut a, Key::Escape);
+        // 同名异色文件要由真实指针拖到空图，再经正式导出路径交给后端取像素。
+        // 只允许新建测试文件，拒绝覆盖启动脚本之外已经存在的文件。
+        let shelf = a.assets.as_mut().unwrap();
+        shelf.query = "nested".into();
+        shelf.filter();
+        ensure!(shelf.view.len() == 1, "没有唯一的子目录文件");
+        let start = text_control(&ctx, &mut a, "blue.png", 0.);
+        let end = a.canvas.viewport.center();
+        gesture(&ctx, &mut a, start, end);
+        wait(&ctx, &mut a, |app| {
+            app.assets.as_ref().is_some_and(|s| s.placement.is_none())
+        })?;
+        ensure!(
+            a.doc["nodes"][0]["widgets_values"][0] == "nested/blue.png",
+            "未放入指定文件 · {}",
+            a.status
+        );
+        // 后端执行和画布预览使用不同路径。两者都必须命中子目录中的棕色图。
+        let input = crate::gallery::input_key("nested/blue.png");
+        wait(&ctx, &mut a, |app| app.gallery.nodes.contains_key(&input))?;
+        let image = a.gallery.nodes[&input][0].preview_pixels();
+        ensure!(
+            image.resolution() == [96, 64]
+                && image
+                    .pixels()
+                    .iter()
+                    .all(|p| p.to_array()[..3] == [176, 128, 32])
+        );
+        let api = prompt::export_graph(&a.doc, &a.catalog)?;
+        let file = std::fs::File::create_new(std::env::var("BETTER_CUI_ASSETS_EXPORT")?)?;
+        serde_json::to_writer(file, &api)?;
+        a.history(false);
+        a.library.profile.id.clear();
+        tick(&ctx, &mut a, vec![]);
+        ensure!(a.assets.is_none() && a.doc == doc && a.undo.is_empty());
+        println!("assets_indexed inputs=102 pages=2 outputs=2 groups=1 pixels=ok owner_reset=ok");
         Ok(())
     }
 }
