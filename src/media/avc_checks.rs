@@ -799,3 +799,137 @@ fn system_vfr_loop_and_cancel() -> Result<()> {
     println!("system_vfr frames={count} timestamps=match pixels=match cancelled=true");
     Ok(())
 }
+
+/// 不经过生产路径的分辨率门槛或 OpenH264 回退。用系统解码器的完整顺播
+/// 对照每一个起点到片尾的 RGBA 与显示边界，包含首个 GOP 和同步点之后。
+#[cfg(all(windows, target_arch = "x86_64"))]
+#[test]
+#[ignore = "使用 seek_matrix.py --mf 生成的本地样片"]
+fn system_seek_matrix() -> Result<()> {
+    let folder = std::env::var_os("BETTER_CUI_SEEK_MATRIX").context("缺少定位样例")?;
+    let size = [96, 48];
+    let cancel = AtomicBool::new(false);
+    for name in ["pyramid", "flat", "slices", "variable", "plain"] {
+        let path = Path::new(&folder).join(format!("{name}.mp4"));
+        let mut movie = Movie::open(File::open(path)?)?;
+        ensure!(movie.info.size == [192, 96] && movie.count == 96);
+        let mut refs = Vec::new();
+        let mut at = 0.;
+        let omitted = system::decode(
+            &mut movie,
+            false,
+            &mut at,
+            size,
+            &cancel,
+            false,
+            |end, image| {
+                refs.push((end, image));
+                true
+            },
+        )?;
+        ensure!(omitted == 0 && refs.len() == 96);
+        let mut total = 0;
+        let mut compared = 0;
+        for i in 0..refs.len() {
+            let mut rank = i;
+            let mut at = movie.times.starts[i];
+            let skipped = system::decode(
+                &mut movie,
+                false,
+                &mut at,
+                size,
+                &cancel,
+                true,
+                |end, image| {
+                    let (expected, original) = &refs[rank];
+                    assert_eq!(end, *expected, "{name} seek={i} frame={rank}");
+                    same(&image, original, rank);
+                    rank += 1;
+                    true
+                },
+            )?;
+            assert_eq!(rank, refs.len());
+            if i % 48 <= 16 {
+                assert_eq!(skipped, 0, "{name} seek={i}");
+            }
+            total += skipped;
+            compared += rank - i;
+        }
+        assert_eq!(total == 0, name == "plain");
+        assert_eq!(compared, 4656);
+        println!(
+            "mf_matrix case={name} positions=96 frames={compared} omitted={total} pixels=match"
+        );
+    }
+    Ok(())
+}
+
+/// 两条路径只对目标图转换一次颜色，每次重建相同的系统软解码器。交替先后
+/// 顺序，避免把第一次读文件或初始化媒体组件的成本都计到对照组。
+#[cfg(all(windows, target_arch = "x86_64", feature = "metrics"))]
+#[test]
+#[ignore = "使用 mux_sync.py 的 4K 长 GOP 成片"]
+fn system_seek_cost() -> Result<()> {
+    let path = std::env::var_os("BETTER_CUI_DEVICE_MUX").context("缺少混流测试片")?;
+    let mut movie = Movie::open(File::open(path)?)?;
+    let size = [1920, 1080];
+    ensure!(
+        movie.info.size == [3840, 2160] && movie.count == 1500 && system::supported(&movie, size)
+    );
+    let cancel = AtomicBool::new(false);
+    let mut meter = crate::metrics::Meter::new()?;
+    let mut costs = [Vec::new(), Vec::new()];
+    let mut total = 0;
+    // 12 个长 GOP 各取其最后一帧，最后一对紧邻一分钟的边界。
+    for group in 0..12 {
+        let rank = group * 120 + 119;
+        let start = movie.times.starts[rank];
+        let end = movie.times.starts[rank + 1];
+        assert_eq!(movie.times.seek(start), (rank, rank - 119));
+        let mut reference = None;
+        for trim in [group % 2 != 0, group % 2 == 0] {
+            let mut at = start;
+            let mut frame = None;
+            meter.sample()?;
+            let begin = Instant::now();
+            let omitted = system::decode(
+                &mut movie,
+                false,
+                &mut at,
+                size,
+                &cancel,
+                trim,
+                |until, image| {
+                    assert_eq!(end, until);
+                    frame = Some(image);
+                    false
+                },
+            )?;
+            let ms = begin.elapsed().as_secs_f64() * 1000.;
+            meter.sample()?;
+            assert_eq!(omitted > 0, trim);
+            total += omitted;
+            costs[usize::from(trim)].push(ms);
+            let image = frame.context("没有交付目标画面")?;
+            if let Some(original) = &reference {
+                same(&image, original, rank);
+            } else {
+                reference = Some(image);
+            }
+        }
+        println!(
+            "mf_seek frame={rank} full_ms={:.2} trimmed_ms={:.2} pixels=match",
+            costs[0][group], costs[1][group]
+        );
+    }
+    meter.report()?;
+    let median = costs.map(|mut times| {
+        times.sort_by(f64::total_cmp);
+        (times[5] + times[6]) / 2.
+    });
+    println!(
+        "mf_seek_pairs=12 omitted={total} full_median_ms={:.2} trimmed_median_ms={:.2}",
+        median[0], median[1]
+    );
+    Ok(())
+}

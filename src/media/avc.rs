@@ -80,6 +80,15 @@ impl AnnexB {
         true
     }
 
+    /// MP4 用一基包号，时间表给的是零基排他上界。第一包还要发送 SPS/PPS，
+    /// 即使容器把它标作普通帧也不能省略。两条软件路径用同一套规则。
+    fn omit(&self, number: u32, limit: usize, frame: &mp4::Mp4Sample) -> bool {
+        !self.first
+            && number as usize <= limit
+            && !frame.is_sync
+            && Self::disposable(&frame.bytes, self.length)
+    }
+
     fn pack(&mut self, frame: &mp4::Mp4Sample) -> Result<&[u8]> {
         let packet = &mut self.bytes;
         let length = self.length;
@@ -189,9 +198,7 @@ impl Movie {
         // 不把解码顺序的 B 帧直接当作显示顺序。
         let (start, anchor) = self.times.seek(seconds);
         let first = anchor as u32 + 1;
-        // 仅优化定位时本来就不展示的部分。目标附近保留一整个 H.264
-        // 重排窗口，让解码器恢复连续的输出顺序。正常从头播放不跳任何包。
-        let skip_before = self.times.packets_before(start.saturating_sub(16));
+        let skip_before = self.times.preroll_limit(start);
         let mut index = anchor;
         let mut decoder = Decoder::new()?;
         let mut present = |frame: DecodedYUV<'_>, index: &mut usize| -> Result<bool> {
@@ -227,11 +234,7 @@ impl Movie {
                 .reader
                 .read_sample(self.id, sample)?
                 .context("视频帧缺失")?;
-            if sample != first
-                && sample as usize <= skip_before
-                && !frame.is_sync
-                && AnnexB::disposable(&frame.bytes, packet.length)
-            {
+            if packet.omit(sample, skip_before, &frame) {
                 // 此包确定比目标早，且后续图像不能以它为参考。只修正待丢弃的
                 // 帧数，目标及之后的显示时间仍完全由原 MP4 表决定。
                 index += 1;

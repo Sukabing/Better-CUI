@@ -256,6 +256,19 @@ def exercise(root, exe, play, device_test=None, *, uhd=False):
                 or not re.search(r"samples=[1-9]\d* peak_local_bytes=0 peak_nonlocal_bytes=0", proc.stdout)):
             raise RuntimeError("长片设备回调、帧数、片尾或显存验收不完整")
         if uhd:
+            # 同一系统解码器交替执行完整和裁剪预卷。只断言内容、时间边界和确实
+            # 省略过非参考包，速度受本机负载影响，不把毫秒阈值作为正确性的依据。
+            pairs = subprocess.run([device_test, "--ignored", "--exact",
+                                    "media::avc::checks::system_seek_cost", "--nocapture", "--test-threads=1"],
+                                   env=env, timeout=240, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                                   encoding="utf8", errors="replace")
+            print(pairs.stdout, end="", flush=True)
+            pairs.check_returncode()
+            if (not re.search(r"mf_seek_pairs=12 omitted=[1-9]\d* ", pairs.stdout)
+                    or pairs.stdout.count("pixels=match") != 12
+                    or not re.search(r"samples=[1-9]\d* peak_local_bytes=0 peak_nonlocal_bytes=0", pairs.stdout)
+                    or "1 passed" not in pairs.stdout):
+                raise RuntimeError("4K 预卷裁剪缺少成对验收记录")
             # 在同一码流上逐像素比较。两条解码路径的 YUV 舍入可能不同，各自以
             # 同一解码器的顺序输出为准，既校验实际后端，也校验只派发一个窗口。
             for force, backend in [("0", "in_process_mf_cpu"), ("1", "in_process_openh264")]:

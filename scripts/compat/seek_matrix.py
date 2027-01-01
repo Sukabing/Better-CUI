@@ -25,22 +25,29 @@ def make(root, name, bframes, pyramid, slices):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--test-exe", required=True, type=Path)
-    exe = parser.parse_args().test_exe.resolve(strict=True)
+    parser.add_argument("--mf", action="store_true",
+                        help="另用 Windows x64 系统软件解码器独立对照，要求媒体组件和 AVX2")
+    options = parser.parse_args()
+    exe = options.test_exe.resolve(strict=True)
     with TemporaryDirectory(prefix="better-seek-") as folder:
         cases = [("pyramid", 3, "normal", 1), ("flat", 3, "none", 1), ("slices", 2, "normal", 3),
                  ("variable", 2, "normal", 1), ("plain", 0, "none", 1)]
         for args in cases:
             make(Path(folder), *args)
         env = {**os.environ, "BETTER_CUI_INTERNAL_ONLY": "1", "BETTER_CUI_SEEK_MATRIX": folder}
-        result = subprocess.run([exe, "--ignored", "--exact", "media::avc::checks::seek_every_suffix",
-                                 "--nocapture", "--test-threads=1"], env=env, cwd=folder,
-                                stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=180,
-                                encoding="utf8", errors="replace")
-        print(result.stdout, end="")
-        result.check_returncode()
-        if "1 passed" not in result.stdout or any(f"seek_matrix case={name} " not in result.stdout
-                                                 for name, *_ in cases):
-            raise RuntimeError("测试程序缺失或未覆盖全部样片")
+        checks = [("seek_every_suffix", "seek_matrix")]
+        if options.mf:
+            checks.append(("system_seek_matrix", "mf_matrix"))
+        for test, label in checks:
+            result = subprocess.run([exe, "--ignored", "--exact", f"media::avc::checks::{test}",
+                                     "--nocapture", "--test-threads=1"], env=env, cwd=folder,
+                                    stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=180,
+                                    encoding="utf8", errors="replace")
+            print(result.stdout, end="")
+            result.check_returncode()
+            if "1 passed" not in result.stdout or any(
+                    f"{label} case={name} positions=96 frames=4656 " not in result.stdout for name, *_ in cases):
+                raise RuntimeError(f"测试程序缺失或未覆盖全部样片 {label}")
 
 
 if __name__ == "__main__":

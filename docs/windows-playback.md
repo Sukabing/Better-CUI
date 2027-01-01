@@ -10,6 +10,25 @@
 
 代码通过 COM 直接创建 [Microsoft H.264 解码变换](https://learn.microsoft.com/en-us/windows/win32/medfound/h-264-video-decoder)，用普通内存提交压缩包并接收 I420 平面。没有创建图形设备，也没有向变换发送 [Direct3D 设备管理器](https://learn.microsoft.com/en-us/windows/win32/medfound/mft-message-set-d3d-manager)。[Direct3D 11 解码需要应用提供图形设备](https://learn.microsoft.com/en-us/windows/win32/medfound/supporting-direct3d-11-video-decoding-in-media-foundation)。动态加载媒体组件，缺失时可用 OpenH264。解码期间遇到错误、输出布局变化或时间戳顺序不匹配时，从下一张待显示的画面回退。设置 `BETTER_CUI_OPENH264_ONLY=1` 可手动停用该路径。`BETTER_CUI_INTERNAL_ONLY=1` 允许两种进程内解码器并禁用外部解码。
 
+## 长距离定位与窗口刷新
+
+定位到一段视频的中间时，要先从安全同步点开始解码。系统软件解码器和 OpenH264 共用[预卷筛选](../src/media/avc.rs)。只有整个压缩包都是非参考普通切片，且按显示时间确认在目标帧之前，才可能略过它。同步点、解码器的第一包、靠近目标的 16 帧和无法判断的包全部保留。系统路径继续核对每个已提交时间戳，遇到不一致会从第一张未交付画面回退。
+
+下面第一项检查五段短片的每个起播位置。两种解码器各自与自身的顺序解码结果逐像素比对，避免用不同实现的颜色舍入差异判断定位。第二项生成带两路音轨的 4K 素材，真实设备零增益回放，还会对照关闭和启用预卷筛选的 12 次远距离定位。准备好带 metrics 的优化版测试程序后，将其路径赋给 `$tests`。
+
+~~~powershell
+python scripts/compat/seek_matrix.py --test-exe $tests --mf
+python scripts/compat/mux_sync.py --exe .\target\release\Better-CUI.exe --uhd --device-test $tests
+~~~
+
+正常窗口按界面提出重绘请求的时刻计算下次唤醒。光栅化和提交已经花掉的时间会从等待中扣除。例如请求在 20 毫秒后重绘，提交用了 8 毫秒，剩余等待约为 12 毫秒。后台解码器仍能单独请求立即重绘。
+
+Windows metrics 版默认让隐藏探针连续重绘，适合测量压力下的播放情况。另可将 `BETTER_CUI_VIDEO_PACED` 设为 1，让隐藏窗口跟随实际重绘请求。两者都使用同一个 CPU 绘制和窗口提交路径，都有测试用平移、缩放。对照时请区分显示的视频帧数 `media_frames` 和窗口重绘次数 `probe`。隐藏窗口无法覆盖可见桌面的所有输入和合成开销。
+
+~~~powershell
+.\scripts\profile-playback.ps1 -Executable $metrics -Video $video -ComparePacing -Full -Runs 1
+~~~
+
 ## 全片实测
 
 Windows x64，Intel Core i7-14650HX，启用发行优化。新旧两版的窗口均持续平移、缩放和重绘。每轮以独立定位的 OpenH264 末帧检查实际交付的最后一张画面。逐项读数见[本轮记录](windows-playback-test.txt)和[上轮记录](long-playback-test.txt)。

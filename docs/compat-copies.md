@@ -56,6 +56,21 @@ $info = "scripts/compat/compat-text-catalog.json"
 
 对本地目录使用 `--audit DIR --check --catalog object_info.json`。其中 `compiled` 仅统计原图，`original_or_copy` 还包括能建立并编译副本的文件。巡检不会生成副本或发送任务。编译成功说明本地节点声明、参数和连线能组成执行图，不能证明具体模型或文件可用。
 
+### 在原版重存副本后运行
+
+[回放脚本](../scripts/compat/recovery_roundtrip.py)从公开示例和合成片段创建工作流，依次核对 Rust 生成的副本、原版画布重新保存的执行图、Rust 从重存文件重新导出的执行图、后端历史以及从历史再载入的原版画布。每次都比较完整节点集合、类型、输入及连线。仅测试进程在核对执行图后入队，浏览器的请求全部由本地静态资源和内存目录响应。
+
+本机测试使用 ComfyUI 0.45.0、原版前端 1.58.5 和 Edge 159.0.4402.78，共三个 CPU 任务。
+
+- 两份文本草稿均打乱了节点数组顺序。选择第一项时返回空字符串，选择第二项时保留中文和换行。两个输入端口始终按画布上下顺序接回。
+- H3 测试用多行文本节点提供乱序的合成导演报告。普通兼容包下，Rust 阻止导出请求删源的原图。创建副本后只关闭删源，原版重存后八个控件的位置值、具名值和 `after` 接线均一致。成片为 16 帧，首尾画面依次为红、蓝，两个片段中段的音频频率依次为 440 和 880 Hz。两份源视频逐字节不变。此项只验证兼容拼接，未运行 H3 模型或配对导演的删源路径。
+
+在仓库根目录使用[隔离测试环境](compatibility.md)、已准备的 `better_cui_fixture`、Edge、FFmpeg 和 ffprobe 运行。脚本临时选用空闲回环端口，只加载包含文本开关和拼接类的一个测试插件，退出时关闭服务并清理独立目录。
+
+~~~powershell
+& .\target\test-venv\Scripts\python.exe -B -s -X utf8 scripts/compat/recovery_roundtrip.py --exe .\target\release\Better-CUI.exe --no-wmi
+~~~
+
 ## 从本机视频和音频导出 MP4
 
 选择 **文件 → 合并视频与音轨…**。指定视频、音频和一个新的 MP4 文件。无需连接 ComfyUI，无上传。请将 FFmpeg 和 FFprobe 放入 PATH，或设置 `BETTER_CUI_FFMPEG_DIR`。设置 `BETTER_CUI_INTERNAL_ONLY=1` 会禁用此功能。

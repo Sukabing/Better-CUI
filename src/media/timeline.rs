@@ -180,6 +180,12 @@ impl Timeline {
         &self.anchors
     }
 
+    /// 仅略过起播之前的非参考包。保留靠近目标的 16 张画面，让 H.264
+    /// 解码器在输出第一张可见画面前恢复完整的重排窗口。
+    pub(super) fn preroll_limit(&self, start: usize) -> usize {
+        self.packets_before(start.saturating_sub(16))
+    }
+
     /// 所有小于此上界的零基包号，其显示序号也严格早于指定帧。
     /// 两者都包含剪辑前的预卷。重排跨度不确定时自动缩小可跳过的范围。
     pub(super) fn packets_before(&self, rank: usize) -> usize {

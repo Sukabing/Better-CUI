@@ -345,6 +345,7 @@ impl Cpu {
 
 #[cfg(all(windows, feature = "metrics"))]
 mod desktop;
+mod repaint;
 mod resize;
 
 type WindowView = (
@@ -361,7 +362,10 @@ struct Host {
     meter: Option<crate::metrics::Meter>,
     #[cfg(all(windows, feature = "metrics"))]
     desktop: Option<desktop::Probe>,
+    repaint: repaint::Deadlines,
     wake: Option<Instant>,
+    // 仅限显式的视频回放对照。默认测量仍持续重绘以保持压力基线可比。
+    paced_video: bool,
     probe: Option<Instant>,
     // 推理诊断可能要等待慢盘数分钟。系统暂停 WM_PAINT 时，仍应
     // 按时处理进度与超时，不能依赖下一次用户输入唤醒窗口。
@@ -480,6 +484,7 @@ impl Host {
         self.app.embedded_input(&mut raw)?;
         // age 为 0 时内容未定义，为 2 时是更早的帧，只有 1 可与保留的网格对应。
         self.cpu.preserved = b.age() == 1;
+        self.repaint.begin();
         let out = self.cpu.frame(
             &mut self.app,
             raw,
@@ -535,8 +540,14 @@ impl Host {
             resize.presented(win, size, self.cpu.refreshed, start.elapsed().as_secs_f32())?;
         }
         let delay = out.viewport_output[&egui::ViewportId::ROOT].repaint_delay;
-        self.wake = Instant::now().checked_add(delay);
-        if self.probe.is_some() || delay.is_zero() {
+        let now = Instant::now();
+        self.wake = self.repaint.finish(now, delay);
+        if self.paced_video {
+            // 隐藏窗口不会收到可靠的 WM_PAINT。在最后一帧提交后再核对一次
+            // 截止时间，停播时为 0，即便 egui 不再请求刷新也能退出并验尾帧。
+            let duration = self.app.sample_deadline().unwrap_or(12.);
+            self.wake = repaint::with_timeout(self.wake, self.probe.unwrap(), duration);
+        } else if self.probe.is_some() || self.wake.is_some_and(|t| t <= now) {
             win.request_redraw();
         }
         Ok(())
@@ -545,7 +556,9 @@ impl Host {
 impl ApplicationHandler for Host {
     /// 工作线程的即时请求只负责唤醒。绘制和窗口状态始终在事件线程上处理。
     fn user_event(&mut self, _el: &ActiveEventLoop, (): ()) {
-        if let Some((win, _, _)) = &self.view
+        if self.paced_video {
+            self.wake = Some(Instant::now());
+        } else if let Some((win, _, _)) = &self.view
             && win.is_minimized() != Some(true)
         {
             win.request_redraw();
@@ -676,11 +689,23 @@ impl ApplicationHandler for Host {
         // 隐藏窗口不保证收到 WM_PAINT，主动驱动同一个 softbuffer 提交路径。
         // 仅隐藏测量时轮询，不给普通窗口增加空闲负载；隐藏窗口结果单独标记。
         if self.hidden && self.view.is_some() && !el.exiting() {
+            // 定时回放可能被其他系统事件提前唤醒。只有到期或首帧通知才绘制，
+            // 不能把事件循环的每次唤醒都当成视频更新。
+            if self.paced_video
+                && let Some(t) = self.wake
+                && t > Instant::now()
+            {
+                el.set_control_flow(ControlFlow::WaitUntil(t));
+                return;
+            }
             if let Err(e) = self.draw(el) {
                 self.error = Some(format!("{e:#}"));
                 el.exit();
             } else if !el.exiting() {
-                el.set_control_flow(ControlFlow::Poll);
+                let wait = self
+                    .wake
+                    .filter(|&t| self.paced_video && t > Instant::now());
+                el.set_control_flow(wait.map_or(ControlFlow::Poll, ControlFlow::WaitUntil));
             }
             return;
         }
@@ -1015,7 +1040,14 @@ pub fn video_probe(path: &Path, full: bool) -> Result<()> {
         app.measure_full_video()?;
     }
     println!("video_hidden=true");
-    run_window(cpu, app, true, None, true)
+    let mut host = Host::new(cpu, app, true, None, true)?;
+    if cfg!(all(windows, feature = "metrics"))
+        && std::env::var_os("BETTER_CUI_VIDEO_PACED").as_deref() == Some(std::ffi::OsStr::new("1"))
+    {
+        host.paced_video = true;
+        println!("video_paced=true");
+    }
+    host.run()
 }
 
 fn run_window(cpu: Cpu, app: App, probe: bool, tour: Option<Tour>, hidden: bool) -> Result<()> {
@@ -1036,6 +1068,8 @@ impl Host {
             clipboard_mods: Default::default(),
             #[cfg(all(windows, feature = "metrics"))]
             meter: probe.then(crate::metrics::Meter::new).transpose()?,
+            repaint: Default::default(),
+            paced_video: false,
             wake: Some(Instant::now() + Duration::from_millis(1)),
             probe: probe.then(Instant::now),
             inference_tick: Instant::now(),
@@ -1048,6 +1082,7 @@ impl Host {
         let events = EventLoop::new()?;
         let wake = events.create_proxy();
         let owner = std::thread::current().id();
+        self.repaint.observe(&self.cpu.ctx);
         // draw 返回后，解码线程可能恰好交付首帧。此时仅修改 egui 的 repaint_delay
         // 无法唤醒已经睡眠的 winit。绘制线程本身的请求仍由本帧的输出合并处理。
         self.cpu.ctx.set_request_repaint_callback(move |info| {

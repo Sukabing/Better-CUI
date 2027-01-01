@@ -77,6 +77,7 @@ pub(crate) mod reuse;
 mod reuse_probe;
 mod sections;
 pub(crate) mod segments;
+mod shortcut_panel;
 mod show_cache;
 mod states;
 mod story;
@@ -165,6 +166,7 @@ pub struct App {
     parents: Vec<(Option<String>, V, Canvas)>,
     canvas: Canvas,
     pub(crate) minimap: crate::canvas::minimap::Minimap,
+    shortcut_panel: shortcut_panel::Shortcuts,
     inspector: bool,
     param_filter: params::Filter,
     sections: sections::Sections,
@@ -227,6 +229,7 @@ impl App {
             parents: vec![],
             canvas: Canvas::default(),
             minimap: Default::default(),
+            shortcut_panel: Default::default(),
             inspector: false,
             param_filter: Default::default(),
             sections: Default::default(),
@@ -2651,7 +2654,7 @@ impl App {
                         Key::M if *m == (egui::Modifiers::ALT | egui::Modifiers::SHIFT) => {
                             Some((*key, *m))
                         }
-                        Key::E if m.command && m.shift && !m.alt => Some((*key, *m)),
+                        Key::E | Key::K if m.command && m.shift && !m.alt => Some((*key, *m)),
                         _ => None,
                     }
                 })
@@ -2670,6 +2673,7 @@ impl App {
                     Key::W => self.toggle_library(),
                     Key::M if m.is_none() => self.toggle_models(),
                     Key::M => self.minimap.visible = !self.minimap.visible,
+                    Key::K => self.shortcut_panel.toggle(),
                     Key::E => {
                         if let Err(e) = self.action(Action::Pack) {
                             self.status = e.to_string();
@@ -4506,6 +4510,13 @@ impl App {
                         crate::canvas::links::Style::menu(ui);
                         crate::gallery::Gallery::size_menu(ui);
                         ui.separator();
+                        if ui
+                            .selectable_label(self.shortcut_panel.open, "快捷键   Ctrl+Shift+K")
+                            .clicked()
+                        {
+                            self.shortcut_panel.toggle();
+                            ui.close();
+                        }
                         if ui.button("适应选区或整图   .").clicked() {
                             self.canvas.frame_selection();
                             ui.close();
@@ -4590,6 +4601,7 @@ impl App {
                 });
             });
         });
+        self.shortcut_panel.show(ui);
         self.assets_panel(ui);
         self.node_library_panel(ui);
         self.library_panel(ui);

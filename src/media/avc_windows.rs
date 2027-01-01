@@ -33,8 +33,23 @@ pub(super) fn play(
     resume: &mut f64,
     size: [usize; 2],
     cancel: &AtomicBool,
-    mut emit: impl FnMut(f64, ColorImage) -> bool,
+    emit: impl FnMut(f64, ColorImage) -> bool,
 ) -> Result<()> {
+    decode(movie, repeat, resume, size, cancel, true, emit).map(|_| ())
+}
+
+/// 仅在同机对照测试中关闭预卷裁剪。返回实际未送入变换的包数，
+/// 使测试能区分「两条路径都解了全部画面」和「确实少解了包，像素依然相同」。
+pub(super) fn decode(
+    movie: &mut Movie,
+    repeat: bool,
+    resume: &mut f64,
+    size: [usize; 2],
+    cancel: &AtomicBool,
+    trim_preroll: bool,
+    mut emit: impl FnMut(f64, ColorImage) -> bool,
+) -> Result<usize> {
+    let mut omitted = 0;
     let [w, h] = movie.orientation.dimensions(movie.info.size);
     let output = movie.orientation.dimensions(size);
     let track = &movie.reader.tracks()[&movie.id];
@@ -45,6 +60,11 @@ pub(super) fn play(
     while !cancel.load(Ordering::Relaxed) {
         let (start, anchor) = movie.times.seek(*resume);
         let mut rank = anchor;
+        let limit = if trim_preroll {
+            movie.times.preroll_limit(start)
+        } else {
+            0
+        };
         let mut packet = AnnexB::new(&movie.reader.tracks()[&movie.id])?;
         let mut decoder = mf::Software::open([w, h], movie.info.fps)?;
         let mut pending = BTreeSet::new();
@@ -57,13 +77,20 @@ pub(super) fn play(
         let mut closed = false;
         for index in anchor as u32 + 1..=movie.count + 1 {
             if cancel.load(Ordering::Relaxed) {
-                return Ok(());
+                return Ok(omitted);
             }
             let input = if index <= movie.count {
                 let sample = movie
                     .reader
                     .read_sample(movie.id, index)?
                     .context("视频帧缺失")?;
+                // 省略的包不会有输出时间戳，不能登记到 pending。它一定早于目标，
+                // 因此只需减少剩余待丢弃的解码结果，已送入的 PTS 仍按原顺序校验。
+                if packet.omit(index, limit, &sample) {
+                    rank += 1;
+                    omitted += 1;
+                    continue;
+                }
                 let pts =
                     ticks(i128::from(sample.start_time) + i128::from(sample.rendering_offset))?;
                 let duration = ticks(sample.duration.into())?;
@@ -125,22 +152,22 @@ pub(super) fn play(
         #[cfg(feature = "metrics")]
         if let Some((_, decode, scale, count)) = trace {
             println!(
-                "mf_cpu_frames={count} feed_ms={:.2} convert_ms={:.2}",
+                "mf_cpu_frames={count} feed_ms={:.2} convert_ms={:.2} preroll_omitted={omitted}",
                 decode.as_secs_f64() * 1000.,
                 scale.as_secs_f64() * 1000.
             );
         }
         if closed || cancel.load(Ordering::Relaxed) {
-            return Ok(());
+            return Ok(omitted);
         }
         ensure!(
             rank >= movie.times.preroll + movie.times.starts.len(),
             "系统解码未到片尾"
         );
         if !repeat {
-            return Ok(());
+            return Ok(omitted);
         }
         *resume = 0.;
     }
-    Ok(())
+    Ok(omitted)
 }
