@@ -4,6 +4,8 @@ use crate::{extensions, graph::*};
 use anyhow::{Context, Result, bail, ensure};
 use serde_json::{Value as V, json};
 
+mod index;
+
 pub fn options(spec: &V) -> &[V] {
     if spec[0].is_array() {
         list(&spec[0])
@@ -562,6 +564,7 @@ pub(crate) fn input_origins<'a>(
     let resolver = InputResolver(Compiler {
         doc,
         catalog,
+        index: index::Document::new(doc),
         result: V::Null,
         switches: crate::switches::Plan::read(doc)?,
     });
@@ -614,6 +617,7 @@ enum ResolvedInput {
 struct Compiler<'a> {
     doc: &'a V,
     catalog: &'a V,
+    index: index::Document<'a>,
     result: V,
     switches: crate::switches::Plan,
 }
@@ -627,6 +631,7 @@ pub(crate) fn local_resolver<'a>(
     let c = Compiler {
         doc: g,
         catalog,
+        index: index::Document::new(g),
         result: V::Null,
         switches: crate::switches::Plan::read(g).unwrap_or_default(),
     };
@@ -634,9 +639,7 @@ pub(crate) fn local_resolver<'a>(
         let ResolvedInput::Link(id, port) = c.source(&[], link, 0).ok()?? else {
             return None;
         };
-        let idx = list(&g["nodes"])
-            .iter()
-            .position(|n| key(&n["id"]) == id && list(&n["outputs"]).get(port).is_some())?;
+        let idx = c.index.scope(&[]).position(&id, port)?;
         Some((idx, port))
     }
 }
@@ -739,12 +742,10 @@ pub fn boundary_input(g: &V, parent: &V, port: usize) -> Boundary {
 /// 子图输出则走入其 -20。限制深度，防止循环定义或错误的转接链耗尽栈。
 impl<'a> Compiler<'a> {
     fn definition(&self, n: &V) -> Option<&'a V> {
-        subgraphs(self.doc).iter().find(|d| d["id"] == n["type"])
+        self.index.definition(n)
     }
     fn scope(&self, path: &[&V]) -> &'a V {
-        path.last()
-            .and_then(|n| self.definition(n))
-            .unwrap_or(self.doc)
+        self.index.scope(path).graph
     }
     fn id(path: &[&V], n: &V) -> String {
         path.iter()
@@ -759,10 +760,10 @@ impl<'a> Compiler<'a> {
         if link.is_null() {
             return Ok(None);
         }
-        let g = self.scope(path);
-        let l = list(&g["links"])
-            .iter()
-            .find(|l| slot(l, 0) == link)
+        let scope = self.index.scope(path);
+        let g = scope.graph;
+        let l = scope
+            .link(link)
             .with_context(|| format!("找不到连线 {link}"))?;
         let src = slot(l, 1);
         let port = slot(l, 2).as_u64().context("无效输出序号")? as usize;
@@ -774,9 +775,8 @@ impl<'a> Compiler<'a> {
                 Boundary::Value(v) => Ok(v.map(ResolvedInput::Literal)),
             };
         }
-        let n = list(&g["nodes"])
-            .iter()
-            .find(|n| n["id"] == *src)
+        let n = scope
+            .node(src)
             .with_context(|| format!("缺失源节点 {src}"))?;
         let mode = self.switches.mode(n, || Self::id(path, n));
         if mode == 2 {
@@ -1034,13 +1034,7 @@ impl<'a> Compiler<'a> {
         let mut parts = id.split(':').peekable();
         while let Some(part) = parts.next() {
             ensure!(path.len() <= 24 && !part.is_empty(), "无效实例路径 #{id}");
-            let mut matches = list(&self.scope(&path)["nodes"])
-                .iter()
-                .filter(|n| key(&n["id"]) == part);
-            let n = matches
-                .next()
-                .with_context(|| format!("找不到节点 #{id}"))?;
-            ensure!(matches.next().is_none(), "实例 ID 冲突 #{id}");
+            let n = self.index.scope(&path).resolve(part, id)?;
             ensure!(
                 included(
                     text(&n["type"]),
@@ -1195,6 +1189,7 @@ fn walk_branch(
     let mut c = Compiler {
         doc,
         catalog,
+        index: index::Document::new(doc),
         result: json!({}),
         switches: crate::switches::Plan::read(doc)?,
     };
@@ -1247,6 +1242,7 @@ pub(crate) fn compile_nodes(doc: &V, catalog: &V) -> Result<V> {
     let mut c = Compiler {
         doc,
         catalog,
+        index: index::Document::new(doc),
         result: json!({}),
         switches: crate::switches::Plan::read(doc)?,
     };
