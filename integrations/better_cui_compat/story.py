@@ -55,6 +55,8 @@ def _parse(text):
         data = json.loads(text, object_pairs_hook=_object)
     except (json.JSONDecodeError, RecursionError):
         raise ValueError("分镜 JSON 无效或嵌套过深") from None
+    _require(not isinstance(data, dict) or not data.keys() & {"page_no", "page_summary"},
+             "尚未核实 page_no、page_summary 的执行含义，请在原稿中核对页码与概述")
     _fields(data, {"characters", "panels", "layout", "extra"}, "分镜")
     _fields(data.get("layout"), {"layout_id", "style", "seed", "steps", "cfg",
                                  "width", "height", "negative"}, "版式")
@@ -62,6 +64,31 @@ def _parse(text):
         group = data.get(name)
         _require(isinstance(group, list) and 1 <= len(group) <= limit, f"{name} 需要 1 至 {limit} 项")
     return data
+
+
+def _actors(panel, names):
+    """仅把旧报告明确标作无人物的结构视作空名单，保留输入对象本身。"""
+    actors = panel.get("actors")
+    if actors == "none":
+        _require("none" not in names and panel.get("lines", []) == []
+                 and not panel.get("composition", "").strip() and "boxes" not in panel,
+                 "无人物标记与角色、对白、构图或人物框冲突")
+        return []
+    _require(isinstance(actors, list) and len(actors) <= 128
+             and all(isinstance(v, str) for v in actors), "出场名单需要至多 128 个字符串")
+    return actors
+
+
+def _check_boxes(panel, actors, names):
+    """目录编译器使用每格内容区域内的相对矩形，坐标顺序为左、上、右、下。"""
+    boxes = panel["boxes"]
+    _require(not panel.get("composition", "").strip(), "人物框和构图不能同时指定")
+    _require(isinstance(boxes, list) and 1 <= len(boxes) == len(actors) <= 3
+             and len(set(actors)) == len(actors) and set(actors) <= names, "人物框与登记的出场角色不匹配")
+    for box in boxes:
+        _require(isinstance(box, list) and len(box) == 4
+                 and all(type(v) in (int, float) and 0 <= v <= 1 for v in box)
+                 and box[0] < box[2] and box[1] < box[3], "人物框需要有效的归一化矩形")
 
 
 def _describe(data, layout_id):
@@ -78,14 +105,17 @@ def _describe(data, layout_id):
         appearance = _text(role.get("appearance"), "外观")
         rows.append(f"- {name}: {appearance}")
     for i, panel in enumerate(data["panels"], 1):
-        _fields(panel, {"scene_en", "composition", "actors", "lines"}, "分镜格")
+        _require(not isinstance(panel, dict) or not panel.keys() & {"title", "note"},
+                 "尚未核实 title、note 的执行含义，请在原稿中核对格标题与备注")
+        _fields(panel, {"scene_en", "composition", "actors", "lines", "boxes"}, "分镜格")
         scene = _text(panel.get("scene_en"), "scene_en")
-        composition = _text(panel.get("composition"), "composition")
+        # 历史执行记录允许缺省构图。与显式留空采用同一模板，保留 null 等类型错误。
+        composition = _text(panel.get("composition", ""), "composition")
         rows.extend(["", f"Panel {i}", f"Scene: {scene}", f"Composition: {composition}"])
-        actors = panel.get("actors")
+        actors = _actors(panel, names)
         lines = panel.get("lines", [])
-        _require(isinstance(actors, list) and len(actors) <= 128
-                 and all(isinstance(v, str) for v in actors), "出场名单需要至多 128 个字符串")
+        if "boxes" in panel:
+            _check_boxes(panel, actors, names)
         if actors:
             rows.append("Characters: " + ", ".join(actors))
         _require(isinstance(lines, list) and len(lines) <= 128, "每格至多 128 行对白")
@@ -163,11 +193,16 @@ def _geometry(data, identifier, seed):
     cast = {role["name"]: role["appearance"] for role in data["characters"]}
     panels, selected = [], []
     for index, source in enumerate(data["panels"], 1):
-        panel = {"scene": source["scene_en"], "actors": source["actors"],
+        panel = {"scene": source["scene_en"], "actors": _actors(source, cast),
                  "dialogue": source.get("lines", [])}
         _require(panel["scene"].strip(), f"第 {index} 格缺少场景描述")
-        choice = source["composition"].strip()
-        if choice:
+        choice = source.get("composition", "").strip()
+        if "boxes" in source:
+            # _describe 已核对坐标、人数及互斥条件。按出场顺序保留手工框，
+            # 不反推最接近的构图模板，避免改变人物位置或插入额外场景提示词。
+            panel["composition_boxes"] = source["boxes"]
+            selected.append("boxes")
+        elif choice:
             template = composition.load(choice)
             _require(len(template["boxes"]) == len(panel["actors"]), f"第 {index} 格构图人数不匹配")
             panel["scene"] += " Composition: " + template["prompt"]
@@ -315,6 +350,8 @@ class StoryPage:
         prompt = _describe(data, layout_id)
         label = "兼容模板"
         if plain:
+            _require(not any("boxes" in panel for panel in data["panels"]),
+                     "文字模板无法保留人物框，请在分镜编辑器中明确选择目录版式")
             (width, height), origin = _dimensions(layout, str(uid), edges, extra)
         else:
             prompt, width, height, layout_id, name = _geometry(data, layout_id, seed)

@@ -3148,10 +3148,22 @@ impl Canvas {
             }
         }
         let breaking = self.break_press;
+        // 按下时已经有 Ctrl，原版会在判定端口前捕获框选。松键不能把本次操作
+        // 改成接线。Ctrl+Alt 断线、三键反向接线和更早捕获的缩放分别处理。
+        let port_select = self.group_press_ctrl && !self.press_modifiers.alt;
         if !ui.input(|i| i.pointer.primary_down() && i.focused) {
             self.break_press = None;
         }
         if breaking.is_some() && res.clicked_by(primary) {
+            return actions;
+        }
+        if port_select
+            && res.clicked_by(primary)
+            && let Some(idx) = press_socket(pos).and_then(|pt| pt.idx)
+        {
+            // Ctrl 单击只切换所属节点的选中状态，不能同时断开已有输入或编辑控件。
+            self.empty_click = None;
+            self.toggle_item(hand::Pick::Node(idx));
             return actions;
         }
         if self.drag.is_none()
@@ -3540,19 +3552,16 @@ impl Canvas {
                 && pressed.shift
                 && !self.group_press_ctrl
                 && !pressed.alt;
-            // Ctrl 从节点边缘也可框选。仅在原有圆点范围保留 Ctrl 直接拖出浮线的
-            // 扩展手势，不能让放宽后的矩形吞掉框选。起拖后才按 Ctrl 仍可保留线头。
-            let source = if (pressed.command || pressed.ctrl) && !pressed.alt {
-                socket(at)
-            } else {
-                press_socket(at)
-            };
+            let source = press_socket(at);
             let mut keep_groups = false;
-            // Ctrl 早于按下才从标题开始框选。节点、端口和线头仍沿用各自的修饰键规则。
-            let marquee = if free && mark.is_none() && group_hit(at).is_some() {
-                self.group_press_ctrl
+            // 普通节点端口和分组标题按鼠标按下时的键判断。先拉出线再按 Ctrl
+            // 不会切换为框选，仍可在空白处保留线头。子图边界和浮线手柄单独处理。
+            let marquee = if source.is_some_and(|pt| pt.idx.is_some()) {
+                res.drag_started_by(primary) && port_select
+            } else if free && mark.is_none() && group_hit(at).is_some() {
+                self.group_press_ctrl && !mods.alt
             } else {
-                mods.command
+                mods.command && !mods.alt && source.is_none()
             };
             self.drag = Some(
                 if badge.is_some()
@@ -3574,13 +3583,8 @@ impl Canvas {
                         },
                         src.at,
                     )
-                } else if marquee
-                    && !mods.alt
-                    && source.is_none()
-                    && !(free && mark.is_none() && slot_at(at).is_some())
-                {
-                    // Ctrl 从节点表面、曲线或分线圆心起拖也应框选，不能移动下层节点。
-                    // 端口或可续接的圆环仍保留 Ctrl 拖线与松手保留线头的入口。
+                } else if marquee && !(free && mark.is_none() && slot_at(at).is_some()) {
+                    // Ctrl 从节点、端口、曲线或分线圆心起拖都不能移动下层节点。
                     Drag::Select(at, !mods.shift)
                 } else if free
                     && mark.is_none()

@@ -336,7 +336,7 @@ fn main() -> Result<()> {
     if args.peek().is_some_and(|a| a == "--inference-probe") {
         args.next();
         let device = args.next().context(
-            "请指定 cpu、cuda、cuda-subgraph、cuda-nested、checkpoint、checkpoint-subgraph 或 checkpoint-1024",
+            "请指定 cpu、cuda、cuda-subgraph、cuda-nested、checkpoint、checkpoint-subgraph、checkpoint-1024 或 paired-anima",
         )?;
         // 只有内置双层 SDXL 图允许在隔离服务上回传原图。禁止传入文件、节点或服务地址。
         let reuse = match args.next() {
@@ -353,8 +353,8 @@ fn main() -> Result<()> {
         if reuse {
             app.begin_reuse_probe()?;
         }
-        if device == "checkpoint-1024" {
-            return native::megapixel_probe(app);
+        if matches!(device.as_str(), "checkpoint-1024" | "paired-anima") {
+            return native::hidden_inference(app, &device);
         }
         return native::run(native::Cpu::new(), app, true);
     }

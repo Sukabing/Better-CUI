@@ -1,0 +1,14 @@
+{
+  "1": {"class_type": "UNETLoader", "inputs": {"unet_name": "anima_baseV10.safetensors", "weight_dtype": "default"}},
+  "2": {"class_type": "ModelSamplingAuraFlow", "inputs": {"model": ["1", 0], "shift": 3.0, "sampling": "flow"}},
+  "3": {"class_type": "CLIPLoader", "inputs": {"clip_name": "qwen_3_06b_base.safetensors", "type": "qwen_image", "device": "default"}},
+  "4": {"class_type": "CLIPTextEncode", "inputs": {"clip": ["3", 0], "text": ["11", 1]}},
+  "5": {"class_type": "CLIPTextEncode", "inputs": {"clip": ["3", 0], "text": ""}},
+  "6": {"class_type": "EmptyLatentImage", "inputs": {"width": 256, "height": 256, "batch_size": 1}},
+  "7": {"class_type": "KSampler", "inputs": {"seed": 42, "steps": 3, "cfg": 5.0, "sampler_name": "er_sde", "scheduler": "beta57", "denoise": 1.0, "model": ["2", 0], "positive": ["4", 0], "negative": ["5", 0], "latent_image": ["6", 0]}},
+  "8": {"class_type": "VAELoader", "inputs": {"vae_name": "qwen_image_vae.safetensors"}},
+  "9": {"class_type": "VAEDecode", "inputs": {"samples": ["7", 0], "vae": ["8", 0]}},
+  "10": {"class_type": "PreviewImage", "inputs": {"images": ["9", 0]}},
+  "11": {"class_type": "DanbooruGalleryNode", "inputs": {"random_mode": true, "random_count": 1, "seed": 42, "selection_data": "{}", "filter_data": "{\"startTime\":null,\"endTime\":null,\"startPage\":null}", "search_query": "", "search_rating": "general,sensitive,questionable,explicit", "search_categories": "artist,copyright,character,general", "source": "danbooru", "danbooru_gallery_widget": ""}},
+  "12": {"class_type": "ShowText|pysssss", "inputs": {"text": ["11", 1]}}
+}

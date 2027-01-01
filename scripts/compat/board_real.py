@@ -211,6 +211,27 @@ def inspect_preview(work, exe, png):
     print(f"board_real cpu_canvas=match node=10 changed_pixels={changed}")
 
 
+def window_job(work, args, api):
+    """让实际窗口独占这轮提交。用干净历史和服务端唯一任务号交叉验证，避免重复生成。"""
+    require(not api("/history"), "隔离服务历史非空")
+    env = {**os.environ, "BETTER_CUI_GALLERY_NONCE": args.module.removeprefix("paired_gallery_")}
+    proc = subprocess.run([args.exe.resolve(strict=True), "--inference-probe", "paired-anima"],
+                          cwd=work, capture_output=True, env=env, timeout=2500)
+    report = proc.stdout.decode("utf8", errors="replace")
+    # 只转发固定诊断行。调试错误发生于本地合成图，后端完整日志不公开。
+    for line in report.splitlines():
+        if line.startswith(("paired_", "preview_", "sampling_", "numbered_", "samples=")):
+            print(line, flush=True)
+    if proc.returncode:
+        raise RuntimeError("推理窗口失败 " + proc.stderr.decode("utf8", errors="replace")[-600:])
+    require(all(item in report for item in ("paired_anima_hidden=true", "paired_show_text=match",
+                "preview_window_pixels exact_rgb=true", "peak_local_bytes=0 peak_nonlocal_bytes=0")),
+            "缺少窗口或显存验收报告")
+    history = api("/history")
+    require(len(history) == 1, "窗口应只提交一次")
+    return next(iter(history))
+
+
 def execute(work, args, proc, user, original):
     # 不使用系统代理。随机用户验证端口归属，禁止给已有服务提交任务。
     opener = build_opener(ProxyHandler({}))
@@ -253,7 +274,7 @@ def execute(work, args, proc, user, original):
     payload = {"prompt": graph}
     if args.paired:
         payload["extra_data"] = {"extra_pnginfo": {"workflow": json.loads((work / "canvas.json").read_bytes())}}
-    key = api("/prompt", payload)["prompt_id"]
+    key = window_job(work, args, api) if args.window else api("/prompt", payload)["prompt_id"]
     deadline = time.monotonic() + 900
     while time.monotonic() < deadline:
         require(proc.poll() is None, "后端意外退出，请检查可用内存")
@@ -271,7 +292,12 @@ def execute(work, args, proc, user, original):
 
     if args.paired:
         require(job["outputs"]["12"]["text"] == [LANDSCAPE], "图库未返回预期风景提示词")
-        require(job["prompt"][2] == graph, "历史执行图或图库参数不符")
+        actual = job["prompt"][2]
+        if args.window:
+            # 生产编译器保留节点标题。核对实际入队的参数和连线时仅忽略展示元数据。
+            for node in actual.values():
+                node.pop("_meta", None)
+        require(actual == graph, "历史执行图或图库参数不符")
         require(api("/fixture_board_counts") == {"pages": [1, 2, 3], "thumbs": 0, "images": 0},
                 "合成图库请求次数不符")
         print("board_real gallery=paired search=3 show_text=match history=match images=0 cuda=true")
@@ -308,6 +334,8 @@ def run(work, args, scheduler):
             "--lowvram", "--disable-dynamic-vram", "--reserve-vram", "1.0", "--cpu-vae",
             "--disable-pinned-memory", "--disable-async-offload", "--disable-cuda-malloc",
             "--disable-smart-memory"]
+    if args.window:
+        cmd += ["--preview-method", "latent2rgb"]
     if scheduler == "beta57" and not args.baseline_beta:
         # 只暂存本仓库的独立调度器。不给服务访问日常 custom_nodes 的权限。
         module = "better_cui_beta57"
@@ -352,7 +380,13 @@ def main():
     parser.add_argument("--baseline-beta", action="store_true", help="对照实验，明确改用核心 beta")
     parser.add_argument("--paired", action="store_true", help="保留配对图库与 ShowText，可传入仅含一份图库原件的目录")
     parser.add_argument("--check-only", action="store_true", help="只核对分支与脱敏图，不访问模型或启动服务")
+    parser.add_argument("--window", action="store_true", help="Windows metrics 隐藏窗口提交并检查采样帧、成图和显存")
     args = parser.parse_args()
+    if args.window and (not args.paired or args.check_only or os.name != "nt"):
+        parser.error("--window 需要 Windows 和 --paired 实际推理")
+    if args.paired:
+        fixture = json.loads(Path(__file__).with_name("paired_anima.json").read_bytes())
+        require(fixture == prompt("beta57", True), "内置窗口测试图与白名单不符")
     if args.paired and args.baseline_beta:
         parser.error("--paired 仅核对原件使用的 beta57")
     if not args.check_only and not args.models:

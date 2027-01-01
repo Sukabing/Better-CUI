@@ -102,12 +102,15 @@ def short_aac(root, exe):
 
 def short_wav(root, exe):
     """PCM 源没有 AAC 尾包信息。核对编辑列表后的有效时长，避免只看解码样本总数。"""
-    for fps, frames, rate in [(Fraction(24), 37, 48000), (Fraction(30000, 1001), 47, 48000)]:
+    # 44.1 kHz 两例的尾端恰好在半个采样点上。先换算成微秒会向下漂移，
+    # 直接在轨道时基上取最近整数，恰好居中时向上，与 FFmpeg 的重采样规则一致。
+    for fps, frames, rate in [(Fraction(24), 37, 48000), (Fraction(30000, 1001), 47, 48000),
+                              (Fraction(24), 35, 44100), (Fraction(30000, 1001), 50, 44100)]:
         source = root / f"silent-{frames}.mp4"
         run("ffmpeg", "-nostdin", "-v", "error", "-n", "-f", "lavfi", "-i",
             f"color=black:s=64x64:r={fps}", "-frames:v", str(frames), "-c:v", "libx264",
             "-threads", "1", source)
-        target = round(frames * rate / fps)
+        target = int(frames * rate / fps + Fraction(1, 2))
         digest = packets(source, "0:v:0")
         # 等长输入走直接编码，另两种输入分别要求补静音和裁尾。
         for delta in (0, -rate, rate):
@@ -130,9 +133,53 @@ def short_wav(root, exe):
               "exact=ok pad=ok trim=ok packets=match", flush=True)
 
 
+def pcm_timestamp_gap(root, exe):
+    """PCM 本身有两秒，但第 0.5 秒处有 100 ms 时间戳跳变。按画面时钟裁到一秒。"""
+    source = root / "gap-video.mp4"
+    audio = root / "gap-audio.mov"
+    dest = root / "gap-result.mp4"
+    run("ffmpeg", "-nostdin", "-v", "error", "-n", "-f", "lavfi", "-i",
+        "color=black:s=64x64:r=24:d=1", "-c:v", "libx264", "-threads", "1", source)
+    run("ffmpeg", "-nostdin", "-v", "error", "-n", "-f", "lavfi", "-i",
+        "anullsrc=r=48000:cl=mono:d=2", "-af", r"asetnsamples=n=480,asetpts=PTS+gte(T\,0.5)*4800",
+        "-c:a", "pcm_s16le", "-movflags", "empty_moov+default_base_moof+frag_every_frame",
+        "-f", "mov", audio)
+    # MOV 可能把间隙记在前包的 duration 内。按单声道 s16 包字节数独立计算
+    # 连续音频本应出现的位置，确保生成器确实保留了间隙，没有自动补齐静音。
+    data = json.loads(run("ffprobe", "-v", "error", "-select_streams", "a:0", "-show_entries",
+                          "stream=codec_name,time_base,start_pts:packet=pts,size", "-of", "json", audio))
+    track, = data["streams"]
+    if track["codec_name"] != "pcm_s16le" or track["time_base"] != "1/48000" or track["start_pts"] != 0:
+        raise RuntimeError("间隙样例的 PCM 时基不符")
+    samples = 0
+    for packet in data["packets"]:
+        if packet["pts"] != samples + (4800 if samples >= 24000 else 0):
+            raise RuntimeError("间隙样例未保留预期的 100 ms 时间戳跳变")
+        samples += int(packet["size"]) // 2
+    if samples != 96000:
+        raise RuntimeError("间隙样例未保留两秒 PCM")
+
+    digest = packets(source, "0:v:0")
+    run(exe, "--mux", source, audio, dest, "--fit-audio")
+    data = json.loads(run("ffprobe", "-v", "error", "-show_entries",
+                          "stream=codec_type,codec_name,start_pts,time_base,duration_ts,sample_rate",
+                          "-of", "json", dest))
+    video, sound = data["streams"]
+    if video["codec_type"] != "video" or packets(dest, "0:v:0") != digest:
+        raise RuntimeError("间隙样例的原始视频包被改写")
+    if sound["codec_name"] != "aac" or int(sound["sample_rate"]) != 48000:
+        raise RuntimeError("间隙样例未输出 48 kHz AAC")
+    for track in (video, sound):
+        duration = Fraction(track["time_base"]) * track["duration_ts"]
+        if track["start_pts"] != 0 or duration != 1:
+            raise RuntimeError(f"间隙样例的 {track['codec_type']} 有效时长 {duration} 秒，应为 1 秒")
+    print("mux_pcm_gap rate=48000 samples=96000 gap_ms=100 target_samples=48000 packets=match", flush=True)
+
+
 def exercise(root, exe, play, device_test=None, *, uhd=False):
     short_aac(root, exe)
     short_wav(root, exe)
+    pcm_timestamp_gap(root, exe)
     source, result = root / "source.mp4", root / "result.mp4"
     first, original = root / "new.wav", root / "ref.wav"
     pulses(first, FLASH)

@@ -967,10 +967,14 @@ pub fn embedded_probe(path: &Path, catalog: &Path, software: bool, execution: bo
     run_window(cpu, app, true, None, true)
 }
 
-/// 百万像素推理测试可无人值守，实际走原生提交和 DXGI 采样，不接收系统输入。
-pub fn megapixel_probe(app: App) -> Result<()> {
+/// 固定图无人值守推理，实际走原生提交和 DXGI 采样，不接收系统输入。
+pub fn hidden_inference(app: App, device: &str) -> Result<()> {
     anyhow::ensure!(app.inference.is_some(), "缺少推理探针");
-    println!("checkpoint_hidden=true");
+    if device == "paired-anima" {
+        println!("paired_anima_hidden=true");
+    } else {
+        println!("checkpoint_hidden=true");
+    }
     run_window(Cpu::new(), app, true, None, true)
 }
 

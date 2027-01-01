@@ -730,7 +730,9 @@ impl App {
             self.scroll_picker(s);
         }
         if self.text_probe.is_none() && self.relink_probe.is_none() {
-            self.canvas.probe = Some(s);
+            // 配对图库自动排版把成图放在最右上角。提交时刻随模型加载而变，
+            // 使用完整取景，避免平移缩放恰好把应校验的成图裁出窗口。
+            self.canvas.probe = Some(self.inference.as_ref().map_or(s, |run| run.camera_time(s)));
         }
     }
     fn checkpoint(&mut self) {

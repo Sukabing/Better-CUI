@@ -19,6 +19,106 @@ pub(super) fn click(ctx: &egui::Context, app: &mut App, label: &str, x: f32) {
 }
 
 #[test]
+fn storyboard_omitted_composition_keeps_original_tokens() -> Result<()> {
+    let mut app = app()?;
+    let node = &mut app.doc["nodes"][0];
+    let mut data: V = serde_json::from_str(text(&node["widgets_values"][0]))?;
+    data["panels"][0]
+        .as_object_mut()
+        .unwrap()
+        .shift_remove("composition");
+    let raw = data.to_string().replacen(
+        r#""scene_en":"#,
+        r#""legacy":[1.00,3e+5,"\u4E00"],"scene_en":"#,
+        1,
+    );
+    node["widgets_values"][0] = json!(raw);
+    node["widgets_values_named"]["json_text"] = json!(raw);
+    let original = app.doc.clone();
+    let ctx = egui::Context::default();
+    click(&ctx, &mut app, "打开分镜编辑", 900.);
+    tick(&ctx, &mut app, vec![]);
+    let mut editor = app.story.take().context("缺省构图应允许编辑")?;
+    assert!(!editor.dirty());
+    editor.apply(&mut app)?;
+    assert!(app.doc == original && app.undo.is_empty());
+
+    // 编辑场景不补构图。首次填写构图时，未编辑的扩展值仍按原字节保存。
+    editor.data["panels"][0]["scene_en"] = json!("evening");
+    let body = render(&editor.base, &editor.data, &editor.order)?;
+    assert!(
+        serde_json::from_str::<V>(&body)?["panels"][0]
+            .get("composition")
+            .is_none()
+    );
+    editor.data["panels"][0]["composition"] = json!("detail \"B\"");
+    editor.apply(&mut app)?;
+    let body = text(&app.doc["nodes"][0]["widgets_values"][0]);
+    assert!(body.contains(r#""legacy":[1.00,3e+5,"\u4E00"]"#));
+    assert_eq!(serde_json::from_str::<V>(body)?, editor.data);
+    assert_eq!(
+        body,
+        app.doc["nodes"][0]["widgets_values_named"]["json_text"]
+    );
+    for bad in [V::Null, json!(false), json!([])] {
+        editor.data["panels"][0]["composition"] = bad;
+        assert!(check(&editor.data).is_err());
+    }
+    app.history(false);
+    assert!(app.doc == original);
+    Ok(())
+}
+
+#[test]
+fn storyboard_no_actor_and_custom_rectangles() -> Result<()> {
+    let mut app = app()?;
+    let node = &mut app.doc["nodes"][0];
+    let mut data: V = serde_json::from_str(text(&node["widgets_values"][0]))?;
+    let a = data["characters"][0]["name"].clone();
+    let b = data["characters"][1]["name"].clone();
+    data["page_no"] = json!(1);
+    data["page_summary"] = json!("summary");
+    data["panels"] = json!([
+        {"actors":"none","scene_en":"garden","title":"first","note":"note"},
+        {"actors":[a,b],"scene_en":"street","boxes":[[0,0,0.5,1],[0.5,0,1,1]]}
+    ]);
+    let body = data.to_string();
+    node["widgets_values"][0] = json!(body);
+    node["widgets_values_named"]["json_text"] = json!(body);
+    let original = app.doc.clone();
+    let ctx = egui::Context::default();
+    click(&ctx, &mut app, "打开分镜编辑", 900.);
+    tick(&ctx, &mut app, vec![]);
+    let editor = app.story.as_ref().context("未识别无人物格")?;
+    assert!(!editor.dirty() && portable::Draft::new(editor, &app).is_err());
+    click(&ctx, &mut app, "改为出场名单", 0.);
+    assert_eq!(
+        app.story.as_ref().unwrap().data["panels"][0]["actors"],
+        json!([])
+    );
+    assert!(app.doc == original);
+    for bad in [
+        json!([]),
+        json!([[0, 0, 1, 1]]),
+        json!([[0, 0, 0, 1], [0, 0, 1, 1]]),
+        json!([[0, 0, 1, 1], [0, 0, 1, 1.1]]),
+        json!([[false, 0, 1, 1], [0, 0, 1, 1]]),
+    ] {
+        let mut invalid = data.clone();
+        invalid["panels"][1]["boxes"] = bad;
+        assert!(check(&invalid).is_err());
+    }
+    for bad in [json!("None"), json!(""), json!("unknown")] {
+        let mut invalid = data.clone();
+        invalid["panels"][0]["actors"] = bad;
+        assert!(check(&invalid).is_err());
+    }
+    data["panels"][0]["lines"] = json!([{"speaker":"A","text":"not silent"}]);
+    assert!(check(&data).is_err());
+    Ok(())
+}
+
+#[test]
 fn storyboard_pointer_apply_cancel_undo() -> Result<()> {
     let mut app = app()?;
     let doc = app.doc.clone();

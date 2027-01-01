@@ -7,14 +7,15 @@ fn modifiers(key: &str) -> Modifiers {
         "" => Modifiers::NONE,
         "Shift" => Modifiers::SHIFT,
         "Alt" => Modifiers::ALT,
-        "Control" => Modifiers::CTRL | Modifiers::COMMAND,
+        "Control" | "AfterControl" => Modifiers::CTRL | Modifiers::COMMAND,
+        "Control+Shift" => Modifiers::CTRL | Modifiers::COMMAND | Modifiers::SHIFT,
         _ => panic!("未知修饰键 {key}"),
     }
 }
 
 fn replay(zoom: f32, export: Option<&std::path::Path>) -> Result<()> {
     let cases: V = serde_json::from_str(include_str!("../../../scripts/compat/port_drag.json"))?;
-    assert_eq!(list(&cases).len(), 18);
+    assert_eq!(list(&cases).len(), 29);
     for case in list(&cases) {
         let name = text(&case[0]);
         let ctx = Context::default();
@@ -40,6 +41,8 @@ fn replay(zoom: f32, export: Option<&std::path::Path>) -> Result<()> {
         let start = at(text(&case[1])) + vec2(num(&case[3]), num(&case[4])) * zoom;
         let end = match text(&case[2]) {
             "nudge" => start + vec2(45., 30.) * zoom,
+            // 拖动缩放按屏幕逻辑像素计算，不能把当前倍率再乘进位移。
+            "zoom" => start + vec2(24., 38.),
             "click" => start,
             key => at(key),
         };
@@ -68,6 +71,14 @@ fn replay(zoom: f32, export: Option<&std::path::Path>) -> Result<()> {
             assert_eq!(list(&app.g()["nodes"]).len(), 7, "{name}");
             assert_eq!(app.g()["links"], before["links"], "{name}");
         }
+        if case[6] == "AfterControl" {
+            // 与按下鼠标后、尚未移动时按 Ctrl 的 late_ctrl 区分开。
+            tick(
+                &ctx,
+                &mut app,
+                vec![Input::PointerMoved(start + vec2(60., 10.))],
+            );
+        }
         tick(
             &ctx,
             &mut app,
@@ -86,6 +97,32 @@ fn replay(zoom: f32, export: Option<&std::path::Path>) -> Result<()> {
             "append" => [1, 2, 1],
             "move_first" => [0, 2, 1],
             "move_second" => [1, 0, 2],
+            "select" | "zoom" => {
+                let ids: Vec<_> = app
+                    .canvas
+                    .selected
+                    .iter()
+                    .map(|&idx| app.g()["nodes"][idx]["id"].clone())
+                    .collect();
+                let (selected, scale) = if kind == "select" {
+                    (case[8].clone(), zoom)
+                } else {
+                    (json!([]), if moving.shift { zoom - 0.38 } else { zoom })
+                };
+                assert_eq!(json!(ids), selected, "{name}");
+                assert!((app.canvas.zoom - scale).abs() < 0.001, "{name}");
+                assert!(app.canvas.wires.is_none() && app.undo.is_empty(), "{name}");
+                [1, 2, 5]
+            }
+            "park" => {
+                // 扩展操作只新增一条浮线，参与执行的五条普通边仍与原版一致。
+                let routes = crate::routes::Routes::read(app.g())?;
+                assert_eq!(routes.floating.len(), 1, "{name}");
+                assert_eq!(routes.floating[0].out(), case[1] == "out");
+                assert_eq!(routes.floating[0].owner(), &json!(1));
+                assert_eq!(app.g()["links"], before["links"]);
+                [1, 2, 5]
+            }
             "clone" => {
                 let nodes = list(&app.g()["nodes"]);
                 assert_eq!(nodes.len(), 7, "{name}");
@@ -143,7 +180,7 @@ fn replay(zoom: f32, export: Option<&std::path::Path>) -> Result<()> {
                 serde_json::to_vec(&app.doc)?,
             )?;
         }
-        if kind != "search" {
+        if !matches!(kind, "search" | "select" | "zoom") {
             assert_eq!(app.undo.len(), 1, "{name}");
             app.history(false);
         }

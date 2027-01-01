@@ -22,9 +22,15 @@
 
 这组边界用于普通节点的起拖和 [Ctrl+Alt 断线](port-disconnect.md)。单击圆点、双击参数提取、子图边界及松手匹配保留各自的判定。想[保留线头](floating.md)时，先从端口拖出线，再按住 **Ctrl** 在空白处松手。
 
+## Ctrl 的按键顺序
+
+- **先按 Ctrl 再拖动**。从节点的输入、输出或控件圆点拖动会框选节点，即使移动前松开 Ctrl 也不会接线。按住 Ctrl 单击已接线的输入只切换节点选择。
+- **先拉出线再按 Ctrl**。松在兼容输入上仍会接线。从输出或空输入起拖、按住 Ctrl 在空白处松手，会保留一个可续接的线头。
+- **先按 Ctrl+Shift 再拖动**。上下移动以按下位置为中心缩放。松开 Shift 会暂停缩放，直到松开鼠标前都不会触发接线或框选。
+
 ## 实测范围
 
-对照环境为 Windows、Edge 159.0.4402.78、ComfyUI 0.45.0 CPU 模式和前端 1.58.5 的 LiteGraph 画布。[共享用例](../scripts/compat/port_drag.json)包含 18 组按键和坐标。
+对照环境为 Windows、Edge 159.0.4402.78、ComfyUI 0.45.0 CPU 模式和前端 1.58.5 的 LiteGraph 画布。[共享用例](../scripts/compat/port_drag.json)包含 29 组按键和坐标。
 
 | 用例 | 原版观察 |
 | --- | --- |
@@ -35,18 +41,22 @@
 | 控件输入内侧、控件起点 | 分别从端口拉线到空白、修改宽度 |
 | Alt 从输入、输出、控件和端口边缘起拖 | 按下时创建副本，提前松开 Alt 或一直按住都只移动副本 |
 | Alt 单击已接线的输入 | 副本向右下偏移，原有 5 条连线全部保留 |
+| Ctrl 从背景色输出拖到预览输入 | 选中节点 1、5、6，松开 Ctrl 再移动也一样 |
+| Ctrl 从合成节点首个输入拖到前景色输出 | 选中节点 2、5。只单击时选中节点 5，不拔线 |
+| Ctrl+Shift 从输出向下拖 38 个逻辑像素 | 倍率从 100% 降到 62%，若移动前松开 Shift 则保持 100% |
+| 从输出拉出线后再按 Ctrl | 拖到预览输入仍会接线，空白处松手时原版不自动留下浮线 |
 
 浏览器核对实际连线状态、所有边的两端和类型，以及节点或数值是否发生变化。Rust 使用 egui 指针事件，在 75% 和 100% 缩放下检查相同动作及撤销。提供测试程序后，脚本还会让原版逐份重新打开 Rust 保存的工作流，比较连接关系和副本的类型、位置、控件值，允许两端重新分配边号。调值步长、原节点位移量和搜索面板外观不在这组对照范围内。
 
-本轮原版鼠标回放通过 18 组，Rust 两档缩放通过 36 组。原版重新打开 18 份 Rust 工作流后连线拓扑均匹配，其中 7 份 Alt 操作生成的副本类型、位置和控件值也相同。测试期间未提交推理任务。
+本轮原版鼠标回放通过 29 组，Rust 两档缩放通过 58 组。原版重新打开 29 份 Rust 工作流后，普通边的端点和类型均匹配。7 份 Alt 操作生成的副本类型、位置和控件值也相同。另用 224 组框选记录复测，75 组命中连线，没有误改工作流。测试期间未提交推理任务。
 
-**已知差异**　Ctrl+Alt+Shift 反向接线是 Better-CUI 的扩展手势，另由 Rust 指针测试覆盖。原版先按 Ctrl 再从输出拖向输入时没有接线，Better-CUI 允许从端口圆点开始 Ctrl 拖线，圆点外仍可按 Ctrl 框选。
+**扩展手势**　Ctrl+Alt+Shift 反向接线另由 Rust 指针测试覆盖。在空白处按住 Ctrl 松手自动保留线头也是 Better-CUI 的扩展。两组留线用例单独核对普通边保持一致，以及原版重开 Rust 文件后浮线的方向、类型、端口和位置。
 
 ## 复测
 
 按[端口断线复测说明](port-disconnect.md#复测)准备隔离后端、Edge、Playwright 和测试程序变量 `$tests`。脚本独占本机 18226 端口，禁用第三方节点，禁止提交工作流，退出时清理临时目录。只跑原版可省略 `--test-exe $tests`。只有本机 Python 查询 WMI 阻塞时才需要 `--no-wmi`。
 
 ```powershell
-& $tests 'app::link_tests::port_drag::' 'app::tests::picker_reverse_cancel_refresh_and_redo'
+& $tests 'app::link_tests::port_drag::' 'app::tests::picker_reverse_cancel_refresh_and_redo' 'app::tests::floating_park_continue_undo' 'app::link_tests::marquee_browser_events' --nocapture
 & .\target\test-venv\Scripts\python.exe -B -s -X utf8 scripts/compat/port_drag.py --test-exe $tests --no-wmi
 ```

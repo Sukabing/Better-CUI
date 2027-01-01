@@ -18,6 +18,7 @@ pub struct Inference {
     #[cfg(all(windows, feature = "metrics"))]
     result_pixels: pixels::Check,
     cuda: bool,
+    paired: bool,
     checkpoint: bool,
     megapixel: bool,
     exposed: bool,
@@ -88,7 +89,52 @@ pub(crate) fn pack_sample(doc: &V, deep: bool) -> Result<V> {
     Ok(packed)
 }
 
+/// 配对脚本向临时后端注册一次性节点名。两个类必须来自同一轮，
+/// 避免端口上碰巧有普通 ComfyUI 时触发真实图库查询。
+fn paired_doc(catalog: &V, nonce: &str) -> Result<V> {
+    ensure!(
+        nonce.len() == 32 && nonce.bytes().all(|c| c.is_ascii_hexdigit()),
+        "缺少配对标识"
+    );
+    let module = format!("custom_nodes.paired_gallery_{nonce}");
+    ensure!(
+        ["DanbooruGalleryNode", "ShowText|pysssss"]
+            .iter()
+            .all(|key| catalog[*key]["python_module"] == module),
+        "配对服务已变化"
+    );
+    // 禁止把用户路径、工作流或提示词拼进诊断提交。导入后按正式编译器回读一次，
+    // 只有展示标题允许有差异。真实入队后的历史由 Python 再独立核对。
+    let api: V = serde_json::from_str(include_str!("../../scripts/compat/paired_anima.json"))?;
+    let doc = crate::api_import::restore(&api, catalog)?;
+    let mut compiled = crate::prompt::compile(&doc, catalog)?;
+    for node in compiled
+        .as_object_mut()
+        .context("未导出执行图")?
+        .values_mut()
+    {
+        node.as_object_mut()
+            .context("执行节点无效")?
+            .remove("_meta");
+    }
+    ensure!(compiled == api, "脱敏图库回读不符");
+    Ok(doc)
+}
+
 pub fn begin(device: &str) -> Result<App> {
+    if device == "paired-anima" {
+        let nonce = std::env::var("BETTER_CUI_GALLERY_NONCE")
+            .context("请使用 board_real.py --paired --window")?;
+        let server = "http://127.0.0.1:18226";
+        let doc = paired_doc(&crate::backend::catalog(server)?, &nonce)?;
+        let mut app = App::new(doc, None, server.into());
+        app.inference = Some(Inference {
+            paired: true,
+            cuda: true,
+            ..Default::default()
+        });
+        return Ok(app);
+    }
     ensure!(
         matches!(
             device,
@@ -100,7 +146,7 @@ pub fn begin(device: &str) -> Result<App> {
                 | "checkpoint-subgraph"
                 | "checkpoint-1024"
         ),
-        "请选择 cpu、cuda、cuda-subgraph、cuda-nested、checkpoint、checkpoint-subgraph 或 checkpoint-1024"
+        "请选择 cpu、cuda、cuda-subgraph、cuda-nested、checkpoint、checkpoint-subgraph、checkpoint-1024 或 paired-anima"
     );
     let checkpoint = device.starts_with("checkpoint");
     let megapixel = device == "checkpoint-1024";
@@ -174,10 +220,17 @@ pub fn begin(device: &str) -> Result<App> {
 }
 
 impl Inference {
+    pub(crate) fn camera_time(&self, elapsed: f32) -> f32 {
+        if self.paired { 0. } else { elapsed }
+    }
+    fn steps(&self) -> u8 {
+        if self.paired { 3 } else { 8 }
+    }
     fn sampler(&self) -> &'static str {
         match (self.exposed, self.nested) {
             (true, true) => "11:12:3",
             (true, false) => "7:3",
+            _ if self.paired => "7",
             _ => "3",
         }
     }
@@ -185,17 +238,25 @@ impl Inference {
         match (self.exposed, self.nested) {
             (true, true) => "11:5",
             (true, false) => "7:5",
+            _ if self.paired => "10",
             _ => "5",
         }
     }
     // 低显存模式下的首次加载可能超过 90 秒。最终帧到达后还要经历一次实际窗口提交。
     pub fn deadline(&self) -> f32 {
         // 慢盘冷启动实测超过 900 秒。仅延长独立诊断窗口，普通队列保持原有时限。
-        if self.checkpoint { 2400. } else { 90. }
+        if self.checkpoint || self.paired {
+            2400.
+        } else {
+            90.
+        }
     }
     pub fn pending_frame(&self) -> bool {
         // 最后一步之后 VAE 仍可能失败，此时永远等不到成图，不必耗完整个冷启动时限。
-        self.ended && !self.failed && self.received == 8 && !self.presented_result
+        self.ended
+            && !self.failed
+            && self.received == usize::from(self.steps())
+            && !self.presented_result
     }
     /// 只计入已归属本次提交的消息。后端历史里可能仍有旧图，不能据此通过验收。
     pub fn observe(&mut self, event: &Event) {
@@ -210,8 +271,8 @@ impl Inference {
             }
             Event::Progress(id, value, counts) if id == self.sampler() => {
                 if let Some(step) = counts
-                    && step.total == 8
-                    && (1..=8).contains(&step.value)
+                    && step.total == u32::from(self.steps())
+                    && (1..=step.total).contains(&step.value)
                 {
                     self.counted_steps |= 1 << (step.value - 1);
                     self.estimates += usize::from(step.remaining.is_some());
@@ -356,35 +417,32 @@ impl Inference {
         ensure!(
             w > 0
                 && h > 0
-                && if self.megapixel {
+                && if self.megapixel || self.paired {
                     w == h
                 } else {
                     w * 3 == h * 4
                 },
             "预览宽高比不符"
         );
-        let raw = gallery
-            .text
-            .get("6")
-            .with_context(|| format!("未收到后端设备记录 · {status}"))?;
-        let data: V = serde_json::from_str(raw)?;
-        let device = if self.cuda { "cuda" } else { "cpu" };
-        let matches = |k: &str| graph::text(&data[k]).split(':').next() == Some(device);
-        println!("backend={data}");
+        if self.paired {
+            // 此图没有插入设备报告节点，服务设备由启动脚本核对。
+            ensure!(gallery.text.get("12").is_some_and(|text| text.trim() ==
+                "landscape, blue sky, white clouds, green meadow, distant hills, daytime, no humans"),
+                "ShowText 未收到合成风景标签");
+            ensure!(
+                self.counted_steps.count_ones() == u32::from(self.steps()),
+                "未收到全部采样步骤"
+            );
+            println!("paired_show_text=match");
+        } else {
+            self.verify_device(gallery, status)?;
+        }
+        let steps = usize::from(self.steps());
         ensure!(
-            matches("device")
-                && matches("unet_device")
-                && matches("decoder_device")
-                // 显存不足时 CFG 正负分支分开前向，但采样事件仍必须恰好 8 个。
-                && data["unet"].as_u64().is_some_and(|n| n==8 || self.checkpoint && (9..=16).contains(&n))
-                && data["decoder"] == 1
-                && data["cuda_allocated"]
-                    .as_u64()
-                    .is_some_and(|n| (n > 0) == self.cuda),
-            "推理设备或前向计算次数不符"
-        );
-        ensure!(
-            self.received == 8 && self.tagged == 8 && self.shown >= 2 && self.progress == 1.,
+            self.received == steps
+                && self.tagged == steps
+                && self.shown >= 2
+                && self.progress == 1.,
             "未覆盖完整的采样预览协议"
         );
         let frame = gallery
@@ -398,6 +456,8 @@ impl Inference {
                 && frame.size
                     == if self.megapixel {
                         [1024, 1024]
+                    } else if self.paired {
+                        [256, 256]
                     } else if self.checkpoint {
                         [512, 384]
                     } else {
@@ -446,4 +506,57 @@ fn last_step_failure_does_not_wait_for_nonexistent_image() {
     probe.observe(&Event::Error("decoder failed".into()));
     assert!(!probe.pending_frame());
     assert!(probe.verify(&Gallery::default(), "failed").is_err());
+}
+
+impl Inference {
+    fn verify_device(&self, gallery: &Gallery, status: &str) -> Result<()> {
+        let raw = gallery
+            .text
+            .get("6")
+            .with_context(|| format!("未收到后端设备记录 · {status}"))?;
+        let data: V = serde_json::from_str(raw)?;
+        let device = if self.cuda { "cuda" } else { "cpu" };
+        let matches = |k: &str| graph::text(&data[k]).split(':').next() == Some(device);
+        println!("backend={data}");
+        ensure!(
+            matches("device")
+                && matches("unet_device")
+                && matches("decoder_device")
+                // 显存不足时 CFG 正负分支分开前向，但采样事件仍必须恰好 8 个。
+                && data["unet"].as_u64().is_some_and(|n| n==8 || self.checkpoint && (9..=16).contains(&n))
+                && data["decoder"] == 1
+                && data["cuda_allocated"]
+                    .as_u64()
+                    .is_some_and(|n| (n > 0) == self.cuda),
+            "推理设备或前向计算次数不符"
+        );
+        Ok(())
+    }
+}
+
+#[test]
+fn paired_probe_requires_matching_modules_and_three_steps() {
+    use serde_json::json;
+    let nonce = "a".repeat(32);
+    let mixed = json!({"DanbooruGalleryNode":{"python_module":format!("custom_nodes.paired_gallery_{nonce}")},
+                       "ShowText|pysssss":{"python_module":"custom_nodes.other"}});
+    assert!(
+        paired_doc(&mixed, &nonce)
+            .unwrap_err()
+            .to_string()
+            .contains("服务已变化")
+    );
+    assert!(paired_doc(&mixed, "").is_err());
+    let mut run = Inference {
+        paired: true,
+        ended: true,
+        received: 3,
+        ..Default::default()
+    };
+    assert!(run.pending_frame());
+    assert_eq!(run.camera_time(1.5), 0.);
+    assert_eq!(Inference::default().camera_time(1.5), 1.5);
+    assert_eq!((run.sampler(), run.output()), ("7", "10"));
+    run.presented_result = true;
+    assert!(!run.pending_frame());
 }

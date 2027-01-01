@@ -1,9 +1,10 @@
-"""检查 04 的完整连线，用固定风景或色卡测试原生保存、通知回执及可选 RTX 放大。
+"""检查图库完整连线，用合成风景或色卡测试保存、通知回执及可选放大。
 
 不执行用户输入的脚本、提示词、路径或通知。仅本机回环，无浏览器和系统通知客户端。
 """
 import argparse
 import ast
+from copy import deepcopy
 from hashlib import sha256
 import io
 import json
@@ -40,7 +41,7 @@ def cli(work, args, source, action, target, catalog, roots=()):
 
 
 def check_source(work, args):
-    """先沿预览分支核实上游 12 个节点，再在完整导出中核对剩余四个节点及共享源。"""
+    """先核对预览上游，配对时同时核对 ShowText。完整导出再检查并行保存与通知。"""
     scheduler = base.read_branch(work, args)
     # 导出的 API 不带版本信息。直接检查副本，避免新版强度、编码参数被静默丢弃。
     nodes = json.loads(args.workflow.read_bytes())["nodes"]
@@ -48,7 +49,7 @@ def check_source(work, args):
     require(versions.get(RTX) == "0.1.3" and versions.get(NOTIFY) == "1.2.5"
             and versions.get("ShowText|pysssss") == "1.2.5"
             and versions.get("DanbooruGalleryNode") == "bd310af9b292da7a5b491c7b3c485d560a4857cf",
-            "副本插件版本与测试环境不符")
+            "原图插件版本与测试环境不符")
     path = work / "source.json"
     try:
         cli(work, args, args.workflow.resolve(strict=True), "--export-api", path,
@@ -61,7 +62,7 @@ def check_source(work, args):
         key, = [k for k, n in raw.items() if n["class_type"] == kind]
         return key, raw[key]["inputs"]
 
-    require(len(raw) == 16, "需要完整的 16 节点副本")
+    require(len(raw) == 16, "需要完整的 16 节点工作流")
     dec, _ = one("VAEDecode")
     gallery, _ = one("DanbooruGalleryNode")
     up, fields = one(RTX)
@@ -75,18 +76,19 @@ def check_source(work, args):
     return scheduler
 
 
-def graph(scheduler, anima, rtx):
-    """从白名单重新建图，不沿用用户输入。色卡只用来单独验证末端节点。"""
+def graph(scheduler, anima, rtx, *, paired=False, cpu_upscale=False):
+    """从白名单重新建图。CPU 对照只显式替换 14 号节点，绝不改名冒充 RTX。"""
     def node(kind, **fields):
         return {"class_type": kind, "inputs": fields}
 
     if anima:
-        g = base.prompt(scheduler)
-        g["11"] = node("DanbooruGalleryNode", selection_data=json.dumps(
-            {"selections": [{"prompt": base.LANDSCAPE}]}, separators=(",", ":")),
-            filter_data="", danbooru_gallery_widget="")
-        g["4"]["inputs"]["text"] = ["11", 1]
-        g["12"] = node("ShowText|pysssss", text=["11", 1])
+        g = base.prompt(scheduler, paired)
+        if not paired:
+            g["11"] = node("DanbooruGalleryNode", selection_data=json.dumps(
+                {"selections": [{"prompt": base.LANDSCAPE}]}, separators=(",", ":")),
+                filter_data="", danbooru_gallery_widget="")
+            g["4"]["inputs"]["text"] = ["11", 1]
+            g["12"] = node("ShowText|pysssss", text=["11", 1])
         g["13"] = node("Lora Loader (LoraManager)", model=["2", 0], text="",
                        loras={"__value__": []},
                        __lm_autocomplete_meta_text={"version": 1, "textWidgetName": "text"})
@@ -95,7 +97,9 @@ def graph(scheduler, anima, rtx):
         g = {"9": node("LoadImage", image="chart.png"), "10": node("PreviewImage", images=["9", 0])}
     if rtx:
         g["14"] = node(RTX, images=["9", 0], **UPSCALE)
-    output = ["14" if rtx else "9", 0]
+    elif cpu_upscale:
+        g["14"] = node("ImageScaleBy", image=["9", 0], upscale_method="lanczos", scale_by=2.)
+    output = ["14" if rtx or cpu_upscale else "9", 0]
     g["15"] = node("SaveImage", images=output, filename_prefix=SAVE)
     g["16"] = node(NOTIFY, any=output, message=NOTICE, mode="always")
     return g
@@ -116,10 +120,13 @@ def roundtrip(work, args, expected, info):
 
 
 def check_outputs(work, args, expected):
-    """对脱敏画布穷举四个显示输出。独立列出依赖，捕获误触通知或漏掉共享放大的分支。"""
+    """图库也是可执行输出。它自身不产生 UI 回执，不能依赖 history.outputs 识别。"""
     decode = {*range(1, 10), 11, 13}
     branches = {10: decode | {10}, 12: {11, 12}, 15: decode | {14, 15}, 16: decode | {14, 16}}
-    for mask in range(1, 16):
+    if args.paired:
+        branches[11] = {11}
+    combinations = (1 << len(branches)) - 1
+    for mask in range(1, combinations + 1):
         roots = [k for i, k in enumerate(branches) if mask & (1 << i)]
         target = work / f"branch-{mask}.json"
         cli(work, args, work / "canvas.json", "--export-api", target, work / "info.json", roots)
@@ -128,7 +135,7 @@ def check_outputs(work, args, expected):
             n.pop("_meta", None)
         ids = set().union(*(branches[k] for k in roots))
         require(actual == {str(i): expected[str(i)] for i in ids}, f"输出 {roots} 的依赖不符")
-    print("board_finish selections=15 independent_save_notice=match")
+    print(f"board_finish selections={combinations} independent_save_notice=match")
 
 
 def checked(path, digest):
@@ -163,14 +170,20 @@ def install(work, args, scheduler):
             shutil.copytree(ROOT / "integrations" / name, custom / name,
                             ignore=shutil.ignore_patterns("__pycache__", "*.pyc"))
             plugins.append(name)
-        # 只保留固定图库的纯文字分支。去掉测试路由和资源函数，绝不访问外部图片。
+        # 两种实现均来自本地校验过的固定图库。配对模式只安装进程内的合成路由。
         src = checked(FIXTURES / "better_board_fixture/__init__.py",
                       "76a3d4dd8e1cff4d15ae4a344fbfff9887c6e93dd5881c210bed1baf452b5167")
-        cls, = [n for n in ast.parse(src).body if getattr(n, "name", "") == "DanbooruGalleryNode"]
-        plugin("finish_gallery", ("import json, torch\n" + ast.unparse(cls)
-               + "\nNODE_CLASS_MAPPINGS = {'DanbooruGalleryNode': DanbooruGalleryNode}\n").encode())
-        plugin("finish_show", checked(ROOT / "target/reference/show_text.py",
-               "fb4182f541caed98621fd30cf4ad87d7a7deb2680cfafbcfbeb769355570cc8e"))
+        if args.paired:
+            import gallery_paired_live
+            module = "finish_paired_" + uuid4().hex
+            gallery_paired_live.stage(work, module, args.exe.resolve(strict=True), landscape=base.LANDSCAPE)
+            plugins.append(module)
+        else:
+            cls, = [n for n in ast.parse(src).body if getattr(n, "name", "") == "DanbooruGalleryNode"]
+            plugin("finish_gallery", ("import json, torch\n" + ast.unparse(cls)
+                   + "\nNODE_CLASS_MAPPINGS = {'DanbooruGalleryNode': DanbooruGalleryNode}\n").encode())
+            plugin("finish_show", checked(ROOT / "target/reference/show_text.py",
+                   "fb4182f541caed98621fd30cf4ad87d7a7deb2680cfafbcfbeb769355570cc8e"))
         # 仅提取已固定的原版加载器和辅助函数，不注册索引或缩略图请求。
         lm = ["from typing import Any, List", "import logging, os, re", "logger=logging.getLogger(__name__)"]
         for name in ("/nodes/utils.py", "/nodes/lora_loader.py"):
@@ -214,7 +227,16 @@ def execute(work, args, user, proc, expected):
     live.mkdir()
     submitted = roundtrip(live, args, expected, info)
     require(proc.poll() is None and user in api("/users")["users"], "提交前服务发生变化")
-    key = api("/prompt", {"prompt": submitted})["prompt_id"]
+    payload = {"prompt": submitted}
+    if args.paired:
+        require(any(d["type"] == "cuda" for d in api("/system_stats")["devices"]), "未启用 CUDA 推理")
+        require(info[base.GALLERY]["python_module"].startswith("custom_nodes.finish_paired_")
+                and info[base.GALLERY]["python_module"] == info[base.SHOW]["python_module"],
+                "合成图库和 ShowText 不是本次配对夹具")
+        payload["extra_data"] = {"extra_pnginfo": {"workflow": json.loads((live / "canvas.json").read_bytes())}}
+        print(f"board_finish paired=1 scheduler=beta57 upscale={submitted.get('14', {}).get('class_type', 'none')}",
+              flush=True)
+    key = api("/prompt", payload)["prompt_id"]
     deadline = time.monotonic() + 900
     while time.monotonic() < deadline:
         require(proc.poll() is None, "服务提前退出")
@@ -233,14 +255,26 @@ def execute(work, args, user, proc, expected):
     require(set(outputs) == ({"10", "12", "15", "16"} if args.models else {"10", "15", "16"}),
             "历史输出节点不符")
     if args.models:
-        require(outputs["12"]["text"] == [base.LANDSCAPE], "固定图库文字回执不符")
+        require(outputs["12"]["text"] == [base.LANDSCAPE], "图库文字回执不符")
+    if args.paired:
+        # ComfyUI validate_inputs 在原地拆开列表控件的 __value__，所以后端历史
+        # 与 PNG 的 prompt 应保留空列表，画布重开后 Rust 则必须重新包好再导出。
+        validated = deepcopy(submitted)
+        lora = validated["13"]["inputs"]
+        lora["loras"] = lora["loras"]["__value__"]
+        require(set(job["prompt"][4]) == {"10", "11", "12", "15", "16"}, "五个输出目标不符")
+        changed = [k for k, node in validated.items() if job["prompt"][2].get(k) != node]
+        require(job["prompt"][2] == validated, f"入队历史执行图不符，变更节点 {changed}")
+        require(api("/fixture_board_counts") == {"pages": [1, 2, 3], "thumbs": 0, "images": 0},
+                "图库未按原条件只取三页文字")
     require(outputs["16"]["message"] == [NOTICE] and outputs["16"]["mode"] == ["always"],
             "通知回执不符")
 
     # 比较磁盘落地与历史下载。检查实际像素，禁止仅凭文件名和上游状态判断成功。
     from PIL import Image
     pixels = []
-    for node, kind, side in [("10", "temp", base.EDGE), ("15", "output", base.EDGE * (2 if args.rtx else 1))]:
+    scale = 2 if args.rtx or args.cpu_upscale else 1
+    for node, kind, side in [("10", "temp", base.EDGE), ("15", "output", base.EDGE * scale)]:
         entry, = outputs[node]["images"]
         name = entry["filename"]
         require(entry["type"] == kind and not entry["subfolder"] and name.endswith(".png")
@@ -251,14 +285,38 @@ def execute(work, args, user, proc, expected):
                     "保存输出与下载不一致")
         with Image.open(io.BytesIO(data)) as img:
             require(img.format == "PNG" and img.size == (side, side), "输出 PNG 尺寸不符")
+            if args.paired:
+                require(json.loads(img.info["prompt"]) == validated, "PNG 中的执行图不符")
+                canvas = json.loads(img.info["workflow"])
+                require(len(canvas["nodes"]) == len(submitted), "PNG 中的工作流缺失节点")
+                # 保存节点和原图预览并行完成，两份 PNG 都要能以画布方式重开。
+                # 使用 Rust 的本地导出路径，不会启动通知客户端或重新排队。
+                embedded = live / f"output-{node}.png"
+                embedded.write_bytes(data)
+                restored = live / f"restored-{node}.json"
+                cli(live, args, embedded, "--export-api", restored, live / "info.json")
+                again = json.loads(restored.read_bytes())
+                for item in again.values():
+                    item.pop("_meta", None)
+                require(again == submitted, "重开 PNG 后的参数或连线变化")
             rgb = img.convert("RGB")
             require(any(a < b for a, b in rgb.getextrema()), "输出纯色")
             pixels.append(rgb.tobytes())
-    if not args.rtx:
+    if args.cpu_upscale:
+        # 核心 ImageScaleBy 的 Lanczos 路径先量化为 RGB 字节，再调用 Pillow 的 CPU 重采样。
+        # 与原图的独立重采样逐像素比较，防止错误的插值、比例或保存分支悄悄通过。
+        source = Image.frombytes("RGB", (base.EDGE, base.EDGE), pixels[0])
+        reference = source.resize((side, side), resample=Image.Resampling.LANCZOS)
+        require(reference.tobytes() == pixels[1], "CPU Lanczos 与独立原图重采样结果不符")
+        print("board_finish upscale=cpu_lanczos_2x rgb_reference=match rtx_executed=0")
+    elif not args.rtx:
         require(pixels[0] == pixels[1], "未放大时预览与保存像素不同")
     if not args.models:
         with Image.open(work / "input/chart.png") as chart:
             require(pixels[0] == chart.tobytes(), "原尺寸预览与输入色卡不符")
+    if args.paired:
+        require(list(api("/history")) == [key], "重开文件时发生额外提交")
+        print(f"board_finish jobs=1 targets=5 ui=4 reopened=2 text=match source_sha256={sha256(pixels[0]).hexdigest()}")
     print(f"board_finish submitted={len(submitted)} preview={base.EDGE} saved={side} "
           f"notice=receipt desktop=0 disk=match rgb_sha256={sha256(pixels[1]).hexdigest()}")
 
@@ -306,7 +364,8 @@ def run(work, args, scheduler):
                                 stdout=log, stderr=subprocess.STDOUT,
                                 creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
         try:
-            execute(work, args, user, proc, graph(scheduler, args.models, args.rtx))
+            execute(work, args, user, proc, graph(scheduler, args.models, args.rtx,
+                                                 paired=args.paired, cpu_upscale=args.cpu_upscale))
         finally:
             if proc.poll() is None:
                 proc.terminate()
@@ -324,20 +383,41 @@ def main():
     parser.add_argument("--temp-root", type=Path, default=ROOT / "target")
     parser.add_argument("--models", type=Path, help="提供时使用本地 Anima，默认使用合成色卡")
     parser.add_argument("--check-only", action="store_true")
+    parser.add_argument("--paired", action="store_true", help="核对空候选原件，以配对图库执行合成条件")
     parser.add_argument("--no-wmi", action="store_true")
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--rtx", type=Path, help="官方 0.1.3 node.zip，需已具备可使用的 nvidia-vfx")
     mode.add_argument("--save-only", action="store_true", help="跳过 RTX，仅验证保存和通知")
+    mode.add_argument("--cpu-upscale", action="store_true", help="显式对照，使用核心 ImageScaleBy 的 Lanczos 2 倍放大")
     args = parser.parse_args()
-    if not (args.check_only or args.rtx or args.save_only):
-        parser.error("请指定 --check-only、--rtx 或 --save-only")
+    if not (args.check_only or args.rtx or args.save_only or args.cpu_upscale):
+        parser.error("请指定 --check-only、--rtx、--cpu-upscale 或 --save-only")
+    if args.paired and not (args.check_only or args.models):
+        parser.error("配对图库实际执行需要 --models 指定本机 Anima")
+    if args.paired and args.workflow.is_dir():
+        folder = args.workflow.resolve(strict=True)
+        found = []
+        for path in folder.glob("*.json"):
+            if path.resolve() != path:
+                continue
+            data = json.loads(path.read_bytes())
+            if isinstance(data, dict) and any(isinstance(n, dict) and n.get("type") == base.GALLERY
+                                              for n in data.get("nodes", [])):
+                found.append(path)
+        require(len(found) == 1, "需要唯一的图库工作流")
+        args.workflow, = found
     with TemporaryDirectory(dir=args.temp_root.resolve(strict=True), prefix="finish-") as folder:
         work = Path(folder)
+        if args.paired:
+            before = sha256(args.workflow.read_bytes()).digest()
         scheduler = check_source(work, args)
+        if args.paired:
+            require(sha256(args.workflow.read_bytes()).digest() == before, "只读检查期间原件发生变化")
         info = json.loads(args.catalog.read_bytes())
         info["VAELoader"]["input"]["required"]["vae_name"][0] = [base.VAE]
-        expected = roundtrip(work, args, graph(scheduler, True, True), info)
-        print(f"board_finish source=16 roundtrip=16 scheduler={scheduler} mode=2x_ULTRA", flush=True)
+        expected = roundtrip(work, args, graph(scheduler, True, True, paired=args.paired), info)
+        declared = "source_unchanged=1 declared_rtx=2x_ULTRA" if args.paired else "mode=2x_ULTRA"
+        print(f"board_finish source=16 roundtrip=16 scheduler={scheduler} {declared}", flush=True)
         if args.check_only:
             check_outputs(work, args, expected)
             print("board_finish submitted=0")

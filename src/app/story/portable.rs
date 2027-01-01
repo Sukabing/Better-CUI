@@ -95,6 +95,17 @@ fn validate(e: &Editor, a: &App) -> Result<()> {
         "画布或原分镜已变化，请返回后重开"
     );
     ensure!(!e.dirty(), "请先应用分镜修改，再重新打开分镜编辑");
+    // 通用文字模板不承载坐标和历史扩展语义。必须让用户决定如何处理，不能静默舍弃。
+    ensure!(
+        e.data.get("page_no").is_none()
+            && e.data.get("page_summary").is_none()
+            && list(&e.data["panels"])
+                .iter()
+                .all(|p| ["boxes", "title", "note"]
+                    .iter()
+                    .all(|k| p.get(*k).is_none())),
+        "通用文字副本无法保留人物框或页格附注，请先在原文中核对"
+    );
     let n = &e.original;
     ensure!(
         local(n)

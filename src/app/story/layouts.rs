@@ -365,6 +365,19 @@ fn storyboard_catalog_layouts() -> Result<()> {
 #[test]
 #[ignore = "需要 PNG 历史目录与含授权版式的离线节点目录"]
 fn historical_show_text() -> Result<()> {
+    history(false)
+}
+
+/// 可单独选择含分镜的子目录。这里不要求图库，但每个分镜都必须能进入编辑器，
+/// 核对报告版式后原样应用不能改动正文或生成撤销记录。
+#[test]
+#[ignore = "需要独立的分镜 PNG 子目录与含授权版式的离线节点目录"]
+fn historical_story_pages() -> Result<()> {
+    history(true)
+}
+
+#[cfg(test)]
+fn history(story_only: bool) -> Result<()> {
     let mut dirs = vec![std::path::PathBuf::from(
         std::env::var_os("BETTER_CUI_PNG_HISTORY").context("缺少 PNG 目录")?,
     )];
@@ -375,6 +388,7 @@ fn historical_show_text() -> Result<()> {
         (0, 0, 0, 0, 0, 0);
     let mut names = std::collections::BTreeSet::new();
     let (mut reviews, mut direct_pages, mut direct_texts) = (0, 0, 0);
+    let (mut editable, mut omitted, mut omitted_editable) = (0, 0, 0);
     while let Some(dir) = dirs.pop() {
         for entry in std::fs::read_dir(dir)? {
             let entry = entry?;
@@ -402,7 +416,7 @@ fn historical_show_text() -> Result<()> {
                         *n = new;
                     }
                 }
-                for node in list(&doc["nodes"]) {
+                for (idx, node) in list(&doc["nodes"]).iter().enumerate() {
                     if node["type"] == crate::multiline::JSON_PAGE {
                         reports += 1;
                         direct_pages +=
@@ -421,6 +435,31 @@ fn historical_show_text() -> Result<()> {
                                 && !palette.overridden
                             {
                                 unique += 1;
+                                // 目录能匹配旧报告并不代表正文能进入编辑器。实际打开内存副本，
+                                // 单列没有 composition 的页面，确保打开后没有偷偷补写字段。
+                                let missing = list(&data["panels"])
+                                    .iter()
+                                    .any(|p| p.get("composition").is_none());
+                                omitted += usize::from(missing);
+                                let mut app = App::new(reviewed.clone(), None, String::new());
+                                app.catalog =
+                                    json!({"MossJSONPage":catalog[crate::multiline::JSON_PAGE]});
+                                if let Ok(editor) = Editor::new(&app, idx) {
+                                    ensure!(
+                                        !editor.dirty() && editor.palette.previous == Some(index),
+                                        "分镜编辑器改变了草稿或上次版式"
+                                    );
+                                    if story_only {
+                                        let before = app.doc.clone();
+                                        editor.apply(&mut app)?;
+                                        ensure!(
+                                            app.doc == before && app.undo.is_empty(),
+                                            "分镜原样应用未能保留原始文档"
+                                        );
+                                    }
+                                    editable += 1;
+                                    omitted_editable += usize::from(missing);
+                                }
                             }
                         }
                     } else if node["type"] == crate::board::CLASS {
@@ -451,6 +490,20 @@ fn historical_show_text() -> Result<()> {
         "png_display files={files} reviews={reviews} direct_pages={direct_pages} direct_texts={direct_texts} story={reports} matched={matched} applicable={unique} distinct={} galleries={gallery} nonempty={prompts}",
         names.len()
     );
-    ensure!(matched > 0 && unique > 0 && prompts > 0, "未覆盖分镜与图库");
+    println!(
+        "png_story editor={editable} omitted={omitted} omitted_editor={omitted_editable} submitted=0 written=0"
+    );
+    if story_only {
+        ensure!(
+            reports > 0
+                && reports == matched
+                && matched == unique
+                && unique == editable
+                && omitted == omitted_editable,
+            "存在未能恢复的分镜报告、版式或编辑器"
+        );
+    } else {
+        ensure!(matched > 0 && unique > 0 && prompts > 0, "未覆盖分镜与图库");
+    }
     Ok(())
 }

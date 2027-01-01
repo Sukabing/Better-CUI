@@ -35,6 +35,23 @@ fn patch(raw: &str, old: &V, new: &V) -> Result<String> {
         return Ok(raw.to_owned());
     }
     match (old, new) {
+        // 较早的分镜省略 composition。显式补写时先按原始键集合拼接其他修改，
+        // 最后只追加这个字段，避免整格重编码破坏插件扩展数字的精度和转义。
+        (V::Object(a), V::Object(b))
+            if a.contains_key("scene_en")
+                && !a.contains_key("composition")
+                && b.get("composition").is_some_and(V::is_string) =>
+        {
+            let mut existing = new.clone();
+            let composition = existing
+                .as_object_mut()
+                .unwrap()
+                .shift_remove("composition")
+                .unwrap();
+            let edited = patch(raw, old, &existing)?;
+            let prefix = edited.strip_suffix('}').context("分镜对象结尾无效")?;
+            Ok(format!(r#"{prefix},"composition":{composition}}}"#))
+        }
         (V::Object(a), V::Object(b)) if a.keys().eq(b.keys()) => {
             let tokens: BTreeMap<String, &RawValue> = serde_json::from_str(raw)?;
             let mut changes = Vec::new();
@@ -127,6 +144,39 @@ enum Action {
     Cancel,
 }
 
+/// 目录编译器按出场顺序解释相对人物框。先校验坐标和对应人数，
+/// 再展示只读框，防止修改名单时把保留的框分给另一个人。
+fn valid_boxes(panel: &V) -> bool {
+    let Some(boxes) = panel["boxes"].as_array() else {
+        return false;
+    };
+    let cast = list(&panel["actors"]);
+    (1..=3).contains(&boxes.len())
+        && boxes.len() == cast.len()
+        && cast.iter().map(text).collect::<HashSet<_>>().len() == cast.len()
+        && text(&panel["composition"]).trim().is_empty()
+        && boxes.iter().all(|b| {
+            let [x, y, right, bottom] = list(b) else { return false };
+            let pair = |a: &V, b: &V| matches!((a.as_f64(), b.as_f64()), (Some(a), Some(b)) if 0. <= a && a < b && b <= 1.);
+            pair(x, right) && pair(y, bottom)
+        })
+}
+
+/// 原稿中的页码、概述、格标题与备注没有可靠的执行语义。允许查看和随格移动。
+fn annotations(ui: &mut Ui, value: &V, keys: &[(&str, &str)]) {
+    if keys.iter().any(|(k, _)| value.get(*k).is_some()) {
+        ui.collapsing("原稿附注（只读）", |ui| {
+            for (k, name) in keys {
+                if let Some(v) = value.get(*k) {
+                    ui.strong(*name);
+                    ui.label(v.as_str().map_or_else(|| v.to_string(), str::to_owned));
+                }
+            }
+            ui.weak("兼容节点尚未确认附注的含义，执行前需在原文中核对。");
+        });
+    }
+}
+
 fn check(data: &V) -> Result<()> {
     let roles = list(&data["characters"]);
     let panels = list(&data["panels"]);
@@ -145,12 +195,22 @@ fn check(data: &V) -> Result<()> {
     for p in panels {
         ensure!(
             p["scene_en"].is_string()
-                && p["composition"].is_string()
-                && p["actors"]
+                && p.get("composition").is_none_or(V::is_string)
+                && (p["actors"]
                     .as_array()
-                    .is_some_and(|a| a.len() <= 128 && a.iter().all(V::is_string)),
-            "分镜需要场景、构图和出场名单"
+                    .is_some_and(|a| a.len() <= 128 && a.iter().all(V::is_string))
+                    || (p["actors"] == "none"
+                        && !names.contains("none")
+                        && list(&p["lines"]).is_empty()
+                        && text(&p["composition"]).trim().is_empty())),
+            "分镜需要场景和出场名单，构图可省略或填写文字"
         );
+        if p.get("boxes").is_some() {
+            ensure!(
+                valid_boxes(p) && list(&p["actors"]).iter().all(|a| names.contains(text(a))),
+                "人物框需要与出场角色一一对应的归一化矩形，不能同时指定构图"
+            );
+        }
         if let Some(lines) = p.get("lines") {
             ensure!(
                 lines.as_array().is_some_and(|v| v.len() <= 128
@@ -399,16 +459,40 @@ impl Editor {
         let panel = &mut self.data["panels"][i];
         ui.push_id(("panel", self.generation, i), |ui| {
             field(ui, "场景描述", &mut panel["scene_en"], 6);
-            field(ui, "构图", &mut panel["composition"], 1);
+            annotations(ui, panel, &[("title","格标题"),("note","备注")]);
+            if panel["actors"] == "none" {
+                // 旧报告明确将这类无对白格标为无人物。打开与保存时保留原字符串。
+                ui.weak("无人物。若要安排出场或对白，先改为角色名单。");
+                if ui.button("改为出场名单").clicked() {
+                    panel["actors"] = json!([]);
+                }
+                return;
+            }
+            let boxed = panel.get("boxes").is_some();
+            // 通过可变索引读取缺失键会自动插入 null。仅当用户输入后才写入新键。
+            if boxed {
+                ui.weak("自定义人物框与出场顺序已绑定，请在原文中同步修改。兼容节点需显式选择目录版式。");
+                for (actor, rect) in list(&panel["actors"]).iter().zip(list(&panel["boxes"])) {
+                    ui.label(format!("{} · {rect}",text(actor)));
+                }
+            } else if let Some(value) = panel.get_mut("composition") {
+                field(ui, "构图", value, 1);
+            } else {
+                let mut value = V::String(String::new());
+                field(ui, "构图", &mut value, 1);
+                if !text(&value).is_empty() {
+                    panel["composition"] = value;
+                }
+            }
             ui.label(RichText::new("出场角色").strong().color(BLUE));
             let actors = panel["actors"].as_array_mut().unwrap();
             ui.horizontal_wrapped(|ui| {
                 for name in &names {
                     let mut on = actors.iter().any(|a| a == name);
-                    let allowed = on || actors.len() < 128;
+                    let allowed = !boxed && (on || actors.len() < 128);
                     if ui
                         .add_enabled(allowed, egui::Checkbox::new(&mut on, name))
-                        .on_disabled_hover_text("已达到 128 人上限，请先移除其他出场角色")
+                        .on_disabled_hover_text(if boxed { "请在原文中同时修改名单和人物框" } else { "已达到 128 人上限，请先移除其他出场角色" })
                         .changed()
                     {
                         if on {
@@ -474,6 +558,11 @@ impl Editor {
         });
         ui.add_space(12.);
         if self.layout {
+            annotations(
+                ui,
+                &self.data,
+                &[("page_no", "页码"), ("page_summary", "概述")],
+            );
             let layout = &mut self.data["layout"];
             self.palette
                 .show(ui, layout, self.order.len(), self.selected);

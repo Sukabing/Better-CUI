@@ -4532,17 +4532,37 @@ fn floating_fixture() -> Result<(Context, App)> {
         point(&a, 628., 177.),
         point(&a, 425., 250.),
     );
-    tick(
-        &ctx,
-        &mut a,
-        vec![Input::ModifiersChanged(Modifiers::COMMAND)],
-    );
-    gesture(&ctx, &mut a, src, first);
+    // 从普通端口提前按 Ctrl 会框选。逐帧模拟拉出连线后才按 Ctrl 留线，
+    // 每次都松开 Ctrl，确保下一次手势的按下事件不继承上一次的修饰键。
+    let park = |app: &mut App, start: Pos2, end: Pos2| {
+        let ctrl = Modifiers::CTRL | Modifiers::COMMAND;
+        let button = |pos, pressed, modifiers| Input::PointerButton {
+            pos,
+            pressed,
+            modifiers,
+            button: PointerButton::Primary,
+        };
+        tick(
+            &ctx,
+            app,
+            vec![
+                Input::PointerMoved(start),
+                button(start, true, Modifiers::NONE),
+            ],
+        );
+        tick(&ctx, app, vec![Input::PointerMoved(end)]);
+        tick(
+            &ctx,
+            app,
+            vec![Input::ModifiersChanged(ctrl), button(end, false, ctrl)],
+        );
+        tick(&ctx, app, vec![Input::ModifiersChanged(Modifiers::NONE)]);
+    };
+    park(&mut a, src, first);
     assert_eq!(list(&a.doc["floatingLinks"]).len(), 1);
     let handle = 16.65 * a.canvas.zoom;
-    gesture(&ctx, &mut a, first + vec2(handle, 0.), second);
-    gesture(&ctx, &mut a, input, third);
-    tick(&ctx, &mut a, vec![Input::ModifiersChanged(Modifiers::NONE)]);
+    park(&mut a, first + vec2(handle, 0.), second);
+    park(&mut a, input, third);
     let paths = crate::routes::Routes::read(a.g())?;
     assert_eq!(paths.floating.len(), 2);
     assert_eq!(paths.floating[0].path, [1, 2]);

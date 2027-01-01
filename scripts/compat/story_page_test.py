@@ -66,6 +66,61 @@ class Contract(unittest.TestCase):
         self.assertIn("size_source=layout", result[6])
         self.assertEqual(result[7], "")
 
+    def test_omitted_composition(self):
+        panel = self.data["panels"][0]
+        panel["composition"] = ""
+        expected = self.compose()
+        del panel["composition"]
+        self.assertEqual(self.compose(), expected)
+        for invalid in (None, 0, False, [], {}):
+            panel["composition"] = invalid
+            with self.assertRaisesRegex(ValueError, "composition"):
+                self.compose()
+
+    def test_empty_cast_marker(self):
+        panel = self.data["panels"][1]
+        del panel["composition"]
+        expected = self.compose()
+        panel["actors"] = "none"
+        self.assertEqual(self.compose(), expected)
+        for bad in ("None", "A", "a,b", ""):
+            panel["actors"] = bad
+            with self.assertRaises(ValueError):
+                self.compose()
+        panel["actors"] = "none"
+        for key, value in [("composition", "wide"), ("boxes", []),
+                           ("lines", [{"speaker": "A", "text": "no"}])]:
+            panel[key] = value
+            with self.assertRaisesRegex(ValueError, "无人物"):
+                self.compose()
+            del panel[key]
+        self.data["characters"][0]["name"] = "none"
+        with self.assertRaisesRegex(ValueError, "无人物"):
+            self.compose()
+
+    def test_custom_boxes_and_annotations(self):
+        panel = self.data["panels"][0]
+        del panel["composition"]
+        panel["boxes"] = [[0, 0, .45, 1], [.6, .3, 1, .9]]
+        with self.assertRaisesRegex(ValueError, "明确选择目录版式"):
+            self.compose()
+        for invalid in [None, {}, [], [0, 0, 1, 1], [0, 0, 0, 1], [0, .9, 1, .5],
+                        [0, 0, 1, 1.1], [True, 0, 1, 1], [0, 0, float("nan"), 1]]:
+            panel["boxes"] = [invalid, [.5, .1, 1, 1]] if isinstance(invalid, list) else invalid
+            if invalid == [0, 0, 1, 1]:
+                panel["boxes"] = [invalid]
+            with self.assertRaisesRegex(ValueError, "人物框与登记|归一化矩形"):
+                self.compose()
+        panel["composition"] = "duo_30"
+        with self.assertRaisesRegex(ValueError, "不能同时"):
+            self.compose()
+        for where, key in ((panel, "title"), (panel, "note"),
+                           (self.data, "page_no"), (self.data, "page_summary")):
+            where[key] = "sample"
+            with self.assertRaisesRegex(ValueError, "尚未核实"):
+                self.compose()
+            del where[key]
+
     def test_overrides_and_negative(self):
         # 浏览器无法精确处理的大种子只有被显式覆盖时才能通过。
         self.data["layout"]["seed"] = 2**53 + 1
@@ -162,6 +217,17 @@ def three_panels():
     return data
 
 
+def custom_page():
+    custom = three_panels()
+    boxes = [[.02, .27, .48, .97], [.57, .26, .94, .9]]
+    custom["panels"] = [
+        dict(scene_en="Park", actors="none"),
+        dict(scene_en="Sky", actors=[]),
+        dict(scene_en="Bus", actors=["A", "B"], boxes=boxes, lines=[dict(speaker="B", text="Hi")]),
+    ]
+    return custom
+
+
 def geometry(folder, source):
     """用固定的本地源码编译参照，不加载上游 Web API。只提交合成角色与场景。"""
     from stage_story_layout import stage
@@ -197,6 +263,24 @@ def geometry(folder, source):
         assert result[0] == expected and result[1:6] == (1024, 1536, 42, 25, 3.5)
         assert result[6].splitlines()[0].endswith(f"版面={page['name']} ｜ 1024×1536")
         assert "compositions=solo_16,solo_22,duo_30" in result[6]
+    # 目录模式也应沿用无构图编译路径，缺省构图不能触发自动选取或改写输入。
+    first = data["panels"][0]
+    saved = first["composition"]
+    first["composition"] = ""
+    empty = compose(page["id"])
+    del first["composition"]
+    assert compose(page["id"]) == empty and "compositions=-,solo_22,duo_30" in empty[6]
+    first["composition"] = saved
+    # 手工框不应按对白发言人重排。特意让第二位角色先发言，并与原编译器逐字对照。
+    custom = custom_page()
+    boxes = custom["panels"][2]["boxes"]
+    custom_text = dataset.compile_prompt(page, cast={"A": "blue", "B": "red"}, panels=[
+        dict(scene="Park", actors=[], dialogue=[]),
+        dict(scene="Sky", actors=[], dialogue=[]),
+        dict(scene="Bus", actors=["A", "B"], composition_boxes=boxes, dialogue=[dict(speaker="B", text="Hi")]),
+    ])
+    custom_result = engine.compose(json.dumps(custom), layout_override=page["id"])
+    assert custom_result[0] == custom_text and "compositions=-,-,boxes" in custom_result[6]
     items = json.loads(expected)["items"]
     assert [item["bbox"] for item in items] == [
         [-707, -471, -261, 471], [-662, -179, -298, 179],
@@ -298,7 +382,7 @@ def geometry(folder, source):
         compose(f"seeded:{len(data['panels'])}")
     print("story_geometry layouts=196 compositions=120 sample_boxes=8 aliases=3 upstream=exact "
           "palette=match damaged=hidden seeded=196/196")
-    return expected
+    return expected, custom_text
 
 
 def fetch(route, data=None):
@@ -417,8 +501,34 @@ def cpu(folder, catalog, executable, reference):
     assert "160×64" in message and "size_source=report_workflow" in message
     print(f"story_cpu executions=3 report_only=ok text_outputs=5 preview_widths={results} height=64 models=0 private_graphs=0")
 
+    # 旧 PNG 中的分镜允许完全省略构图。由 Rust 重新导出，避免由后端测试
+    # 代码替它补字段。文本模板、报告和执行参数都应与显式留空的样例一致。
+    payload = sample()
+    for panel in payload["panels"]:
+        panel["composition"] = ""
+    blank = Page().compose(json.dumps(payload))
+    for panel in payload["panels"]:
+        del panel["composition"]
+    text = json.dumps(payload, ensure_ascii=False)
+    omitted = deepcopy(doc)
+    node = omitted["nodes"][0]
+    node["widgets_values"] = [text, "", -1]
+    node["widgets_values_named"] = dict(json_text=text, layout_override="", seed_override=-1)
+    src, dest = folder/"omitted.json", folder/"omitted.api.json"
+    src.write_text(json.dumps(omitted), "utf8")
+    subprocess.run([executable, src, "--catalog", file, "--export-api", dest], cwd=ROOT, check=True)
+    actual = json.loads(dest.read_bytes())
+    expected_graph = deepcopy(graph)
+    expected_graph["1"]["inputs"] = node["widgets_values_named"]
+    assert actual == expected_graph
+    outputs = execute(actual, omitted)["outputs"]
+    for key, slot in zip(("2", "3", "4", "5", "6"), (0, 3, 4, 5, 6)):
+        assert outputs[key]["text"][0] == str(blank[slot])
+    print("story_omitted_cpu panels=2 text=exact parameters=exact report=exact source=synthetic")
+
     if not reference:
         return
+    reference, custom_text = reference
     # 同一个三格样本分别手选和按种子命中固定版式。第二次只改变正文版式和
     # 外层种子。两次都经 Rust 完整导出，不能直接改 API 图跳过控件映射。
     options = meta["input"]["required"]["layout_override"][1]
@@ -457,6 +567,24 @@ def cpu(folder, catalog, executable, reference):
         png = fetch("/view?"+urlencode(image))
         assert png[:8] == b"\x89PNG\r\n\x1a\n"
         assert int.from_bytes(png[16:20], "big") == 1024 and int.from_bytes(png[20:24], "big") == 1536
+    # 同样从工作流源文件经 Rust 导出。与独立调用原编译器生成的完整提示词比较，
+    # 特别检查无人物场景、手工框顺序和第二位角色先发言时的气泡。
+    body = custom_page()
+    encoded = json.dumps(body, ensure_ascii=False)
+    workflow = json.loads(EXAMPLE.read_bytes())
+    node = workflow["nodes"][0]
+    node["widgets_values"] = [encoded, key, -1]
+    node["widgets_values_named"] = dict(json_text=encoded, layout_override=key, seed_override=-1)
+    src, dest = folder/"custom.json", folder/"custom.api.json"
+    src.write_text(json.dumps(workflow), "utf8")
+    subprocess.run([executable, src, "--catalog", file, "--export-api", dest], cwd=ROOT, check=True)
+    actual = json.loads(dest.read_bytes())
+    graph["1"]["inputs"] = node["widgets_values_named"]
+    assert actual == graph
+    outputs = execute(actual, workflow)["outputs"]
+    assert outputs["2"]["text"][0] == custom_text
+    assert "compositions=-,-,boxes" in outputs["6"]["text"][0]
+    print("story_custom_cpu no_actor=1 rectangles=2 speech=1 prompt=exact source=synthetic")
     print(f"story_geometry_cpu layouts=196 nodes=8 boxes=8 prompt=exact preview=1024x1536 seeded={index}")
 
 

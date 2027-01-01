@@ -80,6 +80,42 @@ fn aac_samples(track: &Value) -> Option<u64> {
     .then_some(count)
 }
 
+/// 直接用视频轨道的整数刻度换算成音频采样数。ffprobe 的秒数字符串只保留
+/// 六位小数，遇到半个采样点时可能先被舍到另一侧。PCM 使用采样时基；
+/// 其它格式可能有编解码延迟、间隙或重采样，仍交由原来的时间戳滤镜处理。
+fn pcm_target(picture: &Value, sound: &Value, seconds: f64) -> Option<u64> {
+    let rate = sound["sample_rate"].as_str()?.parse::<u32>().ok()?;
+    if !sound["codec_name"].as_str()?.starts_with("pcm_")
+        || !matches!(
+            rate,
+            8000 | 11025
+                | 12000
+                | 16000
+                | 22050
+                | 24000
+                | 32000
+                | 44100
+                | 48000
+                | 64000
+                | 88200
+                | 96000
+        )
+        || !(sound["start_pts"].is_null() || sound["start_pts"] == 0)
+        || sound["time_base"] != format!("1/{rate}")
+    {
+        return None;
+    }
+    let ticks = u128::from(picture["duration_ts"].as_u64()?);
+    let (num, den) = picture["time_base"].as_str()?.split_once('/')?;
+    let num = u128::from(num.parse::<u32>().ok()?);
+    let den = u128::from(den.parse::<u32>().ok()?);
+    // 三个因子最多 64 + 32 + 17 位。恰好居中时向上取整，避免经浮点秒数中转。
+    let samples = (ticks * num * u128::from(rate) + den / 2).checked_div(den)?;
+    let count = u64::try_from(samples).ok()?;
+    // 不让矛盾的刻度触发任意长度的 apad。正常探测值和舍入结果最多差一个点。
+    (count > 0 && (count as f64 - seconds * f64::from(rate)).abs() <= 1.).then_some(count)
+}
+
 fn inspect(path: &Path, stream: &str, mode: Job<'_>) -> Result<Value> {
     let mut cmd = tool("ffprobe");
     cmd.args([
@@ -228,7 +264,16 @@ pub(crate) fn write_with_cancel(
         filters.push(format!("atrim=end_sample={samples}"));
     }
     if options.fit_audio {
-        filters.push(format!("apad,atrim=duration={duration:.9}"));
+        filters.push(
+            if let Some(count) = pcm_target(&picture["streams"][0], &input["streams"][0], duration)
+            {
+                // MOV 中的 PCM 也可能有时间戳间隙。按累计解出的样本数截取会把间隙
+                // 额外加在目标时长上。只在已核实的采样时基上指定截止 PTS。
+                format!("apad,atrim=end_pts={count}")
+            } else {
+                format!("apad,atrim=duration={duration:.9}")
+            },
+        );
     }
     if !filters.is_empty() {
         cmd.args(["-filter:a:0", &filters.join(",")]);
@@ -269,6 +314,28 @@ pub(crate) fn write_with_cancel(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn pcm_fit_uses_the_video_clock_at_half_samples() {
+        let picture = serde_json::json!({"duration_ts":35, "time_base":"1/24"});
+        let audio = serde_json::json!({"sample_rate":"44100", "time_base":"1/44100", "codec_name":"pcm_s16le"});
+        assert_eq!(pcm_target(&picture, &audio, 1.458333), Some(64313));
+        assert_eq!(pcm_target(&picture, &audio, 1.5), None);
+        for clock in ["0/24", "1/0", "1/-24", "invalid"] {
+            let other = serde_json::json!({"duration_ts":35, "time_base":clock});
+            assert_eq!(pcm_target(&other, &audio, 1.458333), None);
+        }
+        for (key, value) in [
+            ("start_pts", Value::from(1)),
+            ("time_base", Value::from("1/1000")),
+            ("codec_name", Value::from("aac")),
+            ("sample_rate", Value::from("0")),
+        ] {
+            let mut other = audio.clone();
+            other[key] = value;
+            assert_eq!(pcm_target(&picture, &other, 1.458333), None);
+        }
+    }
+
     #[test]
     fn aac_trim_requires_unambiguous_stream_clock() {
         let track = serde_json::json!({"codec_name":"aac","profile":"LC","nb_frames":"52","start_pts":0,"sample_rate":"32000","time_base":"1/32000","duration_ts":52000});

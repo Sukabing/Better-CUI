@@ -57,6 +57,20 @@ Rust 从原件联合导出 PreviewImage 和 ShowText 两个输出的 13 个节�
 
 第二次使用安装后的普通版执行完整脚本。它将下载的历史 PNG 挂载到脱敏画布的 10 号预览节点，对比挂载前后两张 1440×900 的 Rust CPU 渲染截图，观察到 111,964 个像素发生变化。这项比较检查预览是否显示。前端进程显存占用需单独采样。
 
+## 使用实际窗口提交并检查过程帧
+
+在 Windows 上用 `cargo build --release --locked --features metrics` 构建，将 `$metrics` 设为该程序。沿用上面的配对输入。
+
+~~~powershell
+& $py -B -s -X utf8 scripts/compat/board_real.py --paired --window --workflow $env:BOARD_ORIGINAL --catalog $pairedInfo --exe $metrics --models "$env:COMFY_MODELS" --no-wmi
+~~~
+
+脚本启用本机服务的 latent2rgb。Rust 隐藏窗口仅接受编译时内置的[合成执行图](../scripts/compat/paired_anima.json)，与 Python 的白名单独立比较。图库和 ShowText 必须都来自本次临时安装。窗口使用正式队列提交，脚本要求从空历史到唯一一条任务，回读后忽略展示标题，逐个核对输入与连线。脚本自身不会重复提交。
+
+自动布局把成图放在右上角。为避免模型加载时间改变取景，整个推理期间保持全图可见。收到图片时保留参考像素，窗口提交前用独立串行渲染器核对可见区域的 RGB，成功提交且取得显存读数后才计入。至少两张采样预览和一张成图必须可见。另用 28 幅工作流画布测平移和缩放。
+
+2027 年 1 月 1 日三轮均收到 3 条带任务标识的采样预览和 3 条进度，显示 3 张 512×512 预览和一张 256×256 成图。窗口实际核对预览 59,643 像素、成图 14,161 像素，全部一致。成图 RGB 摘要与上文相同。前两轮前端进程分别采样 30,479 次和 22,653 次，最终 metrics 版本采样 30,910 次，本地和非本地峰值均为 0 B。服务报告 CUDA 设备，模型后端、桌面合成和采样间隙不在统计内。放大和保存另见[完整输出检查](board-finish.md)。
+
 ## 在缺少 beta57 的后端保留原有调度配置
 
 已装有同名调度器时请沿用原有版本。若 KSampler 的列表缺少 `beta57`，可以把独立目录 [better_cui_beta57](../integrations/better_cui_beta57/) 放到 ComfyUI 的 `custom_nodes` 下，重启后端并在 Better-CUI 按 R 刷新。它与四项节点兼容包分开安装，移除后重启即可恢复。无需改写工作流或将调度器改成 `beta`。

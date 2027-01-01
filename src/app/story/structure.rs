@@ -76,6 +76,9 @@ fn rename(raw: &str, actor: usize, name: &str) -> Result<String> {
     let mut next = old.clone();
     next["characters"][actor]["name"] = json!(name);
     for panel in next["panels"].as_array_mut().context("缺少分镜")? {
+        if panel["actors"] == "none" {
+            continue; // 无人物格没有角色引用，不能把哨兵当作角色名修改。
+        }
         for item in panel["actors"].as_array_mut().context("缺少出场表")? {
             if item == from {
                 *item = json!(name);

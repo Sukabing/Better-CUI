@@ -16,5 +16,16 @@
   ["clone_click", "in",   "click",   0,  0, "Alt",   "",        "clone"],
   ["clone_held",  "out",  "nudge",   0,  0, "Alt",   "Alt",     "clone"],
   ["clone_corner","in",   "nudge",   9,  9, "Alt",   "",        "clone"],
-  ["clone_edge",  "out",  "nudge", -15, -9, "Alt",   "",        "clone"]
+  ["clone_edge",  "out",  "nudge", -15, -9, "Alt",   "",        "clone"],
+  ["ctrl_out",    "out",    "in2",   0, 0, "Control",       "Control",       "select", [1, 5, 6]],
+  ["ctrl_in",     "in",     "out2",  0, 0, "Control",       "Control",       "select", [2, 5]],
+  ["ctrl_widget", "widget", "in2",   0, 0, "Control",       "Control",       "select", [1, 5, 6]],
+  ["ctrl_blank",  "out",    "blank", 0, 0, "Control",       "Control",       "select", [1]],
+  ["ctrl_up",     "out",    "in2",   0, 0, "Control",       "",              "select", [1, 5, 6]],
+  ["ctrl_click",  "in",     "click", 0, 0, "Control",       "Control",       "select", [5]],
+  ["ctrl_zoom",   "out",    "zoom",  0, 0, "Control+Shift", "Control+Shift", "zoom"],
+  ["ctrl_pause",  "out",    "zoom",  0, 0, "Control+Shift", "Control",       "zoom"],
+  ["ctrl_after",  "out",    "in2",   0, 0, "",              "AfterControl",  "append"],
+  ["ctrl_park",   "out",    "blank", 0, 0, "",              "AfterControl",  "park"],
+  ["widget_park", "widget", "blank", 0, 0, "",              "AfterControl",  "park"]
 ]
