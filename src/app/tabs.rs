@@ -69,6 +69,17 @@ struct Slot {
     id: u64,
     parked: Option<Box<Parked>>,
 }
+/// 拖放只交给 egui 一个窗口内 ID。源页在松开鼠标前被关闭时，直接取消拖放。
+struct DragTab(u64);
+
+#[derive(Clone, Copy)]
+enum CloseTabs {
+    This,
+    Left,
+    Right,
+    Others,
+}
+
 pub(super) struct Tabs {
     slots: Vec<Slot>,
     current: usize,
@@ -95,6 +106,20 @@ impl Default for Tabs {
 impl Tabs {
     pub(super) fn id(&self) -> u64 {
         self.slots[self.current].id
+    }
+    fn index(&self, id: u64) -> Option<usize> {
+        self.slots.iter().position(|s| s.id == id)
+    }
+    /// 与原版 reorderWorkflows 一致，先取出再插到目标原下标。
+    /// 前台仍由 App 持有，只移动槽位，不能切换文档或改变任务归属。
+    fn reorder(&mut self, source: u64, target: u64) {
+        let (Some(from), Some(to)) = (self.index(source), self.index(target)) else {
+            return;
+        };
+        let active = self.id();
+        let moved = self.slots.remove(from);
+        self.slots.insert(to, moved);
+        self.current = self.index(active).expect("排序保留所有标签");
     }
     pub(super) fn bind(&mut self, seq: u64) {
         self.owners.insert(seq, self.id());
@@ -341,6 +366,35 @@ impl App {
         }
         self.remove_page(i);
     }
+    /// 右键菜单以被点击的标签为锚点。和原版一样，关闭其他页先从右侧开始。
+    /// 只记录本次选中的 ID，逐页走普通关闭流程。取消、保存失败、等待后端
+    /// 保存回执都会留下当前槽位，此时立即停止，不在未来的某一帧继续关页。
+    fn close_tabs(&mut self, i: usize, scope: CloseTabs) {
+        if self.busy || i >= self.tab_count() {
+            return;
+        }
+        if matches!(scope, CloseTabs::This) {
+            self.close_page(i);
+            return;
+        }
+        let slots = &self.tabs.slots;
+        let mut targets = Vec::new();
+        if matches!(scope, CloseTabs::Right | CloseTabs::Others) {
+            targets.extend(slots[i + 1..].iter().map(|s| s.id));
+        }
+        if matches!(scope, CloseTabs::Left | CloseTabs::Others) {
+            targets.extend(slots[..i].iter().map(|s| s.id));
+        }
+        for id in targets {
+            let Some(index) = self.tabs.index(id) else {
+                break;
+            };
+            self.close_page(index);
+            if self.tabs.index(id).is_some() {
+                break;
+            }
+        }
+    }
     /// 队列按后端 ID 共享，但进度、批次、种子历史与最终预览都按提交页路由。
     /// 等待 POST、上传、遮罩及恢复期间不能换页；允许在确认排队后自由切换。
     pub(super) fn run_event(&mut self, ctx: &egui::Context, seq: u64, event: Event) {
@@ -360,7 +414,7 @@ impl App {
         }
         if owner == self.tabs.id() {
             self.deliver_run(ctx, seq, event);
-        } else if let Some(i) = self.tabs.slots.iter().position(|s| s.id == owner) {
+        } else if let Some(i) = self.tabs.index(owner) {
             // 临时交换只发生在同步分发期间，不触发 UI 焦点、文档切换或视口清理。
             let geometry = self.geometry.take();
             let mut page = self.tabs.slots[i].parked.take().expect("任务来自后台标签");
@@ -457,6 +511,7 @@ impl App {
     }
 
     fn draw_tabs(&mut self, ui: &mut Ui) {
+        let mut reorder = None;
         let mut pick = None;
         let mut close = None;
         let mut new = false;
@@ -490,6 +545,19 @@ impl App {
                 });
             }
             ui.separator();
+            // 仅在标签滚动区将纵向主导的滚轮转换为横移，保留触控板的原生
+            // 横向输入和 Ctrl/Command 缩放。菜单浮层上的滚轮仍交给浮层。
+            if ui.rect_contains_pointer(ui.available_rect_before_wrap()) {
+                ui.input_mut(|input| {
+                    let delta = input.smooth_scroll_delta();
+                    if !input.modifiers.command
+                        && !input.modifiers.ctrl
+                        && delta.y.abs() > delta.x.abs()
+                    {
+                        input.smooth_scroll_delta = vec2(delta.y, 0.);
+                    }
+                });
+            }
             egui::ScrollArea::horizontal()
                 .id_salt("workflows")
                 .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden)
@@ -531,6 +599,7 @@ impl App {
                                                 .add_enabled(
                                                     !self.busy,
                                                     Button::new(RichText::new(label).color(fg))
+                                                        .sense(egui::Sense::click_and_drag())
                                                         .frame(false)
                                                         .min_size(vec2(55., 25.)),
                                                 )
@@ -538,24 +607,59 @@ impl App {
                                             if button.clicked() {
                                                 pick = Some(i);
                                             }
-                                            if button.middle_clicked()
-                                                || ui
-                                                    .add_enabled(
-                                                        !self.busy,
-                                                        Button::new("×")
-                                                            .frame(false)
-                                                            .min_size(vec2(22., 25.)),
-                                                    )
-                                                    .on_hover_text("关闭工作流   Ctrl+W")
-                                                    .clicked()
+                                            if button.drag_started_by(egui::PointerButton::Primary)
                                             {
-                                                close = Some(i);
+                                                // 原版按住后台标签拖动时也会选中它。通过普通
+                                                // 切页路径收起旧弹窗，排序本身留到松开时。
+                                                pick = Some(i);
+                                                egui::DragAndDrop::set_payload(
+                                                    ui.ctx(),
+                                                    DragTab(id),
+                                                );
+                                            }
+                                            if !self.busy {
+                                                button.context_menu(|ui| {
+                                                    if let Some(scope) =
+                                                        tab_menu(ui, i, self.tab_count())
+                                                    {
+                                                        close = Some((i, scope));
+                                                    }
+                                                });
+                                            }
+                                            let cross = ui
+                                                .add_enabled(
+                                                    !self.busy,
+                                                    Button::new("×")
+                                                        .frame(false)
+                                                        .min_size(vec2(22., 25.)),
+                                                )
+                                                .on_hover_text("关闭工作流   Ctrl+W");
+                                            if cross.clicked()
+                                                || cross.middle_clicked()
+                                                || button.middle_clicked()
+                                            {
+                                                close = Some((i, CloseTabs::This));
                                             }
                                         });
                                     })
                                 })
                                 .inner
                                 .response;
+                            // 包含整个标签和关闭按钮，拖动时普通 hovered() 会返回 false。
+                            if !self.busy
+                                && response.container_contains_pointer()
+                                && let Some(drag) = egui::DragAndDrop::payload::<DragTab>(ui.ctx())
+                                && let Some(from) = self.tabs.index(drag.0)
+                                && from != i
+                            {
+                                let r = response.rect;
+                                let x = if from < i { r.right() } else { r.left() };
+                                ui.painter()
+                                    .vline(x, r.y_range(), egui::Stroke::new(3., BLUE));
+                                if ui.input(|input| input.pointer.primary_released()) {
+                                    reorder = Some((drag.0, id));
+                                }
+                            }
                             if active {
                                 let r = response.rect;
                                 ui.painter().line_segment(
@@ -572,10 +676,28 @@ impl App {
         });
         if new {
             self.add_document(super::empty_workflow(), None);
-        } else if let Some(i) = close {
-            self.close_page(i);
+        } else if let Some((i, scope)) = close {
+            self.close_tabs(i, scope);
+        } else if let Some((source, target)) = reorder {
+            self.tabs.reorder(source, target);
+            ui.ctx().request_repaint();
         } else if let Some(i) = pick {
             self.switch_to(i);
         }
     }
+}
+
+fn tab_menu(ui: &mut Ui, i: usize, count: usize) -> Option<CloseTabs> {
+    for (label, scope, enabled) in [
+        ("关闭标签页", CloseTabs::This, true),
+        ("关闭左侧标签页", CloseTabs::Left, i > 0),
+        ("关闭右侧标签页", CloseTabs::Right, i + 1 < count),
+        ("关闭其他标签页", CloseTabs::Others, count > 1),
+    ] {
+        if ui.add_enabled(enabled, Button::new(label)).clicked() {
+            ui.close();
+            return Some(scope);
+        }
+    }
+    None
 }

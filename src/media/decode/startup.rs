@@ -8,7 +8,7 @@ pub(in crate::media) enum Startup {
     Replay,
 }
 
-fn bounded_output(pipe: impl Read, limit: usize) -> Result<Vec<u8>> {
+pub(super) fn bounded_output(pipe: impl Read, limit: usize) -> Result<Vec<u8>> {
     let mut bytes = Vec::new();
     pipe.take(limit as u64 + 1).read_to_end(&mut bytes)?;
     ensure!(bytes.len() <= limit, "解码工具输出超过 {limit} 字节");

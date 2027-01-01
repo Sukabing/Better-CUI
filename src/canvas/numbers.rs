@@ -4,6 +4,10 @@ use super::*;
 use serde_json::json;
 use std::sync::LazyLock;
 
+mod arithmetic;
+mod input;
+pub(crate) use input::edit;
+
 /// 仅为离线且控件名称已知的核心节点保留范围与步长。来自隔离后端的
 /// /object_info 数值字段，不参与编译、补值或缺失节点判断。在线声明始终优先。
 pub(crate) static OFFLINE: LazyLock<V> = LazyLock::new(|| {
@@ -37,6 +41,28 @@ fn integer(v: &V) -> Option<i128> {
             let x = v.as_f64()?;
             (x.fract() == 0. && x.abs() < 9_007_199_254_740_992.).then_some(x as i128)
         })
+}
+
+// 算式和拖动共用声明的步长与精度。先限幅再减最小值，大整数中间结果也不会溢出。
+fn snap_int(raw: i128, min: i128, max: i128, step: i128) -> i128 {
+    let shifted = raw.clamp(min, max) - min;
+    (min + ((shifted + step / 2) / step) * step).clamp(min, max)
+}
+
+fn half_up(x: f64) -> f64 {
+    x.floor() + if x - x.floor() >= 0.5 { 1. } else { 0. }
+}
+
+fn snap_float(raw: f64, min: f64, max: f64, round: f64, digits: usize) -> Option<f64> {
+    let mut next = raw.clamp(min, max);
+    if round > 0. {
+        let rounded = half_up(next / round) * round;
+        next = format!("{rounded:.digits$}")
+            .parse::<f64>()
+            .ok()?
+            .clamp(min, max);
+    }
+    next.is_finite().then_some(next)
 }
 
 impl Rule {
@@ -117,9 +143,7 @@ impl Rule {
                 max,
                 step,
             } => {
-                let x = (value + i128::from(pixels) * step).clamp(min, max);
-                let shifted = x - min;
-                let next = (min + ((shifted + step / 2) / step) * step).clamp(min, max);
+                let next = snap_int(value + i128::from(pixels) * step, min, max, step);
                 if next == value {
                     return None;
                 }
@@ -137,22 +161,8 @@ impl Rule {
                 round,
                 digits,
             } => {
-                let mut next = (value + f64::from(pixels) * step).clamp(min, max);
-                if round > 0. {
-                    let scaled = next / round;
-                    let rounded = (scaled.floor()
-                        + if scaled - scaled.floor() >= 0.5 {
-                            1.
-                        } else {
-                            0.
-                        })
-                        * round;
-                    next = format!("{rounded:.digits$}")
-                        .parse::<f64>()
-                        .ok()?
-                        .clamp(min, max);
-                }
-                (next.is_finite() && next != value).then(|| json!(next))
+                let next = snap_float(value + f64::from(pixels) * step, min, max, round, digits)?;
+                (next != value).then(|| json!(next))
             }
         }
     }
@@ -199,8 +209,6 @@ pub(crate) fn rules(
                     return None;
                 }
                 binding.spec
-            } else if meta.is_null() {
-                &OFFLINE[text(&n["type"])][k]
             } else {
                 specs.get(j, k)
             };

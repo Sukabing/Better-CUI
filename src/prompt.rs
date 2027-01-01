@@ -1004,6 +1004,14 @@ impl<'a> Compiler<'a> {
                     .map_err(|e| anyhow::anyhow!("#{id} 图库 · {e}"))?;
             }
         }
+        // 兼容拼接节点不支持删源和跳过校验。先处理完接线再检查最终值，
+        // 避免等上游视频全部推理结束后才因一个已知的不兼容选项失败。
+        if class == crate::h3::MANIFEST && m["category"] == "Better-CUI/compat" {
+            ensure!(
+                input["delete_sources"] == false && input["skip_signature_check"] == false,
+                "#{id} 兼容拼接要求关闭删源和跳过校验，请核对参数或创建兼容副本"
+            );
+        }
         if class == crate::tag_combiner::CLASS {
             crate::tag_combiner::adapt(&mut input, m)
                 .with_context(|| format!("#{id} 标签合并输入不兼容"))?;

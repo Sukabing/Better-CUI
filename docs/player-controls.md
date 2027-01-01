@@ -4,6 +4,14 @@
 
 新预览沿用 Better-CUI 的自动播放策略，初始为静音、音量 10、原速和循环播放。手动静音保留当前音量，改到正音量会解除静音。调到零时保留静音标志，显式开启声音后也需要正音量才能听见。设置只作用于当前播放器，关闭预览后释放音频设备，不修改系统音量或原文件。
 
+## 批量预览
+
+在结果查看器或[任务输出查看器](job-gallery.md)中，按 **Home** 直达当前批次第一项，按 **End** 直达最后一项。**←** 和 **→** 循环切换相邻文件。点击上方「上一项」「下一项」有同样的翻页效果。长批次的缩略图栏会跟随键盘选中项滚动。
+
+这些键切换文件，逐帧定位仍用逗号和句号。已经在首项时按 Home、在末项时按 End，或只有一个文件时按方向键，当前缩放和播放位置保持不变。弹出菜单打开时或按住修饰键时，查看器不接管这些键。
+
+对照本机 ComfyUI 前端 1.58.5 源码映射中的 `VideoPreview.vue` 和 `ImagePreview.vue`，单项预览使用首尾直达和左右循环。Better-CUI 的音频及混合任务输出沿用同一组按键。
+
 ## 实现与边界
 
 - `src/media.rs` 按源时间定位、查帧和显示进度。启用声音时，设备实际接收的帧数除以采样率，乘以速度，再加上本次播放起点。静音或音轨提早结束时采用同一倍率的单调时钟。等待首帧期间不计时。变速从当前位置重建音频流，保留已解码的视频画面。暂停、跳转和跨轮循环均释放旧音频队列。
@@ -16,6 +24,7 @@
 
 ```powershell
 cargo test --release --features metrics --offline --locked media:: -- --test-threads=1
+cargo test --release --offline --locked viewer_batch_home_end_wrap_and_keep_view
 & target/test-venv/Scripts/python.exe -B scripts/compat/player_playback.py
 ```
 

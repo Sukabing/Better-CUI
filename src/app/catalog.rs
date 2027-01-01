@@ -44,6 +44,7 @@ impl App {
         self.inline = None;
         self.api_dialog = None;
         self.preview_choices = None;
+        self.recovery = None;
         self.branch_check = None;
         self.path_check = None;
         self.upgrade_rules = None;

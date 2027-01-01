@@ -51,6 +51,7 @@ mod library;
 mod link_tests;
 #[cfg(test)]
 mod mixed_selection_tests;
+mod mux;
 #[cfg(test)]
 mod number_tests;
 #[cfg(test)]
@@ -66,6 +67,7 @@ mod picker;
 mod primitive_tests;
 #[cfg(test)]
 mod proxy_tests;
+pub(crate) mod recovery;
 mod relink_probe;
 pub(crate) mod reuse;
 mod reuse_probe;
@@ -167,6 +169,8 @@ pub struct App {
     reconnect: Option<String>,
     api_dialog: Option<api_export::Dialog>,
     preview_choices: Option<outputs::Dialog>,
+    mux: Option<mux::Dialog>,
+    recovery: Option<recovery::Dialog>,
     branch_check: Option<branch_check::Dialog>,
     path_check: Option<path_check::Dialog>,
     board_probe: Option<usize>,
@@ -233,6 +237,8 @@ impl App {
             reconnect: None,
             api_dialog: None,
             preview_choices: None,
+            mux: None,
+            recovery: None,
             branch_check: None,
             path_check: None,
             board_probe: None,
@@ -303,6 +309,7 @@ impl App {
         self.canvas.wires = None;
         self.api_dialog = None;
         self.preview_choices = None;
+        self.recovery = None;
         self.branch_check = None;
         self.path_check = None;
         // 搜索持有节点与分线下标，编辑图后必须重新定位源头。
@@ -1104,6 +1111,7 @@ impl App {
                 }
             }
             Event::Catalog(c) => {
+                self.recovery = None;
                 self.branch_check = None;
                 self.path_check = None;
                 self.api_dialog = None;
@@ -1236,6 +1244,7 @@ impl App {
     pub(crate) fn working(&self) -> bool {
         self.busy
             || !self.runs.is_empty()
+            || self.mux.as_ref().is_some_and(mux::Dialog::busy)
             || self.jobs.history_writing()
             || self.node_library.writing()
             || self.blueprint_writing()
@@ -2346,6 +2355,8 @@ impl App {
             && self.board_dialog.is_none()
             && self.api_dialog.is_none()
             && self.preview_choices.is_none()
+            && self.mux.is_none()
+            && self.recovery.is_none()
             && self.branch_check.is_none()
             && self.path_check.is_none()
             && self.mask.is_none()
@@ -2415,6 +2426,8 @@ impl App {
             || self.board_dialog.is_some()
             || self.api_dialog.is_some()
             || self.preview_choices.is_some()
+            || self.mux.is_some()
+            || self.recovery.is_some()
             || self.branch_check.is_some()
             || self.path_check.is_some()
             || self.canvas.note_link.is_some()
@@ -2714,6 +2727,7 @@ impl App {
         self.models.open = true;
         self.model_probe = probe;
         if snapshot {
+            self.recovery = None;
             self.branch_check = None;
             self.path_check = None;
             self.sections.invalidate();
@@ -2966,6 +2980,12 @@ impl App {
                     if let Err(e)=self.check_model_paths(false){self.status=e.to_string();}
                     ui.close();
                 }
+                if ui.add_enabled(self.catalog.is_object() && !self.working(),Button::new("创建兼容副本…"))
+                    .on_disabled_hover_text("请先打开节点目录并等待当前操作结束")
+                    .on_hover_text("核对控件、选图或文本预览，只创建未保存的新标签").clicked(){
+                    self.offer_recovery();
+                    ui.close();
+                }
                 // 窄窗口没有独立的分支菜单，文件菜单仍提供相同的只读检查入口。
                 self.branch_check_button(ui);
                 if ui.add_enabled(!self.working() && self.reconnect.is_none(),Button::new("升级旧节点…")).clicked(){
@@ -3002,6 +3022,12 @@ impl App {
                         if let Err(e)=self.open_png_prompt(&path){self.status=format!("{e:#}");}
                         ui.close();
                     }
+                }
+                if ui.add_enabled(!self.working() && !crate::media::internal_only(),Button::new("合并视频与音轨…"))
+                    .on_disabled_hover_text("请等待当前操作完成，并允许使用外部 FFmpeg")
+                    .clicked(){
+                    self.mux = Some(Default::default());
+                    ui.close();
                 }
                 if ui.add_enabled(!self.busy,Button::new("打开本地图片或音视频…")).clicked() {
                     if let Some(path) = rfd::FileDialog::new()
@@ -4592,6 +4618,8 @@ impl App {
             }
         }
         self.api_window(&ctx);
+        self.mux_window(&ctx);
+        self.recovery_window(&ctx);
         self.branch_window(&ctx);
         self.timing_window(&ctx);
         self.path_window(&ctx);
@@ -4788,21 +4816,7 @@ fn edit_widget(ui: &mut Ui, k: &str, v: &mut V, spec: &V) {
         if let (Some(min), Some(max)) = (spec[1].get("min"), spec[1].get("max")) {
             ui.weak(format!("{}   {} … {}", text(&spec[0]), key(min), key(max)));
         }
-        let id = ui.scope_id().with("numeric");
-        let mut s = ui
-            .data_mut(|data| data.get_temp::<String>(id))
-            .unwrap_or_else(|| v.to_string());
-        // 与临时字符串用同一作用域，分组折叠和行数变化时不依赖自动分配的 ID。
-        let r = ui.add(egui::TextEdit::singleline(&mut s).id(id.with("edit")));
-        if r.changed() {
-            if let Ok(value) = serde_json::from_str::<serde_json::Number>(&s) {
-                *v = V::Number(value);
-            }
-            ui.data_mut(|data| data.insert_temp(id, s));
-        }
-        if r.lost_focus() {
-            ui.data_mut(|data| data.remove::<String>(id));
-        }
+        crate::canvas::numbers::edit(ui, v, spec);
     } else {
         ui.label(v.to_string());
     }

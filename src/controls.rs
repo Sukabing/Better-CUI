@@ -47,6 +47,7 @@ pub(crate) fn local<'a>(n: &V, keys: &[String], values: &'a V, name: &str) -> Op
 /// 属性、画布弹窗和拖动必须使用同一顺序，否则可能把步长用到相邻控件。
 pub(crate) struct Specs<'a> {
     meta: &'a V,
+    offline_numbers: Option<&'static V>,
     extra: Vec<(String, V)>,
     layout: Vec<(String, &'a V)>,
 }
@@ -55,6 +56,11 @@ impl<'a> Specs<'a> {
     pub fn read(node: &V, meta: &'a V) -> Self {
         Self {
             meta,
+            // 没有目录时，弹窗、属性面板和拖动必须沿用相同的内置数值范围。
+            // 已安装插件即便缺少某个字段，也不能从其他版本补造声明。
+            offline_numbers: meta
+                .is_null()
+                .then(|| &crate::canvas::numbers::OFFLINE[text(&node["type"])]),
             extra: crate::vhs::extra_specs(node, meta),
             layout: if crate::dynamic::enabled(meta) {
                 crate::dynamic::layout(node, meta)
@@ -67,6 +73,9 @@ impl<'a> Specs<'a> {
     pub fn get(&self, index: usize, name: &str) -> &V {
         if let Some((_, s)) = self.layout.get(index) {
             return s;
+        }
+        if let Some(numbers) = self.offline_numbers {
+            return &numbers[name];
         }
         self.extra
             .iter()

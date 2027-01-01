@@ -65,7 +65,7 @@ def browser_check(account, mode):
         return result
 
 
-def check(root, exercise=None, *, mmaudio=False):
+def check(root, exercise=None, *, mmaudio=False, compat=False):
     account = "shelf_" + uuid4().hex
     profiles = {account:"镜头组",account+"_ref":"原版对照", account+"_b":"原画组","default":"默认组"}
     user = root / 'user'
@@ -87,6 +87,15 @@ def check(root, exercise=None, *, mmaudio=False):
     plugins = root/'stage/custom_nodes'
     plugins.mkdir(parents=True)
     extra = []
+    if compat:
+        # 只复制仓库中的四个文件；不扫描或加载用户已有的 custom_nodes。
+        if mmaudio:
+            raise ValueError("兼容包检查不能加载静态测试声明")
+        module = "better_cui_compat"
+        (plugins/module).mkdir()
+        for name in ("__init__.py", "h3.py", "mmaudio.py", "story.py"):
+            (plugins/module/name).write_bytes((ROOT/"integrations"/module/name).read_bytes())
+        extra = ["--whitelist-custom-nodes", module]
     if mmaudio:
         # 仅准入 stage_mmaudio 生成的四份静态声明。先校验再写入全新的测试目录，
         # 避免复制已安装的推理代码、缓存字节码或用户扩展。

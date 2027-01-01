@@ -1,0 +1,91 @@
+{
+  "PrimitiveStringMultiline": {
+    "input": {
+      "required": {
+        "value": [
+          "STRING",
+          {
+            "default": "",
+            "multiline": true
+          }
+        ]
+      }
+    },
+    "output": [
+      "STRING"
+    ],
+    "output_name": [
+      "STRING"
+    ],
+    "output_node": false,
+    "name": "PrimitiveStringMultiline",
+    "display_name": "PrimitiveStringMultiline",
+    "category": "test",
+    "output_is_list": [
+      false
+    ]
+  },
+  "CR Text Input Switch": {
+    "input": {
+      "required": {
+        "Input": [
+          "INT",
+          {
+            "default": 1,
+            "min": 1,
+            "max": 2
+          }
+        ]
+      },
+      "optional": {
+        "text1": [
+          "STRING",
+          {
+            "forceInput": true
+          }
+        ],
+        "text2": [
+          "STRING",
+          {
+            "forceInput": true
+          }
+        ]
+      }
+    },
+    "output": [
+      "STRING",
+      "STRING"
+    ],
+    "output_name": [
+      "STRING",
+      "show_help"
+    ],
+    "output_node": false,
+    "name": "CR Text Input Switch",
+    "display_name": "CR Text Input Switch",
+    "category": "test",
+    "output_is_list": [
+      false,
+      false
+    ]
+  },
+  "PreviewAny": {
+    "input": {
+      "required": {
+        "source": [
+          "*",
+          {
+            "forceInput": true
+          }
+        ]
+      }
+    },
+    "output": [],
+    "output_name": [],
+    "output_node": true,
+    "name": "PreviewAny",
+    "display_name": "PreviewAny",
+    "category": "test",
+    "output_is_list": []
+  }
+}

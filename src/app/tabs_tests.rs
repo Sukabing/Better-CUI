@@ -159,6 +159,162 @@ fn tabs_shortcuts_and_pointer() -> Result<()> {
     Ok(())
 }
 
+/// 用实际绘制文字定位标签和菜单项。避免绑定到某个字体宽度，也能发现
+/// 溢出滚动后命中区域与画面错位、弹出菜单被下一帧意外关闭等问题。
+fn tab_label(ctx: &Context, app: &mut App, label: &str) -> Pos2 {
+    let mut frame = ctx.run_ui(
+        egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(Pos2::ZERO, vec2(1440., 900.))),
+            ..Default::default()
+        },
+        |ui| app.ui(ui),
+    );
+    frame.textures_delta.clear();
+    frame
+        .shapes
+        .iter()
+        .find_map(|shape| {
+            if let egui::Shape::Text(text) = &shape.shape
+                && text.galley.text() == label
+            {
+                let p = text.pos + text.galley.size() * 0.5;
+                return shape.clip_rect.contains(p).then_some(p);
+            }
+            None
+        })
+        .unwrap_or_else(|| panic!("未找到可见控件 {label}"))
+}
+
+fn tab_click(ctx: &Context, app: &mut App, pos: Pos2, button: egui::PointerButton) {
+    for pressed in [true, false] {
+        super::tests::tick(
+            ctx,
+            app,
+            vec![
+                egui::Event::PointerMoved(pos),
+                egui::Event::PointerButton {
+                    pos,
+                    button,
+                    pressed,
+                    modifiers: Modifiers::NONE,
+                },
+            ],
+        );
+    }
+    super::tests::tick(ctx, app, vec![]);
+}
+
+#[test]
+fn tabs_drag_keeps_background_run_and_active_history() -> Result<()> {
+    let ctx = Context::default();
+    let mut app = setup()?;
+    app.serial = 1;
+    app.runs.insert(1, "test".into());
+    app.tabs.bind(1);
+    app.open(None)?;
+    app.open(None)?;
+    app.checkpoint();
+    app.edit()["extra"]["test"] = json!(42);
+    let active = app.doc.clone();
+    super::tests::tick(&ctx, &mut app, vec![]);
+
+    // 把执行中的后台页拖到最后。原版也会选中被拖动的页，修改和撤销栈仍留在旧页。
+    let first = tab_label(&ctx, &mut app, "●  工作流 1");
+    let third = tab_label(&ctx, &mut app, "工作流 3 *");
+    super::tests::gesture(&ctx, &mut app, first, third);
+    assert_eq!(app.tabs.id(), 1);
+    app.activate(1)?;
+    assert_eq!(app.tabs.id(), 3);
+    assert!(app.doc == active && app.undo.len() == 1);
+    app.run_event(&ctx, 1, Event::Text("6".into(), "结果".into()));
+    assert!(app.gallery.text.is_empty());
+    app.activate(2)?;
+    assert_eq!(app.tabs.id(), 1);
+    assert_eq!(app.gallery.text["6"], "结果");
+    app.run_event(&ctx, 1, Event::Finished("完成".into()));
+
+    // 再将当前页向左拖过两个标签。按下到释放之间不能通过切换页面来实现排序。
+    let last = tab_label(&ctx, &mut app, "工作流 1");
+    let first = tab_label(&ctx, &mut app, "工作流 2");
+    super::tests::gesture(&ctx, &mut app, last, first);
+    assert_eq!(app.tabs.id(), 1);
+    app.activate(0)?;
+    assert_eq!(app.tabs.id(), 1);
+    app.activate(2)?;
+    assert_eq!(app.tabs.id(), 3);
+    app.history(false);
+    assert_eq!(app.doc, app.saved);
+    Ok(())
+}
+
+#[test]
+fn tabs_menu_closes_relative_to_clicked_tab() -> Result<()> {
+    for (action, expected) in [
+        ("关闭标签页", vec![1, 3]),
+        ("关闭左侧标签页", vec![2, 3]),
+        ("关闭右侧标签页", vec![1, 2]),
+        ("关闭其他标签页", vec![2]),
+    ] {
+        let ctx = Context::default();
+        let mut app = setup()?;
+        app.open(None)?;
+        app.open(None)?;
+        super::tests::tick(&ctx, &mut app, vec![]);
+        let anchor = tab_label(&ctx, &mut app, "工作流 2");
+        tab_click(&ctx, &mut app, anchor, egui::PointerButton::Secondary);
+        assert_eq!(app.tabs.id(), 3);
+        let item = tab_label(&ctx, &mut app, action);
+        tab_click(&ctx, &mut app, item, egui::PointerButton::Primary);
+        assert_eq!(app.tab_count(), expected.len(), "{action}");
+        for (i, id) in expected.into_iter().enumerate() {
+            app.activate(i)?;
+            assert_eq!(app.tabs.id(), id, "{action}");
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn tabs_wheel_scrolls_strip_without_zooming_canvas() -> Result<()> {
+    let ctx = Context::default();
+    let mut app = setup()?;
+    for _ in 0..24 {
+        app.open(None)?;
+    }
+    app.activate(0)?;
+    for _ in 0..4 {
+        super::tests::tick(&ctx, &mut app, vec![]);
+    }
+    let before = tab_label(&ctx, &mut app, "工作流 6");
+    let zoom = app.canvas.zoom;
+    super::tests::tick(
+        &ctx,
+        &mut app,
+        vec![
+            egui::Event::PointerMoved(before),
+            egui::Event::MouseWheel {
+                unit: egui::MouseWheelUnit::Line,
+                delta: vec2(0., -2.),
+                phase: egui::TouchPhase::Move,
+                source: egui::MouseWheelSource::Unknown,
+                modifiers: Modifiers::NONE,
+            },
+        ],
+    );
+    for _ in 0..20 {
+        super::tests::tick(&ctx, &mut app, vec![]);
+    }
+    let after = tab_label(&ctx, &mut app, "工作流 6");
+    assert!(after.x < before.x - 1.);
+    assert_eq!(app.tabs.id(), 1);
+    assert_eq!(app.canvas.zoom, zoom);
+    tab_click(&ctx, &mut app, after, egui::PointerButton::Middle);
+    assert_eq!(app.tab_count(), 24);
+    app.activate(5)?;
+    assert_eq!(app.tabs.id(), 7);
+    Ok(())
+}
+
 #[test]
 fn tabs_load_errors_leave_unsaved_graph_intact() -> Result<()> {
     let mut app = setup()?;

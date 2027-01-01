@@ -93,44 +93,54 @@ pub(super) fn wired(node: &V) -> bool {
     })
 }
 
+/// 属性面板和兼容副本共用完全相同的时段修复。调用方决定是否写入当前标签。
+pub(super) fn repaired(
+    source: &V,
+    catalog: &V,
+    idx: usize,
+    choice: Choice,
+) -> Result<(V, Option<String>)> {
+    let original = &source["nodes"][idx];
+    let mut fixed = loop_video::repair(original).context("请重新检查当前时间线")?;
+    let mut graph = source.clone();
+    let mut backup = None;
+    if let Some(old) = old_draft(original) {
+        let (title, other) = match choice {
+            Choice::Old => {
+                ensure!(!wired(original), "已接线的时间线不能替换");
+                fixed["widgets_values"][1] = json!(old);
+                ("原时间线", text(&original["widgets_values"][1]))
+            }
+            Choice::Current => ("原帧率栏旧稿", old),
+        };
+        if !other.is_empty() {
+            let bounds = crate::canvas::bounds(original);
+            let mut note = crate::notes::create("Note", [bounds.right() + 80., bounds.top() + 30.]);
+            note["title"] = json!(format!(
+                "音频 #{link} · {title}",
+                link = key(&original["id"])
+            ));
+            note["size"] = json!([390, 260]);
+            note["widgets_values"][0] = json!(other);
+            note["widgets_values_named"]["text"] = json!(other);
+            partial::avoid_overlap(&graph, &mut note)?;
+            let slot = insert(&mut graph, note)?;
+            backup = Some(key(&graph["nodes"][slot]["id"]));
+        }
+    } else {
+        ensure!(choice == Choice::Current, "没有可恢复的旧稿");
+    }
+    let meta = crate::controls::editor_meta(original, catalog);
+    prompt::sync_named(&mut fixed, meta);
+    graph["nodes"][idx] = fixed;
+    Ok((graph, backup))
+}
+
 impl App {
     /// 先在副本中申请新 ID、避让已有节点并同步两份参数表。任何一步失败时
     /// 原文档和重做历史都不动。便签是前端虚拟节点，不进入 API prompt。
     pub(super) fn recover_timeline(&mut self, idx: usize, choice: Choice) -> Result<()> {
-        let original = &self.g()["nodes"][idx];
-        let mut fixed = loop_video::repair(original).context("请重新检查当前时间线")?;
-        let mut graph = self.g().clone();
-        let mut backup = None;
-        if let Some(old) = old_draft(original) {
-            let (title, other) = match choice {
-                Choice::Old => {
-                    ensure!(!wired(original), "已接线的时间线不能替换");
-                    fixed["widgets_values"][1] = json!(old);
-                    ("原时间线", text(&original["widgets_values"][1]))
-                }
-                Choice::Current => ("原帧率栏旧稿", old),
-            };
-            if !other.is_empty() {
-                let bounds = crate::canvas::bounds(original);
-                let mut note =
-                    crate::notes::create("Note", [bounds.right() + 80., bounds.top() + 30.]);
-                note["title"] = json!(format!(
-                    "音频 #{link} · {title}",
-                    link = key(&original["id"])
-                ));
-                note["size"] = json!([390, 260]);
-                note["widgets_values"][0] = json!(other);
-                note["widgets_values_named"]["text"] = json!(other);
-                partial::avoid_overlap(&graph, &mut note)?;
-                let slot = insert(&mut graph, note)?;
-                backup = Some(key(&graph["nodes"][slot]["id"]));
-            }
-        } else {
-            ensure!(choice == Choice::Current, "没有可恢复的旧稿");
-        }
-        let meta = crate::controls::editor_meta(original, &self.catalog);
-        prompt::sync_named(&mut fixed, meta);
-        graph["nodes"][idx] = fixed;
+        let (graph, backup) = repaired(self.g(), &self.catalog, idx, choice)?;
         self.checkpoint();
         *self.edit() = graph;
         crate::switches::after_edit(&mut self.doc, self.sub);

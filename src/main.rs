@@ -90,6 +90,66 @@ fn valid_server(base: &str) -> bool {
 fn main() -> Result<()> {
     backend::transport::configure()?;
     let mut args = std::env::args().skip(1).peekable();
+    // 路径按位置传给 FFmpeg，不解释为命令行参数。默认要求时长匹配。
+    if args.peek().is_some_and(|s| s == "--mux") {
+        args.next();
+        let video = PathBuf::from(args.next().context("缺少视频")?);
+        let audio = PathBuf::from(args.next().context("缺少音轨")?);
+        let out = PathBuf::from(args.next().context("请指定新的 MP4 文件")?);
+        let mut options = media::mux::Options::default();
+        let mut measure = false;
+        for flag in args {
+            match flag.as_str() {
+                "--keep-original-audio" => options.keep_original = true,
+                "--fit-audio" => options.fit_audio = true,
+                "--measure" => measure = true,
+                _ => anyhow::bail!("混流参数无效"),
+            }
+        }
+        media::mux::write(&video, &audio, &out, options, measure)?;
+        println!("mux video=copy audio=aac submitted=0");
+        return Ok(());
+    }
+    // 独立离线入口不接受 --server 或运行指令。输出只允许创建新文件，
+    // 旧版图库的历史值和音频备份会随副本一起分享。
+    if args.peek().is_some_and(|s| s == "--compat-copy") {
+        args.next();
+        let path = PathBuf::from(args.next().context("缺少原始工作流")?);
+        ensure!(
+            args.next().as_deref() == Some("--catalog"),
+            "请用 --catalog 指定本地节点目录"
+        );
+        let catalog = compat::read_catalog(Path::new(&args.next().context("缺少节点目录")?))?;
+        let doc = graph::load(&path)?;
+        let action = args.next();
+        if action.as_deref() == Some("--write-copy") {
+            let out = PathBuf::from(args.next().context("请指定新的 JSON 路径")?);
+            ensure!(args.next().is_none(), "兼容副本不接受其它操作");
+            let plan = app::recovery::prepare(&doc, &catalog)?;
+            graph::write_new_json(&out, &plan.doc)?;
+            println!("compat_copy created=1 submitted=0");
+            return Ok(());
+        }
+        let mut app = app::App::new(doc, Some(path), String::new());
+        app.use_snapshot(catalog)?;
+        app.offer_recovery();
+        let mut cpu = native::Cpu::new();
+        if let Some(action) = action {
+            ensure!(action == "--render", "仅支持 --render 或 --write-copy");
+            let out = PathBuf::from(args.next().context("请指定新的 PNG 路径")?);
+            ensure!(
+                !out.exists()
+                    && out
+                        .extension()
+                        .is_some_and(|v| v.eq_ignore_ascii_case("png"))
+                    && args.next().is_none(),
+                "请指定新的 PNG 路径"
+            );
+            cpu.snapshot(&mut app, Some(&out))?;
+            return Ok(());
+        }
+        return native::run(cpu, app, false);
+    }
     if matches!(
         args.peek().map(String::as_str),
         Some("--preview-probe-hidden" | "--preview-probe-visible")
@@ -734,7 +794,7 @@ fn main() -> Result<()> {
             "--audit" => audit = Some(PathBuf::from(args.next().context("缺少目录")?)),
             "-h" | "--help" => {
                 println!(
-                    "Better-CUI [api.json|image.png|image.webp|video.mp4|video.mov|video.m4v|video.webm|video.mkv] --import-api new-workflow.json [--catalog object_info.json | --server URL]\nBetter-CUI workflow.json (--api-preview | --prompt-preview) [--render out.png | --probe --hidden]\nBetter-CUI workflow.json --director [--preview clip.mp4 ... [--detect-shots]] [--render out.png | --probe --hidden]\nBetter-CUI --video-trim-probe|--video-crop-probe [--render out.png | --hidden]\nBetter-CUI --box-source-probe [--render out.png | --hidden]\nBetter-CUI --board-search-probe [--render out.png | --hidden]\nBetter-CUI --board-conversion-probe [--render out.png | --hidden]\nBetter-CUI --branch-probe [--render out.png]\nBetter-CUI --inference-probe cpu|cuda|cuda-subgraph|cuda-nested|checkpoint|checkpoint-subgraph|checkpoint-1024 [--reuse-input]\nBetter-CUI --stacked-probe-hidden\nBetter-CUI --legacy-route-probe-hidden\nBetter-CUI --pinch-probe-hidden\nBetter-CUI --hand-probe-hidden\nBetter-CUI --resize-probe [--hidden]\nBetter-CUI --layout-probe-hidden\nBetter-CUI --fanout-probe\nBetter-CUI --unpack-probe\nBetter-CUI --instance-probe-hidden\nBetter-CUI --failure-probe-hidden\nBetter-CUI --lora-list-probe-hidden\nBetter-CUI --trigger-probe-hidden\nBetter-CUI --clipboard-probe [--hidden]\nBetter-CUI --floating-probe [--hidden]\nBetter-CUI --reroute-probe [--hidden]\nBetter-CUI --relink-probe\nBetter-CUI --history-remove-probe (--render out.png | --hidden)\nBetter-CUI --job-output ID --server URL [--render out.png | --probe-hidden]\nBetter-CUI --batch-grid-probe [--render out.png]\nBetter-CUI --node-library-probe object_info.json [--folders|--blueprints] [--render out.png]\nBetter-CUI --picker-probe object_info.json [--image-filter] [--hidden]\nBetter-CUI --preview-probe-hidden|--preview-probe-visible (Windows metrics)\nBetter-CUI --embedded-probe-hidden media object_info.json [--allow-software-decoder|--execution]\nBetter-CUI --video-probe-hidden clip.mp4 [--full]\nBetter-CUI --probe-dir DIR [--hidden] [--scene FILE_NUMBER root|INDEX [--inspect ID]] [--no-minimap]\nBetter-CUI [workflow.json|image.png|image.webp|video.mp4|video.mov|video.m4v|video.webm|video.mkv] [--server http://127.0.0.1:8188 | --catalog object_info.json] [--render out.png] [--subgraph INDEX [--ports]] [--inspect ID [--storyboard|--audio-timing|--audio-copy|--boxes]] [--tab workflow.json ...] [--preview image.png|clip.mp4|audio.flac [--preview-at ID]] [--mask image.png|--mask-demo] [--smoke|--batch-smoke|--video-smoke|--compare-smoke|--save-smoke|--assist-smoke|--tags-smoke|--board-smoke|--rife-smoke|--loop-smoke|--files-smoke|--color-smoke] [--minimap|--no-minimap] [--viewer [--actual-size]] [--director] [--jobs] [--models | --workflows [--workflow-user ID]] [--probe --hidden] [--missing|--upgrades|--preview-ports|--check-models|--check-branches|--api-preview] [--probe|--queue-probe|--text-probe] [--link-mode spline|linear|straight|hidden] [--stress N [--crossings|--long-crossings] [--stress-json out.json|--hidden]] [--audit DIR] [--check] [--export-api out.json] [--only-output ID ...]"
+                    "Better-CUI [api.json|image.png|image.webp|video.mp4|video.mov|video.m4v|video.webm|video.mkv] --import-api new-workflow.json [--catalog object_info.json | --server URL]\nBetter-CUI workflow.json (--api-preview | --prompt-preview) [--render out.png | --probe --hidden]\nBetter-CUI workflow.json --director [--preview clip.mp4 ... [--detect-shots]] [--render out.png | --probe --hidden]\nBetter-CUI --video-trim-probe|--video-crop-probe [--render out.png | --hidden]\nBetter-CUI --box-source-probe [--render out.png | --hidden]\nBetter-CUI --board-search-probe [--render out.png | --hidden]\nBetter-CUI --board-conversion-probe [--render out.png | --hidden]\nBetter-CUI --branch-probe [--render out.png]\nBetter-CUI --inference-probe cpu|cuda|cuda-subgraph|cuda-nested|checkpoint|checkpoint-subgraph|checkpoint-1024 [--reuse-input]\nBetter-CUI --stacked-probe-hidden\nBetter-CUI --legacy-route-probe-hidden\nBetter-CUI --pinch-probe-hidden\nBetter-CUI --hand-probe-hidden\nBetter-CUI --resize-probe [--hidden]\nBetter-CUI --layout-probe-hidden\nBetter-CUI --fanout-probe\nBetter-CUI --unpack-probe\nBetter-CUI --instance-probe-hidden\nBetter-CUI --failure-probe-hidden\nBetter-CUI --lora-list-probe-hidden\nBetter-CUI --trigger-probe-hidden\nBetter-CUI --clipboard-probe [--hidden]\nBetter-CUI --floating-probe [--hidden]\nBetter-CUI --reroute-probe [--hidden]\nBetter-CUI --relink-probe\nBetter-CUI --mux video.mp4 audio.wav new.mp4 [--keep-original-audio] [--fit-audio] [--measure]\nBetter-CUI --compat-copy workflow.json --catalog object_info.json [--render out.png | --write-copy new.json]\nBetter-CUI --history-remove-probe (--render out.png | --hidden)\nBetter-CUI --job-output ID --server URL [--render out.png | --probe-hidden]\nBetter-CUI --batch-grid-probe [--render out.png]\nBetter-CUI --node-library-probe object_info.json [--folders|--blueprints] [--render out.png]\nBetter-CUI --picker-probe object_info.json [--image-filter] [--hidden]\nBetter-CUI --preview-probe-hidden|--preview-probe-visible (Windows metrics)\nBetter-CUI --embedded-probe-hidden media object_info.json [--allow-software-decoder|--execution]\nBetter-CUI --video-probe-hidden clip.mp4 [--full]\nBetter-CUI --probe-dir DIR [--hidden] [--scene FILE_NUMBER root|INDEX [--inspect ID]] [--no-minimap]\nBetter-CUI [workflow.json|image.png|image.webp|video.mp4|video.mov|video.m4v|video.webm|video.mkv] [--server http://127.0.0.1:8188 | --catalog object_info.json] [--render out.png] [--subgraph INDEX [--ports]] [--inspect ID [--storyboard|--audio-timing|--audio-copy|--boxes]] [--tab workflow.json ...] [--preview image.png|clip.mp4|audio.flac [--preview-at ID]] [--mask image.png|--mask-demo] [--smoke|--batch-smoke|--video-smoke|--compare-smoke|--save-smoke|--assist-smoke|--tags-smoke|--board-smoke|--rife-smoke|--loop-smoke|--files-smoke|--color-smoke] [--minimap|--no-minimap] [--viewer [--actual-size]] [--director] [--jobs] [--models | --workflows [--workflow-user ID]] [--probe --hidden] [--missing|--upgrades|--preview-ports|--check-models|--check-branches|--api-preview] [--probe|--queue-probe|--text-probe] [--link-mode spline|linear|straight|hidden] [--stress N [--crossings|--long-crossings] [--stress-json out.json|--hidden]] [--audit DIR] [--check] [--export-api out.json] [--only-output ID ...]"
                 );
                 return Ok(());
             }
@@ -1690,6 +1750,7 @@ fn audit_dir(cpu: &mut native::Cpu, dir: &Path, info: Option<&serde_json::Value>
     let mut port_audit = subgraph::ports::Audit::default();
     let mut model_audit = models::Audit::default();
     let mut branches = BranchAudit::default();
+    let mut copies = 0usize;
     let (mut repaired, mut ports) = (0, 0);
     let (mut migrated, mut points) = (0, 0);
     let (mut instances, mut expanded, mut repacked) = (0, 0, 0);
@@ -1709,6 +1770,11 @@ fn audit_dir(cpu: &mut native::Cpu, dir: &Path, info: Option<&serde_json::Value>
             // 只打印聚合数。即使同时存在多个问题，每个文件也只进一个桶。
             let compiled = prompt::compile(&doc, info).map(drop);
             branches.check(&doc, info, compiled.is_ok());
+            // 只计入整图未通过、但经用户确认可生成完整副本的一项。
+            // 保持原图的统计与错误归类，且不保存或提交派生文档。
+            if compiled.is_err() && app::recovery::prepare(&doc, info).is_ok() {
+                copies += 1;
+            }
             match compiled {
                 Ok(()) => ok += 1,
                 Err(error) if error.is::<prompt::NoOutput>() => {
@@ -1817,6 +1883,11 @@ fn audit_dir(cpu: &mut native::Cpu, dir: &Path, info: Option<&serde_json::Value>
     }
     if info.is_some() {
         model_audit.report();
+        println!(
+            "compat_copies additional={copies} original_or_copy={}/{} submitted=0",
+            ok + copies,
+            count[0]
+        );
         println!(
             "branch_audit root_outputs={} direct={} awaiting_page={} files_with_direct={}/{} additional_files={} skipped_files={}",
             branches.root_outputs,

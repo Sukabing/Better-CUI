@@ -1,0 +1,69 @@
+2027-01-01  Better-CUI  Windows x64  ComfyUI 0.45.0  原版前端 1.58.5
+普通版 SHA256 8BFDCC56F4C6E0F5652C186FDEAFFA2CFC2BE2A04F14253A5F4DC7AEB6DB32B0
+最终 metrics SHA256 682B127268D5AF04018BBBCC727D28B088B3FE78E6EEF512D9F6D5F476F1CC6D
+早期 metrics SHA256 520E3393E7FF1182E3BF94E1AC4ADC56E8B0B1ADE3EEADD33E975196B048C2F5
+
+一、编译和离线检查（最终普通版）
+cargo fmt --all -- --check
+cargo clippy --release --locked --offline --all-targets --all-features -- -D warnings
+cargo test --release --locked --offline --features metrics -- --test-threads=1
+739 passed, 0 failed, 113 ignored
+另行显式通过其中 12 项。覆盖本机 LoRA 补全、参数查找、收藏和分区、标准时间线 3 项、
+折叠宽度、两种端口布局、纹理和 Alt 拖动。另以工作流目录重跑 numeric_local_graphs。
+测试使用条件各不相同，未将未运行的用例视为通过。
+
+--audit examples
+PASS files=81 graphs=92 nodes=474 links=417
+--audit DIR --check --catalog SNAPSHOT
+原快照下直接编译 12/17，计入可生成副本 14/17。
+scripts/compat/bridge_catalog.py 通过隔离服务读取真实声明，两次结果字节相同。
+bridge_catalog isolated=4 added=4 replaced=0 submitted=0
+扩展后直接编译 13/17，另外四个文件有可编译副本。
+compat_copies additional=4 original_or_copy=17/17 submitted=0
+PASS files=17 graphs=28 nodes=495 links=541
+五份副本单独巡检，重建副本后逐份比较 JSON 相等，原件字节未变。
+compiled=5/5 root_outputs=16 direct=16 required_types=0 inactive_only_types=4
+PASS files=5 graphs=9 nodes=123 links=148
+同一进程打开全部五个标签并渲染成功。未发布真实图、目录、素材和导出执行图。
+
+二、隔离服务按副本实参执行（最终普通版，回环地址，禁用节点结果缓存）
+只从导出图选取下列节点。两轮各 5 个任务，使用临时目录，未提交私有模型生成链。
+1 H3ConcatManifest 采用副本的目录、命名和检查选项，合成两段各 16 帧的片段，
+  用含明确清单的 PrimitiveString 代替导演报告。PreviewAny 返回的成片共 32 帧。
+2 MMAudioMuxToSource 保留原图混流参数，在临时输入目录使用同名测试片。
+  LoadAudio 提供 880 Hz 测试音，视频压缩包一致。未用模型合成音频。
+  单独对实际时间线以 25 FPS、1500 帧规划，得到 9 块。
+3 MossJSONPage 从原始 JSON 得到 8 个值，尺寸 1024×1536。
+  先保留宽高接收者检查报告，再使用 --only-output 单独导出两节点报告图，
+  ShowText 收到由原画布直连备用值核对的相同尺寸。未执行扩散、LoRA 或解码。
+4 仅执行 DanbooruGalleryNode 和 ShowText，输出逐字匹配冻结提示词，未请求图片。
+5 文本开关整图 4 节点，空文本输出保持为空。合成非空文本验证见 recovery-live.md。
+原插件缺失，模板、显式清单以及冻结文字均有行为差异。完整生产结果仍需对照。
+
+三、公开合成材料的回归
+scripts/compat/story_page_test.py --cpu
+6 tests OK, executions=3 report_only=ok text_outputs=5 preview_widths=[128,160] height=64
+scripts/compat/h3_manifest_test.py 及 --cpu
+registered=4 queued=5 interrupted=1 frames=16 order=red-blue collision=refused delete=refused sources=unchanged mux=video-copy audio=880Hz
+scripts/compat/mmaudio_mux_test.py
+11 tests OK，时间线测试使用受控波形。模型权重未加载。
+scripts/compat/local_mux.py --exe EXE （最终普通版及最终 metrics 加 --measure）
+local_mux video=packet_match alternate=packet_match default=new pad=ok trim=ok refused=3 sources=unchanged
+文件名含空格与中文。核对默认轨道、去除源注释、原声与视频未重编码、补静音和末尾裁切。
+最终 metrics 混流主进程 287 次，FFprobe 和 FFmpeg 5 个子进程共 168 次有效采样，
+各进程的本地和非本地峰值均为 0 B。启动不可用 90 次，终止阶段跳过 5 次，单列不计入有效样本。
+
+四、推理与窗口计量
+最终 metrics --probe-dir DIR --hidden，2160×1350，每张图 7 秒。
+tour files=5 graphs=9
+samples=20430 peak_local_bytes=0 peak_nonlocal_bytes=0
+各图 122.3 至 473.9 FPS，P95 为 3.10 至 11.12 ms。
+早期 metrics 同组回放 14225 次，峰值均为 0 B。
+RIFE 4.9 与 SesquiLSR 预训练权重的 CPU 实跑摘要见 recovery-live.md。
+早期 metrics --inference-probe cuda-nested
+PyTorch 2.11.0+cu130，随机初始化的小型 U-Net 和 VAE，后端分配 18320896 B。
+8 步 CUDA 采样与一次解码，8/8 预览呈现，原版独立重跑 256×192，49152 像素差异 0。
+首次冷启动连接超时，再次未捕获父节点进度条，热跑 progress_frames=7。
+热跑窗口 1943 次采样均为 0 B。独立 32 MiB CUDA 分配对照成功检出非零读数。
+此处验证推理链路、预览和前端显存，不评价随机权重的画质。
+所有显存结论限于所列进程和有效采样点，不包括桌面合成器、模型或未覆盖的时间。

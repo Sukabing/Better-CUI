@@ -40,6 +40,7 @@ fn tool(name: &str) -> Command {
     cmd
 }
 
+pub(crate) mod mux;
 mod packets;
 mod startup;
 pub(super) use startup::Startup;

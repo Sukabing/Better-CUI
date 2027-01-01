@@ -701,6 +701,37 @@ impl Gallery {
             }
         }
     }
+    /// 图片、音视频与任务输出共用批次索引。按事件顺序处理连续按键，
+    /// 只选中最终一项，避免同一帧内为中途经过的文件启动解码。
+    fn navigation(&self, ctx: &Context, length: usize) -> Option<usize> {
+        if length < 2 || egui::Popup::is_any_open(ctx) {
+            return None;
+        }
+        ctx.input(|i| {
+            let mut target = None;
+            for event in &i.events {
+                if let egui::Event::Key {
+                    key,
+                    pressed: true,
+                    modifiers,
+                    ..
+                } = event
+                    && modifiers.is_none()
+                {
+                    let at = target.unwrap_or(self.index);
+                    target = Some(match key {
+                        Key::Home => 0,
+                        Key::End => length - 1,
+                        Key::ArrowLeft => (at + length - 1) % length,
+                        Key::ArrowRight => (at + 1) % length,
+                        _ => continue,
+                    });
+                }
+            }
+            target
+        })
+    }
+
     /// 独占中央区域，查看图片时禁止画布快捷键与指针事件穿透。
     pub fn show(
         &mut self,
@@ -728,13 +759,12 @@ impl Gallery {
             return None;
         }
         let mut node = self.current.clone();
-        let mut back = key(Key::ArrowLeft);
-        let mut next = key(Key::ArrowRight);
+        let length = self.nodes[&self.current].len();
+        let mut target_index = self.navigation(&ctx, length);
         let mut exit = false;
         let mut reset = false;
         let mut pixels = false;
         let mut save = ctx.input(|i| i.modifiers.command && i.key_pressed(Key::S));
-        let length = self.nodes[&self.current].len();
         let frame = &self.nodes[&self.current][self.index];
         let [width, height] = frame.size();
         let media = frame.original.as_ref().and_then(|o| o.media);
@@ -774,13 +804,21 @@ impl Gallery {
                     .response
                     .on_hover_text(caption);
             }
-            back |= ui
+            if ui
                 .add_enabled(length > 1, egui::Button::new("上一项"))
-                .clicked();
+                .on_hover_text("← 上一项    Home 第一项")
+                .clicked()
+            {
+                target_index = Some((self.index + length - 1) % length);
+            }
             ui.label(format!("{} / {}", self.index + 1, length));
-            next |= ui
+            if ui
                 .add_enabled(length > 1, egui::Button::new("下一项"))
-                .clicked();
+                .on_hover_text("→ 下一项    End 最后一项")
+                .clicked()
+            {
+                target_index = Some((self.index + 1) % length);
+            }
             ui.separator();
             if let Some(files) = &mut files
                 && files.is_text(self.index)
@@ -889,16 +927,14 @@ impl Gallery {
             self.export();
         }
         if node != self.current {
-            self.select(node, 0);
-        } else if next || back {
-            self.select(
-                node,
-                if next {
-                    (self.index + 1) % length
-                } else {
-                    (self.index + length - 1) % length
-                },
-            );
+            target_index = Some(0);
+        }
+        // 已在首尾时仍将缩略图滚回可见区，保留当前的播放位置、放大倍率和选择。
+        if let Some(index) = target_index
+            && (node != self.current || index != self.index)
+        {
+            self.select(node, index);
+            ctx.request_repaint();
         }
         self.detail(&ctx);
         let batch = &self.nodes[&self.current];
@@ -1023,7 +1059,7 @@ impl Gallery {
                                     egui::StrokeKind::Inside,
                                 );
                             }
-                            if (next || back) && i == self.index {
+                            if target_index == Some(i) {
                                 r.scroll_to_me(Some(egui::Align::Center));
                             }
                             if ui.is_rect_visible(rect) {
@@ -1295,6 +1331,62 @@ mod tests {
         assert_eq!(g.detail.as_ref().unwrap().resolution(), size);
         assert!(!Gallery::within_budget([8193, 8192]));
         Ok(())
+    }
+
+    #[test]
+    fn viewer_batch_home_end_wrap_and_keep_view() {
+        let ctx = Context::default();
+        let mut g = Gallery::default();
+        for i in 0..24 {
+            g.insert(
+                &ctx,
+                "1".into(),
+                egui::ColorImage::filled([16, 12], C::BLUE),
+                None,
+                i > 0,
+            );
+        }
+        g.open("1", 7);
+        let press = |g: &mut Gallery, keys: &[Key], modifiers| {
+            let mut input = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(900., 600.))),
+                ..Default::default()
+            };
+            for key in keys {
+                for pressed in [true, false] {
+                    input.events.push(egui::Event::Key {
+                        key: *key,
+                        physical_key: None,
+                        pressed,
+                        repeat: false,
+                        modifiers,
+                    });
+                }
+            }
+            ctx.run_ui(input, |ui| {
+                g.show(ui, None, None);
+            })
+            .textures_delta
+            .clear();
+        };
+        press(&mut g, &[Key::End], egui::Modifiers::NONE);
+        assert_eq!(g.index, 23);
+        g.zoom = 2.;
+        press(&mut g, &[Key::End], egui::Modifiers::NONE);
+        press(&mut g, &[Key::Home], egui::Modifiers::COMMAND);
+        assert_eq!((g.index, g.zoom), (23, 2.));
+        press(&mut g, &[Key::ArrowRight], egui::Modifiers::NONE);
+        assert_eq!((g.index, g.zoom), (0, 1.));
+        press(&mut g, &[Key::ArrowLeft], egui::Modifiers::NONE);
+        assert_eq!(g.index, 23);
+        press(&mut g, &[Key::Home, Key::ArrowRight], egui::Modifiers::NONE);
+        assert_eq!(g.index, 1);
+        press(&mut g, &[Key::Home], egui::Modifiers::NONE);
+        assert_eq!(g.index, 0);
+        g.nodes.get_mut("1").unwrap().truncate(1);
+        g.zoom = 3.;
+        press(&mut g, &[Key::End, Key::ArrowRight], egui::Modifiers::NONE);
+        assert_eq!((g.index, g.zoom), (0, 3.));
     }
 
     /// 旧结果消失时可能仍有另一支图片，或只剩输入文件。模拟工具栏再次打开并绘制，
