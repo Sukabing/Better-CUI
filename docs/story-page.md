@@ -72,7 +72,7 @@ python -B -s -X utf8 scripts/compat/stage_story_layout.py --package $package --f
 
 - 点击缩略图只修改草稿的版式 ID。点击 **按格数生成文字** 恢复 `auto:N` 文字模板。
 - 点击 **按种子选版** 写入 `seeded:N`。仅在兼容包声明 `better_cui_seeded_layout=true` 时显示。没有格数和画幅都匹配的版式时按钮禁用。
-- 仅当本节点的 REPORT 唯一直连 ShowText，旧报告中的名称和宽高能唯一匹配，且格数及正文尺寸符合时，才显示 **采用上次报告版式**。旧报告可能对应更早的文档，点击前请核对缩略图和画幅。
+- 仅当本节点的 REPORT 唯一直连 ShowText，旧报告中的名称和宽高能唯一匹配，且格数及正文尺寸符合时，才显示 **采用上次报告版式**。旧报告可能对应更早的文档，点击前请核对缩略图和画幅。支持工作流中的单条字符串和历史 PNG 画布里的单元素列表。多条结果、空文本或文字副本冲突时不取用。可先[核对 ShowText 的两份记录](embedded.md#核对-showtext-的两份记录)再打开分镜编辑器。
 - **应用到节点** 后可以一次撤销。返回并放弃草稿不会更改正文。以上操作都不会提交工作流。
 
 也可在节点的 **layout_override** 中明确填写目录 ID，例如 `catalog_3_straight_01`，也可选择目录中的日文或英文完整名称。填写 `layout.layout_id` 效果相同，外层覆盖优先。版面名称、坐标和尺寸取自[版式目录](https://github.com/sepiablue-ai/ComfyUI-MossPanelDataset/blob/89f12fe8ea22604d2e587695d669060ec4d26d3b/data/layouts.json)。这一路径不需要下游备用值。正文如有宽高，须成对填写并与所选版式一致。先核对报告中的尺寸再运行采样分支。

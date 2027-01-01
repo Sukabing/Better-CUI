@@ -55,9 +55,49 @@ fn preview(ui: &mut Ui, title: &str, body: &str, end: f64, color: C) {
     ui.add(egui::Label::new(label).wrap().selectable(true));
 }
 
-pub(super) fn panel(ui: &mut Ui, node: &V) -> Option<Choice> {
-    ui.colored_label(C::LIGHT_YELLOW, loop_video::INVALID);
-    ui.weak("无效备用帧率改为 24，无效生成策略改为固定。保留所有接线，Ctrl+Z 可撤销。");
+/// 与编译器使用相同的双表、端口和作用域检查。只提示实际连线的来源，
+/// 文件中的备用帧率可能是另一篇文稿，不能拿来估算视频的实际帧率。
+pub(super) fn rate_source(app: &App, node: &V) -> Option<String> {
+    if app.sub.is_some()
+        || !loop_video::invalid(node)
+        || crate::saved_widgets::conflict(node, &app.catalog[loop_video::TIMELINE]).is_some()
+    {
+        return None;
+    }
+    let link = loop_video::draft_fps(&app.doc, node, &app.catalog)?;
+    Some(link[0].as_str()?.to_owned())
+}
+
+pub(super) enum Action {
+    Locate(String),
+    Repair(Choice),
+}
+
+/// 只有主动选择稿件才整理旧参数。定位上游会切换属性面板，本帧必须停止
+/// 绘制原节点，避免剩余控件写回新选区。
+pub(super) fn panel(app: &App, ui: &mut Ui, node: &V) -> Option<Action> {
+    if let Some(source) = rate_source(app, node) {
+        let draft = if wired(node) {
+            "上游时间线"
+        } else {
+            "现稿"
+        };
+        ui.colored_label(BLUE, format!("按接线运行 · 使用{draft}"));
+        if ui.link(format!("查看帧率来源  #{source}")).clicked() {
+            return Some(Action::Locate(source));
+        }
+        if node["widgets_values"][3].is_number() {
+            ui.weak("旧版数字策略不会推进种子。");
+        }
+        ui.weak("备用帧率栏不参与采样，原文仍会随工作流提交。断开帧率接线前请先整理参数。");
+    } else {
+        ui.colored_label(C::LIGHT_YELLOW, loop_video::INVALID);
+    }
+    repair_controls(ui, node).map(Action::Repair)
+}
+
+fn repair_controls(ui: &mut Ui, node: &V) -> Option<Choice> {
+    ui.weak("修复时将无效备用帧率改为 24，无效生成策略改为固定。保留所有接线，Ctrl+Z 可撤销。");
     let Some(old) = old_draft(node) else {
         return ui
             .button("修复时间线参数")

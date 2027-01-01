@@ -308,6 +308,8 @@ struct Port {
 #[derive(Clone, Copy)]
 enum Drag {
     Pan,
+    // Ctrl+Shift 从按下时的倍率和屏幕坐标计算缩放。独立状态防止拖动触发框选。
+    Zoom(Pos2, f32),
     Fixed,
     Nodes,
     // 按下时即生成副本。只有文档提交成功后才允许后续移动，失败时
@@ -1033,6 +1035,8 @@ pub struct Canvas {
     pub(crate) revealed: Option<(usize, usize, usize)>,
     // 鼠标按下时的 Ctrl 决定是否框选。起拖后再按 Ctrl 只暂停携带组内成员。
     group_press_ctrl: bool,
+    // 拖动开始时追加选区取决于按下的 Shift，吸附仍按松手时的 Shift 判断。
+    add_on_drag: bool,
     // 记录按下时的端口。断线后布局可能改变，松手不能再次触发下层控件。
     break_press: Option<Port>,
     group_motion: Option<GroupMotion>,
@@ -1074,6 +1078,7 @@ impl Default for Canvas {
             empty_click: None,
             revealed: None,
             group_press_ctrl: false,
+            add_on_drag: false,
             break_press: None,
             group_motion: None,
             drag: None,
@@ -1183,6 +1188,7 @@ impl Canvas {
         self.drag = None;
         self.group_motion = None;
         self.group_press_ctrl = false;
+        self.add_on_drag = false;
         self.break_press = None;
         self.editing = None;
         self.fields.clear();
@@ -1256,9 +1262,13 @@ impl Canvas {
         // 标签按原始滚轮事件调强度，不能把 egui 后续数帧的平滑余量再用于画布缩放。
         let can_scroll = res.hovered() && !self.editing.is_some_and(|rect| rect.contains(pos));
         self.triggers.begin();
-        let hand = Self::hand_mode(ui.ctx());
+        let zooming = self.drag_zoom(&res, pos);
+        let hand = zooming || Self::hand_mode(ui.ctx());
         // 手形模式下滚轮只控制相机，不能意外改变 LoRA 权重或滚动下层控件。
-        if can_scroll && (hand || !self.trigger_wheel(ui, &p, nodes, layout, pos, &mut actions)) {
+        if !zooming
+            && can_scroll
+            && (hand || !self.trigger_wheel(ui, &p, nodes, layout, pos, &mut actions))
+        {
             let d = ui.input(|i| i.smooth_scroll_delta().y);
             if !hand
                 && d != 0.
@@ -1452,9 +1462,7 @@ impl Canvas {
         // 原版的连线选区与节点选区互斥。下一次画布操作、切换页面、隐藏全图
         // 或文档变更都会结束这次选择。工具条由独立浮层接收输入。
         if !style.visible
-            || res.clicked()
-            || res.secondary_clicked()
-            || res.drag_started()
+            || (!zooming && (res.clicked() || res.secondary_clicked() || res.drag_started()))
             || !self.selected.is_empty()
             || !self.points.is_empty()
             || !self.groups.is_empty()
@@ -2999,6 +3007,9 @@ impl Canvas {
 
         // 绘制与缩放仍走普通路径。先于 Alt 复制、插槽拆线、控件点击和右键菜单
         // 分流，手形工具不产生修改工作流的 Action。
+        if zooming {
+            return actions;
+        }
         if hand {
             let pick = if res.clicked() {
                 hit(pos)
@@ -3110,6 +3121,7 @@ impl Canvas {
             })
         }) {
             self.group_press_ctrl = pressed.command || pressed.ctrl;
+            self.add_on_drag = pressed.shift && !self.group_press_ctrl && !pressed.alt;
             self.break_press = None;
             // LiteGraph 在按下时断开，而非等到拖过阈值或松开。只响应裸露的
             // 普通端口，子图边界、空格平移、手形工具和 Ctrl+Alt+Shift 保持原行为。
@@ -3490,7 +3502,8 @@ impl Canvas {
                         self.points.clear();
                         self.groups.insert(i);
                     }
-                } else if !res.secondary_clicked() || self.selected.len() < 2 {
+                } else if !toggle && (!res.secondary_clicked() || self.selected.len() < 2) {
+                    // Ctrl 或 Shift 单击空白处保留选区，普通单击才清除。
                     self.clear_group();
                     self.selected.clear();
                     self.points.clear();
@@ -3505,8 +3518,10 @@ impl Canvas {
             }
         }
         if res.drag_started() {
-            // 暂存标题选择。只有从选中对象起拖或平移画布时才保留它。
-            let previous_groups = std::mem::take(&mut self.groups);
+            // Shift 起拖应将命中的节点或组追加到选区。先确定移动对象的并集，
+            // 随后统一生成 GroupMotion，避免组内已经选中的节点被移动两遍。
+            let mut previous_groups = std::mem::take(&mut self.groups);
+            let append = self.add_on_drag && res.drag_started_by(primary);
             let mut keep_groups = false;
             // Ctrl 早于按下才从标题开始框选。节点、端口和线头仍沿用各自的修饰键规则。
             let marquee = if free && mark.is_none() && group_hit(at).is_some() {
@@ -3583,8 +3598,13 @@ impl Canvas {
                 } else if let Some(idx) = hit(at) {
                     keep_groups = self.selected.contains(&idx);
                     if !keep_groups {
-                        self.points.clear();
-                        self.selected = vec![idx];
+                        if append && corner(idx, at).is_none() && box_hit.is_none() {
+                            self.selected.push(idx);
+                            keep_groups = true;
+                        } else {
+                            self.points.clear();
+                            self.selected = vec![idx];
+                        }
                     }
                     // 不能从固定节点发起拖动或调整尺寸，尤其不能移动选区中的其它节点。
                     // 命中插槽仍优先连线。失败的手势必须保留重做记录。
@@ -3661,6 +3681,9 @@ impl Canvas {
                     }
                 } else if let Some((idx, _, _)) = group_hit(at) {
                     let item = &g["groups"][idx];
+                    if append {
+                        previous_groups.insert(idx);
+                    }
                     let selected = previous_groups.contains(&idx);
                     if !selected {
                         self.selected.clear();
@@ -3681,9 +3704,8 @@ impl Canvas {
                     } else {
                         Drag::Fixed
                     }
-                } else if ui.input(|i| i.modifiers.shift || i.modifiers.command) {
-                    Drag::Select(at, mods.command && !mods.shift && !mods.alt)
                 } else {
+                    // 空白处只有 Ctrl 进入上面的框选分支，Shift 拖动仍按平移处理。
                     Drag::Pan
                 },
             );

@@ -911,11 +911,18 @@ impl<'a> Compiler<'a> {
             n["properties"]["better_cui_api_placeholder"] != true,
             "#{id} {class} 仍是占位节点，请在加载匹配目录后重新导入原执行图"
         );
-        ensure!(
-            !crate::loop_video::invalid(n),
-            "#{id} {}",
-            crate::loop_video::INVALID
-        );
+        // 仅复现原版在根图读取既有时间线的行为。保留两个文稿和数字策略，
+        // 不修复位置数组，也不为断线的帧率生成默认值。
+        let draft_fps = if crate::loop_video::invalid(n) {
+            Some(
+                path.is_empty()
+                    .then(|| crate::loop_video::draft_fps(self.doc, n, self.catalog))
+                    .flatten()
+                    .with_context(|| format!("#{id} {}", crate::loop_video::INVALID))?,
+            )
+        } else {
+            None
+        };
         if let Some(reason) = crate::saved_widgets::conflict(n, m) {
             bail!("#{id} {class} {reason}");
         }
@@ -982,6 +989,13 @@ impl<'a> Compiler<'a> {
                     }
                 }
             }
+        }
+        if let Some(expected) = draft_fps {
+            ensure!(
+                input["fps"] == expected,
+                "#{id} {}",
+                crate::loop_video::INVALID
+            );
         }
         // 画布 JSON 不存比较器的临时 URL。原版 graphToPrompt 将两个空占位
         // 包成数组字面值，避免被当作 [节点号, 端口号]。
@@ -1350,6 +1364,124 @@ pub fn advance_seeds(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 复刻原版打开六控件样例后的图。只有 fps 的输出反向索引过期，
+    /// 输入仍与根边表一致。重复编译和入队后的种子推进都不应改写两份文稿。
+    fn wired_timeline() -> (V, V) {
+        let mut doc: V =
+            serde_json::from_str(include_str!("../examples/timeline-recovery.json")).unwrap();
+        let n = &mut doc["nodes"][0];
+        n["inputs"][3]["link"] = json!(7);
+        let mut meta = crate::loop_video::offline(n).unwrap().clone();
+        meta["category"] = json!("Better-CUI/compat");
+        meta["output_node"] = json!(true);
+        doc["links"] = json!([[7, 2, 0, 1, 3, "FLOAT"]]);
+        doc["nodes"].as_array_mut().unwrap().push(json!({
+            "id":2,"type":"Rate","outputs":[{"name":"fps","type":"FLOAT","links":[]}]
+        }));
+        (
+            doc,
+            json!({(crate::loop_video::TIMELINE):meta, "Rate":{"output":["FLOAT"]}}),
+        )
+    }
+
+    #[test]
+    fn wired_timeline_preserves_drafts() -> Result<()> {
+        let (mut doc, catalog) = wired_timeline();
+        let original = doc.clone();
+        let expected = json!({"fps":["2",0],"timeline":doc["nodes"][0]["widgets_values"][1],
+            "seed":42,"steps":20,"cfg":4.5});
+        assert!(crate::loop_video::invalid(&doc["nodes"][0]));
+        assert_eq!(crate::compat::Report::scan(&doc, &catalog).incompatible, 0);
+        let api = compile(&doc, &catalog)?;
+        assert_eq!(api["1"]["inputs"], expected);
+        assert_eq!(compile_outputs(&doc, &catalog, &["1".into()])?, api);
+        assert!(!next_seeds(&mut doc, &catalog));
+        assert_eq!(original, doc);
+        let (fixed, changes) = repair_outputs(&doc)?;
+        assert_eq!(changes, 1);
+        assert_eq!(compile(&fixed, &catalog)?, api);
+        Ok(())
+    }
+
+    #[test]
+    fn wired_timeline_edits_and_links() -> Result<()> {
+        let (mut doc, mut catalog) = wired_timeline();
+        let n = &mut doc["nodes"][0];
+        let old = n["widgets_values"][0].clone();
+        n["widgets_values"][1] = json!("0-8: snow");
+        n["widgets_values"][5] = json!(7);
+        sync_named(n, &catalog[crate::loop_video::TIMELINE]);
+        let api = compile(&doc, &catalog)?;
+        assert_eq!(api["1"]["inputs"]["cfg"], 7);
+        assert_eq!(api["1"]["inputs"]["timeline"], "0-8: snow");
+        assert!(!next_seeds(&mut doc, &catalog));
+        // 当正文也由接线提供时，本地两份稿件都留在画布，不送入后端。
+        doc["nodes"][0]["inputs"][4]["link"] = json!(8);
+        doc["links"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!([8, 2, 1, 1, 4, "STRING"]));
+        doc["nodes"][1]["outputs"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({"type":"STRING","links":[8]}));
+        catalog["Rate"]["output"] = json!(["FLOAT", "STRING"]);
+        let api = compile(&doc, &catalog)?;
+        assert_eq!(api["1"]["inputs"]["timeline"], json!(["2", 1]));
+        let n = &mut doc["nodes"][0];
+        n["widgets_values"][3] = json!("increment");
+        sync_named(n, &catalog[crate::loop_video::TIMELINE]);
+        assert!(next_seeds(&mut doc, &catalog));
+        assert_eq!(compile(&doc, &catalog)?["1"]["inputs"]["seed"], 43);
+        assert_eq!(doc["nodes"][0]["widgets_values"][0], old);
+        assert_eq!(doc["nodes"][0]["widgets_values"][1], "0-8: snow");
+        Ok(())
+    }
+
+    #[test]
+    fn wired_timeline_rejects_ambiguous_inputs() {
+        for (path, value) in [
+            ("/links/0/4", json!(4)),
+            ("/links/0/5", json!("INT")),
+            (
+                "/links",
+                json!([[7, 2, 0, 1, 3, "FLOAT"], [8, 2, 0, 1, 3, "FLOAT"]]),
+            ),
+            (
+                "/links",
+                json!([[7, 2, 0, 1, 3, "FLOAT"], [7, 2, 0, 1, 4, "FLOAT"]]),
+            ),
+            ("/nodes/0/inputs/3/link", V::Null),
+            ("/nodes/0/inputs/3/widget/name", json!("steps")),
+            ("/nodes/0/widgets_values_named/timeline", json!("conflict")),
+            ("/nodes/0/widgets_values_named", V::Null),
+            ("/nodes/1/outputs/0/type", json!("STRING")),
+        ] {
+            let (mut doc, catalog) = wired_timeline();
+            *doc.pointer_mut(path).unwrap() = value;
+            assert!(compile(&doc, &catalog).is_err(), "{path}");
+            assert!(
+                compile_outputs(&doc, &catalog, &["1".into()]).is_err(),
+                "{path}"
+            );
+            assert_eq!(
+                crate::compat::Report::scan(&doc, &catalog).incompatible,
+                1,
+                "{path}"
+            );
+        }
+        let (mut doc, mut catalog) = wired_timeline();
+        doc["nodes"][1]["mode"] = json!(2);
+        assert!(compile(&doc, &catalog).is_err());
+        doc["nodes"][1]["mode"] = json!(0);
+        catalog["Rate"]["output"][0] = json!("INT");
+        assert!(compile(&doc, &catalog).is_err());
+        catalog["Rate"]["output"][0] = json!("FLOAT");
+        catalog[crate::loop_video::TIMELINE]["category"] = json!("unverified");
+        assert!(compile(&doc, &catalog).is_err());
+    }
+
     #[test]
     fn disconnected_copy_required_only_after_reconnect() -> Result<()> {
         let mut doc = json!({"nodes":[{"id":1,"type":"Source"},{"id":2,"type":"Copy","inputs":[{"name":"image","link":null}]},

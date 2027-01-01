@@ -232,7 +232,8 @@ impl Sink {
     }
 
     /// 初始化期间尚无有效采样率，时钟固定在请求位置，不能把设备延迟计入媒体时间。
-    /// 先读停止标志，与回调发布的最后一个块配对，避免切回墙钟时丢失音频尾部。
+    /// Windows 等待 WASAPI 腾出对应的槽位才推进。先读停止标志，与回调发布的
+    /// 最后一批已消费样本配对，避免切回墙钟时丢失音频尾部。
     pub fn elapsed(&self) -> (f64, bool) {
         let ended = self.state.stopped.load(Ordering::Acquire);
         let rate = self.state.rate.load(Ordering::Acquire);
@@ -291,7 +292,8 @@ impl Playback {
                         self.index = 0;
                     }
                     Err(TryRecvError::Empty) => break,
-                    // 尾块先交给设备，下一次回调再通知 UI 可以释放流。
+                    // 尾块先交给设备，下一次回调再报告解码结束。Windows 还需
+                    // 在输出队列里确认所有媒体帧都已离开缓冲区，才能释放流。
                     _ => return ((copied / channels) as u64, copied == 0),
                 }
             }
@@ -309,12 +311,17 @@ mod device_clock;
 #[cfg(test)]
 mod minute;
 
+#[cfg(any(windows, test))]
+mod output_queue;
+
 fn build<T: SizedSample + FromSample<f32>>(
     (device, config, rx, state): Config<'_>,
 ) -> Result<cpal::Stream> {
     let mut playback = Playback::default();
     let error = state.clone();
     let channels = usize::from(config.channels);
+    #[cfg(windows)]
+    let mut queue = output_queue::OutputQueue::new(config.sample_rate.0);
     Ok(device.build_output_stream(
         &config,
         move |buf: &mut [T], _info| {
@@ -328,6 +335,21 @@ fn build<T: SizedSample + FromSample<f32>>(
             if let Some(audit) = &state.audit {
                 audit.check(buf, _info);
             }
+            // 本次写入的尾帧尚未交给 WASAPI。若立刻更新时钟，UI 可能在 CPAL
+            // 调用 ReleaseBuffer 之前就判定片尾并关闭该流。
+            #[cfg(windows)]
+            let (frames, finished) = {
+                let Some(progress) = queue.advance(buf.len() / channels, frames, finished) else {
+                    buf.fill(T::EQUILIBRIUM);
+                    state.failed.store(true, Ordering::Release);
+                    return;
+                };
+                #[cfg(all(test, feature = "metrics"))]
+                if let Some(audit) = &state.audit {
+                    audit.observe_queue(frames, progress.0, queue.pending);
+                }
+                progress
+            };
             state.clock.fetch_add(frames, Ordering::Relaxed);
             if finished {
                 state.stopped.store(true, Ordering::Release);

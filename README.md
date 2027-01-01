@@ -5,7 +5,7 @@
 >
 > 当前公开的是开发版源码，并非稳定发行版。部分第三方节点和浏览器插件尚未完全兼容。现支持[创建兼容副本、本地 MP4 混流](docs/compat-copies.md)与[可选的后端时间线节点](docs/mmaudio-mux.md)。建议先用工作流副本测试，运行前核对节点参数和输出路径。
 
-支持 [Ctrl+Alt 断线和分支重接](docs/port-disconnect.md)、[逐图编辑图库标签](docs/board.md#逐图编辑和复制标签)与[可选的 VHS 尾音修复](docs/vhs-exact.md)。
+支持 [ShowText 历史文字核对](docs/embedded.md#核对-showtext-的两份记录)、[Ctrl+Alt 断线和分支重接](docs/port-disconnect.md)、[逐图编辑图库标签](docs/board.md#逐图编辑和复制标签)与[可选的 VHS 尾音修复](docs/vhs-exact.md)。
 
 用 Rust 实现的 ComfyUI 桌面前端。节点画布、文字、控件、预览解码和光栅化走 CPU。模型加载、采样和出图由你已有的 ComfyUI 服务负责，继续使用原来的显卡配置。
 
@@ -105,7 +105,7 @@ cargo build --release --locked
 | [子工作流蓝图](docs/blueprints.md) | 按 N 后点「蓝图」，可加载本机或账号蓝图，拖入画布或从端口搜索接线。选中子图后可导出或保存到当前账号 |
 | [节点库](docs/node-library.md) | 按 N 浏览分类、搜索节点或同步账号收藏。右键星标选择文件夹，右键文件夹可改名、删除或设置图标和颜色。单击条目后在画布放置，也可直接拖入。按 M 切换模型库，W 切换工作流库 |
 | [小地图](docs/minimap.md) | 按 Alt+Shift+M 或点底栏「小地图」。点按和拖动定位，滚轮缩放，左上角三个点调整显示选项。可打开[示例](examples/minimap.json)练习 |
-| 多选、框选 | Shift 或 Ctrl 加单击、拖框，Ctrl+A 全选 |
+| [多选、框选与拖动缩放](docs/clipboard.md#追加选区与拖动缩放) | Shift 或 Ctrl 单击切换成员，Ctrl 拖框，Ctrl+A 全选。按住 Shift 拖动可追加节点或分组，Ctrl+Shift 上下拖动缩放画布 |
 | [对齐和均匀分布](docs/layout.md) | 选中多个节点，右击已选节点以它为基准，右击空白处以选区外沿为准。可以按水平或垂直方向均匀分布。用[练习图](examples/layout.json)试用 |
 | [按内容调整尺寸](docs/layout.md#按内容调整尺寸) | 右击已选节点选「按内容调整节点尺寸」，或右击组标题选「分组贴合内容」。在「网格与微移」中调整分组边距 |
 | 网格与微移 | 拖动时按住 Shift 松手吸附。右键「网格与微移」可调整间距、开启自动吸附、将所选节点向指定方向移动一格。对齐、分布和微移会移动固定节点，普通拖动会跳过它们 |
@@ -198,6 +198,7 @@ cargo build --release --locked
 - **MiniMax H3 模型控件** [打开示例](examples/h3-controls.json)，在属性中检查 Sol-Attn 的层范围、Spectrum 的历史缓存位置和后端显存预留。加上 `--inspect 4` 可直接查看示例第 4 号节点。[控件说明和原版对照](docs/h3.md)。
 - **MiniMax H3 分段导演台** [打开示例](examples/director.json)，单击分段时间条即可修改时长和提示词、拖动排序、选择运行片段。[源视频示例](examples/director-video.json)支持按帧切分与合并。[视频裁剪示例](examples/director-reel.json)可配合 `--director --preview examples/timing.mp4` 在 CPU 上逐帧查看、循环选中的片段、保留或删除选区。[多源示例](examples/director-multi.json)演示追加视频、跨素材播放和拖动排序。[自动分镜示例](examples/director-shots.json)可离线检测硬切，也可使用原版插件的后端分析。[首尾帧示例](examples/director-stills.json)可上传和交换首尾图片，支持仅设置尾帧。详见[七种模式和外部接线限制](docs/director.md)。
 - **rgthree 种子** [示例](examples/rgseed.json)支持每次随机、生成固定值、恢复上次入队值和连续递增递减。可查看[控件与独立 SDXL 验证](docs/rgseed.md)。
+- **MMAudio 旧版时间线** 现在能在接线和节点声明可核对时[直接读取帧率与现稿](docs/timeline-wired.md)。点击属性中的[查看帧率来源](docs/timeline-recovery.md#先核对帧率接线)检查上游。Windows 播放时按[声卡缓冲区的实际消费进度](docs/device-output.md)推进音视频时钟。
 - **MMAudio** [六节点示例](examples/mmaudio.json)可离线切换精度和 16k / 44k，编辑正负提示词。示例未附带权重。标准采样器和定制时间线使用不同接口，详见[原版控件与执行图对照](docs/mmaudio.md)。
 - **循环视频与音频时间线** [循环示例](examples/loop-video.json)可查看含末帧到首帧过渡的插帧结果。MiniMax H3 参考节点会保留同号视频与配音的对应关系。旧时间线若出现控件错位，可在属性中[比较两份稿件并恢复正文](docs/timeline-recovery.md)。未选的稿件会保存为普通便签。详见[说明与验证边界](docs/loop-video.md)。
 - **遮罩切换和提示词** 打开 [Impact 示例](examples/impact.json)切换整幅遮罩和矩形选区，或用 [WeiLin 示例](examples/weilin.json)编辑两段提示词。详见[接线、标签和原版重存限制](docs/impact.md)。

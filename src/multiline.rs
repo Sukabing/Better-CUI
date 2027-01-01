@@ -143,7 +143,7 @@ impl Layout {
                 && spec[1]["multiline"] == true
                 && v.is_string();
             let hint = if multi && k == "timeline" && crate::loop_video::invalid(n) {
-                Some("旧版参数错位 · 请在属性中修复".to_owned())
+                Some("旧版参数 · 在属性中核对帧率接线和稿件".to_owned())
             } else if multi
                 && (class == JSON_PAGE && k == "json_text"
                 // 清单也可由路径或上游提供，空白正文不构成语法错误。

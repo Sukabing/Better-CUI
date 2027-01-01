@@ -84,6 +84,70 @@ pub fn invalid(n: &V) -> bool {
     timeline(n) && (invalid_rate(v) || invalid_mode(v))
 }
 
+/// 旧时间线会把另一份文稿和 CFG 数字留在备用帧率、种子策略两格。
+/// 原版加载兼容节点后仍按控件名读取现稿，数字策略不推进种子。编辑 CFG 时
+/// 不会同步改写该数字。只识别双表完全一致的布局，帧率接线还须另行查验。
+pub(crate) fn wired_draft(n: &V, meta: &V) -> bool {
+    let v = &n["widgets_values"];
+    let named = &n["widgets_values_named"];
+    meta["category"] == "Better-CUI/compat"
+        && timeline(n)
+        && v[0].is_string()
+        && (v[3].is_number() || !invalid_mode(v))
+        && named.as_object().is_some_and(|m| m.len() == ORDER.len())
+        && ORDER.iter().enumerate().all(|(i, k)| named[*k] == v[i])
+        && list(&n["inputs"])
+            .iter()
+            .filter(|p| !p["widget"].is_null() || ORDER.contains(&text(&p["name"])))
+            .map(|p| (text(&p["name"]), text(&p["widget"]["name"])))
+            .eq(["fps", "timeline", "seed", "steps", "cfg"].map(|k| (k, k)))
+        && list(&n["inputs"])
+            .iter()
+            .any(|p| p["name"] == "fps" && !p["link"].is_null())
+}
+
+/// 只接受能从边表、目标输入、源端口和后端声明交叉验证的直接 FLOAT 连线。
+/// 原版加载来自目标输入的连线时不会依赖旧 outputs.links 缓存。这里返回应当
+/// 出现在 API 中的引用，编译器解析动态开关和旁路后还要再核对一次。
+pub(crate) fn draft_fps(g: &V, n: &V, catalog: &V) -> Option<V> {
+    if !wired_draft(n, &catalog[TIMELINE]) {
+        return None;
+    }
+    let mut ports = list(&n["inputs"])
+        .iter()
+        .enumerate()
+        .filter(|(_, p)| p["name"] == "fps");
+    let (index, fps) = ports.next()?;
+    if ports.next().is_some() || fps["type"] != "FLOAT" || !fps["link"].is_u64() {
+        return None;
+    }
+    let target = |e: &V| *slot(e, 3) == n["id"] && *slot(e, 4) == index;
+    let mut matches = list(&g["links"])
+        .iter()
+        .filter(|e| *slot(e, 0) == fps["link"] || target(e));
+    let edge = matches.next()?;
+    if matches.next().is_some()
+        || *slot(edge, 0) != fps["link"]
+        || !target(edge)
+        || slot(edge, 5) != "FLOAT"
+    {
+        return None;
+    }
+    let from = slot(edge, 1);
+    let port = port(edge, 2).ok()?;
+    let mut sources = list(&g["nodes"]).iter().filter(|s| s["id"] == *from);
+    let src = sources.next()?;
+    if sources.next().is_some()
+        || *from == n["id"]
+        || matches!(src["mode"].as_u64(), Some(2 | 4))
+        || src["outputs"][port]["type"] != "FLOAT"
+        || catalog[text(&src["type"])]["output"][port] != "FLOAT"
+    {
+        return None;
+    }
+    Some(json!([key(from), port]))
+}
+
 /// 帧率插槽里偶尔存有另一份完整时间线。按原始字节比较，保留首尾空格、
 /// CRLF 以及看似内容相同但换行不同的旧稿。只有完全重复或空串无需额外备份。
 pub fn old_draft(n: &V) -> Option<&str> {

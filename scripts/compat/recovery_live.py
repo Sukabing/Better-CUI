@@ -69,10 +69,10 @@ PromptServer.instance.add_on_prompt_handler(count_submission)
 
 
 @contextmanager
-def backend(folder, no_wmi=False):
-    """随机包名验证回环端口归属。只结束本次创建的子进程，冲突时不连接已有服务。"""
+def backend(folder, no_wmi=False, *, prepare=stage, expected=(SWITCH, SHOW, GALLERY)):
+    """通过随机包名验证端口归属。其它只读回放可指定自己的夹具和待核对的类名。"""
     module = "recovery_" + os.urandom(8).hex()
-    stage(folder, module)
+    prepare(folder, module)
     with socket.socket() as guard:
         guard.bind(("127.0.0.1", 18221))
     env = {**os.environ, "PYTHONPATH": str(ROOT / "target/test-venv/Lib/site-packages"),
@@ -104,9 +104,9 @@ def backend(folder, no_wmi=False):
                 except OSError:
                     time.sleep(.25)
                     continue
-                if not all(nodes.get(k, {}).get("python_module") == "custom_nodes." + module
-                           for k in (SWITCH, SHOW, GALLERY)):
-                    raise RuntimeError("隔离服务未加载指定的三个类")
+                if not expected or not all(nodes.get(k, {}).get("python_module") == "custom_nodes." + module
+                                           for k in expected):
+                    raise RuntimeError("隔离服务未加载指定的节点")
                 stats = request("/system_stats")
                 assert [d["type"] for d in stats["devices"]] == ["cpu"]
                 print("CPU ComfyUI", stats["system"]["comfyui_version"], flush=True)
@@ -207,7 +207,7 @@ def verify_empty(exe, catalog, source):
         item = request("/history/" + ticket).get(ticket)
         if item:
             assert item["status"]["completed"] and item["outputs"][output]["text"] == [""]
-            assert source.read_bytes() == before and len(request("/history")) == 4
+            assert source.read_bytes() == before and len(request("/history")) == 5
             print("empty_switch nodes=4 output=empty source_unchanged=1")
             return
         time.sleep(.1)
@@ -239,6 +239,15 @@ def verify(exe, catalog):
               "filter_data": '{"startTime":null,"endTime":null,"startPage":null}'}
     expected = {"1": (GALLERY, fields), "2": (SHOW, {"text": ["1", 1]})}
     execute("gallery", workflow, api, expected, "2", BODY)
+    # 历史 PNG 画布把一条 ShowText 缓存写成列表。保留原包装用于重开画布，
+    # 只有单条正文进入本次用户确认的固定候选。批量结果不能替用户截取首项。
+    nested = gallery()
+    nested["nodes"][1]["widgets_values"] = [[BODY]]
+    embedded, actual = make_copy(exe, catalog, "embedded-gallery", nested)
+    assert embedded["nodes"][1]["widgets_values"] == [[BODY]] and api == actual
+    execute("embedded-gallery", embedded, actual, expected, "2", BODY)
+    nested["nodes"][1]["widgets_values"] = [[BODY, BODY]]
+    make_copy(exe, catalog, "ambiguous-gallery", nested, reject=True)
     source["nodes"][0]["pos"][1] = source["nodes"][1]["pos"][1]
     make_copy(exe, catalog, "same-row", source, reject=True)
     doc["nodes"][1]["widgets_values_named"]["text_0"] = "stale"
@@ -246,8 +255,8 @@ def verify(exe, catalog):
     doc = gallery()
     doc["nodes"][0]["widgets_values"][1] = 2
     make_copy(exe, catalog, "multiple", doc, reject=True)
-    assert len(request("/history")) == 3
-    print("recovery_live executed=3 blocked=3 external_gallery=0")
+    assert len(request("/history")) == 4
+    print("recovery_live executed=4 blocked=4 external_gallery=0")
 
 
 def verify_ui(test_exe, catalog):

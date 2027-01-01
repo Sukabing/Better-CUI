@@ -35,6 +35,22 @@
 
 [原版鼠标与键盘回放](../scripts/compat/mixed_selection.py)和 [Rust 回归](../src/app/mixed_selection_tests.rs)使用同一份[期望数据](../scripts/compat/mixed_selection.json)。[测量记录](mixed-selection-test.txt)包含本机工作流副本、隐藏窗口及显存结果。
 
+## 追加选区与拖动缩放
+
+- 选中几个节点后，按住 **Shift** 拖动另一节点或分组的标题。新对象会加入选区，原选区一起移动。拖动已选对象不会取消选择。若组内节点也在选区中，每个节点只移动一次。
+- **按下鼠标时**的 Shift 决定是否追加，**松开鼠标时**的 Shift 控制网格吸附。按住 Shift 起拖，途中松开 Shift 即可整组自由移动。先拖动未选节点，随后按住 Shift 松开鼠标，则只移动这个节点并执行吸附。
+- 按住 **Shift** 拖动空白处会平移画布，**Ctrl** 拖动空白处才会框选。按住任意一个键单击空白处保留选区，普通单击清空选区。
+- 同时按住 **Ctrl+Shift**，按下左键并上下拖动。向上移动 100 个逻辑像素，倍率增加 1.0。例如从 100% 放大到 200%，向下移动 50 个逻辑像素则从 100% 缩到 50%。缩放围绕按下位置，横向移动不改变倍率。在选择工具和手形工具中都可以这样操作。
+
+[原版浏览器回放](../scripts/compat/modifier_drag.py)使用 Windows Edge 159.0.4402.78、ComfyUI 0.45.0 CPU 后端和前端 1.58.5 的 LiteGraph 画布。22 组操作记录了 47 个状态，包含显式选择、复制范围、位置、工具、相机偏移和倍率。只用合成图，不提交任务。原版连续两次实测结果一致。Rust 端通过 egui 输入事件复现，47 个状态与[原版结果](../scripts/compat/modifier_drag.json)匹配，移动只生成一次撤销，导航不生成撤销。测试使用左键和 1 倍起始缩放，未对照其他鼠标键、自定义控件和逐像素画面。
+
+复测需要已安装 Edge，在 target/comfy-test 准备好 ComfyUI，并向 target/test-venv 安装对应依赖与 Python Playwright。脚本使用回环端口 18226 和临时用户目录，关闭自定义节点。仅在本机 WMI 会阻塞时加下方的 --no-wmi 参数。
+
+~~~powershell
+.\target\test-venv\Scripts\python.exe -B -s -X utf8 scripts/compat/modifier_drag.py --no-wmi
+cargo test --release --locked --features metrics modifier_drag_original_gestures -- --nocapture --test-threads=1
+~~~
+
 ## 按住 Alt 复制节点
 
 在[渐变示例](../examples/gradient.json)按住 Alt，用左键拖动第一个节点的标题，再松开。原节点和它的连线留在原位。只按 Alt 单击时，副本会向右、向下各偏移 5 个画布单位。按下鼠标后可以提前松开 Alt。

@@ -46,11 +46,18 @@ fn act(ctx: &Context, a: &mut App, points: &V, token: &str) {
     let command = Modifiers::COMMAND | Modifiers::CTRL;
     let mods = match token.as_bytes()[0] {
         b'^' => command,
-        b'+' => Modifiers::SHIFT,
+        b'+' | b'<' => Modifiers::SHIFT,
+        b'*' => command | Modifiers::SHIFT,
         b'~' => Modifiers::ALT,
         _ => Modifiers::NONE,
     };
-    let op = token.trim_start_matches(['^', '+', '~']);
+    // < 在按下后放开 Shift，> 则相反。追加选区看起点，吸附网格看终点。
+    let held = match token.as_bytes()[0] {
+        b'<' => Modifiers::NONE,
+        b'>' => Modifiers::SHIFT,
+        _ => mods,
+    };
+    let op = token.trim_start_matches(['^', '+', '~', '*', '<', '>']);
     let key = match op {
         "h" => Some((Key::H, Modifiers::NONE)),
         "v" => Some((Key::V, Modifiers::NONE)),
@@ -91,7 +98,7 @@ fn act(ctx: &Context, a: &mut App, points: &V, token: &str) {
         pos,
         button: PointerButton::Primary,
         pressed,
-        modifiers: mods,
+        modifiers: if pressed { mods } else { held },
     };
     tick(
         ctx,
@@ -108,7 +115,7 @@ fn act(ctx: &Context, a: &mut App, points: &V, token: &str) {
                 ctx,
                 a,
                 vec![
-                    Input::ModifiersChanged(mods),
+                    Input::ModifiersChanged(held),
                     Input::PointerMoved(start.lerp(end, i as f32 / 4.)),
                 ],
             );
@@ -117,7 +124,7 @@ fn act(ctx: &Context, a: &mut App, points: &V, token: &str) {
     tick(
         ctx,
         a,
-        vec![Input::ModifiersChanged(mods), button(end, false)],
+        vec![Input::ModifiersChanged(held), button(end, false)],
     );
     tick(ctx, a, vec![Input::ModifiersChanged(Modifiers::NONE)]);
 }
@@ -138,7 +145,15 @@ fn hand_mode_original_gestures() -> Result<()> {
     )
 }
 
-/// 两组原版交互都核对对象和复制范围。手形模式另外核对每步相机偏移，
+#[test]
+fn modifier_drag_original_gestures() -> Result<()> {
+    original_gestures(
+        "modifier_drag",
+        include_str!("../../scripts/compat/modifier_drag.json"),
+    )
+}
+
+/// 各组原版交互都核对对象和复制范围。手形和修饰键测试另外核对每步相机偏移，
 /// 防止单纯吞掉鼠标动作的实现通过“节点没有改变”的检查。
 fn original_gestures(kind: &str, fixture: &str) -> Result<()> {
     let data: V = serde_json::from_str(fixture)?;
@@ -150,12 +165,21 @@ fn original_gestures(kind: &str, fixture: &str) -> Result<()> {
         assert_eq!(name.split_whitespace().count(), list(&row["frames"]).len());
         for (token, expected) in name.split_whitespace().zip(list(&row["frames"])) {
             act(&ctx, &mut a, &data["points"], token);
+            if let Some(zoom) = expected["zoom"].as_f64() {
+                assert!(
+                    (a.canvas.zoom - zoom as f32).abs() < 1e-5,
+                    "{name} {token} zoom {}",
+                    a.canvas.zoom
+                );
+            }
             if let Some(hand) = expected["hand"].as_bool() {
                 assert_eq!(Canvas::hand_mode(&ctx), hand, "{name} {token} tool");
-                assert_eq!(
-                    a.canvas.offset - vec2(60., 80.),
-                    egui::Vec2::from(pair(&expected["offset"])),
-                    "{name} {token} pan"
+                // 浏览器按双精度计算世界偏移，Rust 将其换算为屏幕位置后用 f32 保存。
+                let offset = a.canvas.offset - vec2(60., 80.);
+                let target = egui::Vec2::from(pair(&expected["offset"]));
+                assert!(
+                    (offset - target).length() < 0.001,
+                    "{name} {token} pan {offset:?} vs {target:?}"
                 );
             }
             for (field, coord) in [("nodes", "pos"), ("groups", "bounding")] {

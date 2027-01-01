@@ -116,7 +116,9 @@ impl Report {
                             } else {
                                 crate::board::mismatch(n, &catalog[class])
                             })
-                            || crate::loop_video::invalid(n))
+                            || (crate::loop_video::invalid(n)
+                                && (scope.is_some()
+                                    || crate::loop_video::draft_fps(doc, n, catalog).is_none())))
                     {
                         report.incompatible += 1;
                         report.issues.push(Issue {

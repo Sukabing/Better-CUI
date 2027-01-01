@@ -76,6 +76,7 @@ pub(crate) mod reuse;
 mod reuse_probe;
 mod sections;
 pub(crate) mod segments;
+mod show_cache;
 mod states;
 mod story;
 mod structured;
@@ -3582,6 +3583,15 @@ impl App {
             ui.colored_label(C::LIGHT_RED, "后端未注册此类型");
             ui.label(format!("文件标注来源 · {}", crate::compat::source(&n)));
         }
+        if class == extensions::SHOW
+            && let Some(updated) = show_cache::choose(ui, &self.g()["nodes"][idx])
+        {
+            // 只提交一次完整的缓存选择。避免后面的通用控件把临时副本写回。
+            self.checkpoint();
+            self.edit()["nodes"][idx] = updated;
+            self.status = "已统一 ShowText 显示记录 · Ctrl+Z 可撤销".into();
+            return;
+        }
         if let Some(field) = crate::video_edit::field(&n) {
             ui.weak(crate::video_edit::summary(&n, field));
             if ui
@@ -3635,9 +3645,13 @@ impl App {
             }
         }
         if crate::loop_video::invalid(&n)
-            && let Some(choice) = timeline_recovery::panel(ui, &n)
+            && let Some(action) = timeline_recovery::panel(self, ui, &n)
         {
-            if let Err(e) = self.recover_timeline(idx, choice) {
+            let result = match action {
+                timeline_recovery::Action::Locate(source) => self.inspect_node(&source),
+                timeline_recovery::Action::Repair(choice) => self.recover_timeline(idx, choice),
+            };
+            if let Err(e) = result {
                 self.status = e.to_string();
             }
             return;

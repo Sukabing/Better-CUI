@@ -29,6 +29,22 @@ Rust 仅读取 FLAC 注释、首个 Ogg 音频流的注释包和常见 ID3v2.3/2
 - 旧版 LoRA Manager 直接保存对象列表。导入器在确认节点、字段和列表项后将列表按字面值读取，保留权重、启用状态和原有顺序。两个列表项也不会被误解为一条连线。
 - 要复测本地 PNG 目录，设置 `BETTER_CUI_PNG_HISTORY` 指向图片目录，`BETTER_CUI_IMPORT_CATALOG` 指向匹配的节点目录 JSON。执行 `cargo test --release --locked --offline --features metrics -- png_history_archive --ignored --nocapture --test-threads=1`。测试递归读取 PNG，对执行图检查节点总数、连线和指定表单，使用 CPU 离屏绘制。测试不保存图像，不提交任务。
 
+### 核对 ShowText 的两份记录
+
+[ShowText 插件](https://github.com/pythongosssss/ComfyUI-Custom-Scripts/blob/609f3afaa74b2f88ef9ce8d939626065e3247469/py/show_text.py)会在生成 PNG 时把本次结果列表写进工作流的 widgets_values。具名字段 widgets_values_named.text_0 可能仍保留另一次的结果。打开 PNG 时，画布继续显示位置值。两处内容不同时，图库和分镜不会自行挑选一份。
+
+1. 在画布选中相连的 ShowText 节点并打开属性。检查「画布文字」和「具名副本」。预览最多显示 240 个字符，点「复制全文」可检查完整内容。
+2. 选 **采用画布文字** 或 **采用具名副本**。两处将保留所选全文和各自原有的保存格式。可用 Ctrl+Z 撤销，操作不会排队或改写图片。需要保存时可另存为 JSON。
+3. 重新打开[分镜的整页版式](story-page.md)或[图库的文字核对](board.md)。仍需检查连线、格数、画幅和图库参数。多条结果不会被当作同一个候选。没有文字时不会自动生成提示词。
+
+### 用固定插件复测
+
+将固定提交 609f3af 的 [show_text.py](https://raw.githubusercontent.com/pythongosssss/ComfyUI-Custom-Scripts/609f3afaa74b2f88ef9ce8d939626065e3247469/py/show_text.py) 原始字节保存在 target/reference/show_text.py。[离线验证脚本](../scripts/compat/show_cache.py)先核对摘要，再用原插件把一条、不同的一条、批量或空白记录写入合成画布。脚本只使用本机 Pillow 和 Rust 程序，不要求在线服务。常规测试中的 show_cache_pick_undo_and_reopen 还会实际点击两种按钮并核对结构。
+
+~~~powershell
+& .\target\test-venv\Scripts\python.exe -B -s -X utf8 scripts/compat/show_cache.py
+~~~
+
 ### 本机 PNG 复测
 
 对 934 张图片逐一检查执行记录。其中 372 张含执行图，全部通过导入、连线索引检查和 CPU 离屏绘制，合计 7,043 个节点、8,401 条连线。266 张另含能解析为画布的记录，2 张另有不含节点数组的 `workflow` 对象。执行图中有 833 个节点实例因隔离服务缺少插件而保持占位。上述数字只统计查看和恢复能力，未提交实际工作流。
@@ -40,6 +56,23 @@ Rust 仅读取 FLAC 注释、首个 Ogg 音频流的注释包和常见 ID3v2.3/2
 | DanbooruGalleryNode | 31 / 31 | 12 份通过固定版转换前置检查，另有 19 份选图字段含分类名称 |
 
 19 份图库记录中的分类字符串不能推断出选中过哪些图片。程序会保留此值并提示格式异常，需在属性中修复后才能提交选图列表。另有 4 份画布的随机模式与执行记录不同，查看任一记录都不会覆盖另一份。[聚合测试记录](png-history-test.txt)
+
+### 有两份文字时的恢复结果
+
+同一目录共 934 张 PNG。先只读原画布，再在内存副本逐个模拟点击「采用画布文字」，没有写回文件或排队。共处理 207 处 ShowText 记录差异，包含下表以外的其他用途。
+
+| 直连节点 | 记录数 | 无冲突时可读 | 在副本中选择画布文字后 |
+| --- | ---: | ---: | ---: |
+| MossJSONPage | 46 | 10 | 46 份均唯一匹配上次报告，共 3 种版式，格数及尺寸均可用 |
+| DanbooruGalleryNode | 31 | 3 | 23 份有唯一非空文字，8 份的画布输出为空 |
+
+这只说明可读取上次显示的报告或文字。报告可能早于当前正文，无法据此确认原插件的自动选版规则。图库文字不包含所选图片的完整信息，也不保证该图能编译通过。
+
+将 BETTER_CUI_PNG_HISTORY 指向本机历史目录，将 BETTER_CUI_STORY_CATALOG 指向带版式的 object_info 快照。测试程序由 cargo test --release --features metrics --no-run 生成。只输出聚合计数。
+
+~~~powershell
+& $tests --ignored --nocapture historical_show_text
+~~~
 
 ## 视频
 

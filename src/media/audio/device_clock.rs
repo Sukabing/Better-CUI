@@ -24,6 +24,11 @@ pub(super) struct Audit {
     nonzero: AtomicBool,
     pub(super) failed: AtomicBool,
     lead_us: AtomicU64,
+    submitted: AtomicU64,
+    drained: AtomicU64,
+    peak_pending: AtomicU64,
+    last_write: AtomicU64,
+    last_drain: AtomicU64,
 }
 
 // 把“界面不再使用”和“设备确已释放”分开检查。等待只在测试线程发生。
@@ -63,6 +68,43 @@ impl Audit {
         self.calls.fetch_add(1, Ordering::Relaxed);
     }
 
+    /// 统计真实设备回调序号，确保片尾的最后一批样本至少在下一次回调才被计入。
+    /// 切轨与暂停会丢弃在途样本，只有单次、完整播放才能比较两项总数。
+    pub(super) fn observe_queue(&self, frames: u64, consumed: u64, pending: u64) {
+        let call = self.calls.load(Ordering::Relaxed);
+        if frames > 0 {
+            self.last_write.store(call, Ordering::Relaxed);
+            self.submitted.fetch_add(frames, Ordering::Relaxed);
+        }
+        if consumed > 0 {
+            self.last_drain.store(call, Ordering::Relaxed);
+            self.drained.fetch_add(consumed, Ordering::Relaxed);
+        }
+        self.peak_pending.fetch_max(pending, Ordering::Relaxed);
+    }
+
+    fn verify_drained(&self, clock: u64) -> Result<()> {
+        let submitted = self.submitted.load(Ordering::Relaxed);
+        let drained = self.drained.load(Ordering::Relaxed);
+        let peak = self.peak_pending.load(Ordering::Relaxed);
+        let write = self.last_write.load(Ordering::Relaxed);
+        let drain = self.last_drain.load(Ordering::Relaxed);
+        println!(
+            "device_queue submitted={submitted} drained={drained} peak_pending={peak} last_write_callback={write} last_drain_callback={drain}"
+        );
+        ensure!(
+            clock == drained && drained == submitted,
+            "设备仍有未消费的媒体帧"
+        );
+        if submitted > 0 {
+            ensure!(
+                peak > 0 && write > 0 && drain > write,
+                "片尾在提交当轮就被计入"
+            );
+        }
+        Ok(())
+    }
+
     fn verify(&self) -> Result<()> {
         ensure!(!self.failed.load(Ordering::Acquire), "CPAL 设备报错");
         ensure!(
@@ -74,7 +116,7 @@ impl Audit {
 }
 
 /// 只观察一段连续播放，不跨越定位、暂停或切轨。异步设备线程可能恰好在 update
-/// 期间提交新块，所以用前后两次已提交帧数夹住播放器时钟，不用墙钟代替设备。
+/// 期间确认新一批已消费帧，所以用前后两次消费计数夹住播放器时钟。
 fn advance(
     player: &mut Player,
     ctx: &egui::Context,
@@ -113,7 +155,7 @@ fn advance(
             let output = (at - origin) / speed.factor();
             ensure!(
                 before <= output + 1e-9 && output <= after + 1e-9,
-                "媒体时钟未跟随已交付样本"
+                "媒体时钟未跟随已离开设备缓冲区的样本"
             );
             if at > previous {
                 readings += 1;
@@ -129,7 +171,7 @@ fn advance(
             max_late = max_late.max(at - end);
             if at - origin >= delta {
                 ensure!(readings > 0 && audit.calls.load(Ordering::Relaxed) > 0);
-                // 此处的差值仅反映已交给界面的帧和已提交的音频，不是显示器或扬声器延迟。
+                // 此处仅对比界面帧与已离开设备缓冲区的音频，无法获知物理输出延迟。
                 println!(
                     "device_phase track={} speed={} rate={} readings={readings} media_ms={:.2} consumed_ms={:.2} wall_ms={:.2} max_update_ms={:.3} opening_ticks={opening_ticks} max_video_late_ms={:.2}",
                     player.track + 1,
@@ -347,7 +389,7 @@ fn silent_device_mux() -> Result<()> {
                 let after = sink.elapsed().0;
                 ensure!(
                     p.origin == 0. && before <= at + 1e-9 && at <= after + 1e-9,
-                    "未跟随交付样本时钟"
+                    "未跟随设备消费时钟"
                 );
                 if at > previous {
                     readings += 1;
@@ -377,7 +419,7 @@ fn silent_device_mux() -> Result<()> {
                 ensure!(white == FLASH.contains(&index), "第 {index} 帧闪烁标志不符");
                 flashes += usize::from(white);
                 // 统计每张新画面首次出现时已过的媒体时间，另统计画面过期仍未替换的时长。
-                // 两者均按设备已提交帧计时，不包含物理显示和声学传播延迟。
+                // 两者均按设备已消费帧计时，不包含物理显示和声学传播延迟。
                 let offset = at - p.source.frame_starts[index];
                 ensure!(offset >= -1e-9, "提前交付了未来画面");
                 max_start = max_start.max(offset);
@@ -429,6 +471,7 @@ fn silent_device_mux() -> Result<()> {
         .load(Ordering::Relaxed);
     let error = consumed as f64 / f64::from(rate) - SECONDS;
     audit.released()?;
+    audit.verify_drained(consumed)?;
     meter.report()?;
     println!(
         "device_mux track=1 gain=0 silent=true rate={rate} callbacks={} readings={readings} consumed={consumed} error_ms={:.4} wall_ms={:.2} max_cpal_lead_us={} frames={} skipped={skipped} flashes={flashes}/14 max_gap_ms={:.2} max_start_offset_ms={:.2} max_video_late_ms={:.2} tail=match released=true",
@@ -501,6 +544,7 @@ fn silent_device_minute_tails() -> Result<()> {
             let clock = state.context("未请求设备")?;
             let rate = clock.rate.load(Ordering::Acquire);
             let delivered = clock.clock.load(Ordering::Relaxed);
+            audit.verify_drained(delivered)?;
             let end = if name == "mux.mp4"
                 || std::env::var("BETTER_CUI_VHS_EXACT").as_deref() == Ok("1")
             {

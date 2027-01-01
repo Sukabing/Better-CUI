@@ -31,7 +31,7 @@ cargo run --release --locked --features metrics -- examples/video.json --preview
 
 - [时间线](../src/media/timeline.rs)从 [MP4 轨道](https://docs.rs/mp4/0.14.0/mp4/struct.Mp4Track.html)展开每个包的解码时刻，叠加[显示偏移](https://developer.apple.com/documentation/quicktime-file-format/composition_offset_atom)，在整数时间基上按显示顺序排序。根据[剪辑表](https://developer.apple.com/documentation/quicktime-file-format/edit_list_atom)处理开头裁剪。解码器仍按包顺序读取，跳转时从可安全重建参考帧的同步点恢复。
 - [播放器](../src/media.rs)按每帧的实际结束时间调度。长保持区间中逐帧按序号移动。进度条最右侧对应最后一帧起点，本例为 2.48 秒。窗口刷新卡顿时可以跳过迟到的帧。
-- [AAC-LC](../src/media/aac.rs)用源采样率去除编码前导和补齐空段。跳转时预解码最多两个包，再连续转换到设备采样率。音频回调按提交的每声道帧数计时，缺数据时送静音并冻结计数。尾块送出后保留最终样本数，再切换到系统计时。
+- [AAC-LC](../src/media/aac.rs)用源采样率去除编码前导和补齐空段。跳转时预解码最多两个包，再连续转换到设备采样率。[Windows 设备时钟](device-output.md)按离开 WASAPI 缓冲区的媒体帧数推进，其他平台按提交帧数计时。缺数据时填充的静音不计入进度。声音提前结束时，播放器保留最终样本数再切换到系统计时。
 - 进程内 H.264 适用范围为单视频轨、常速单段的常见 MP4，支持[直角旋转和镜像](portrait.md)，最大 100 万帧，平均帧率 0.1 到 240，单边最多 4096 像素。AAC-LC 为单轨单声道或立体声。多段剪辑、分片视频等需要兼容解码器。原生 MP4 播放器以视频时长为界，音轨超出视频的部分不会单独续播。
 
 ## WebM 和 MKV 逐帧定位

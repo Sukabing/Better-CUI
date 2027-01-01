@@ -52,6 +52,53 @@ impl View {
 }
 
 impl Canvas {
+    /// LiteGraph 在 Ctrl+Shift 按下鼠标时拦截选择和编辑，手形工具同样适用。
+    /// 垂直移动 100 个逻辑像素改变 1.0 倍率，始终围绕按下位置缩放。
+    /// 松开任一修饰键只暂停缩放，直到松开鼠标前不把本次操作交给下层控件。
+    pub(super) fn drag_zoom(&mut self, res: &egui::Response, pos: Pos2) -> bool {
+        let primary = egui::PointerButton::Primary;
+        if self.drag.is_none()
+            && (res.is_pointer_button_down_on() || res.clicked_by(primary))
+            && let Some(origin) = res.ctx.input(|i| {
+                i.events.iter().rev().find_map(|event| match event {
+                    egui::Event::PointerButton {
+                        pos,
+                        button,
+                        pressed: true,
+                        modifiers,
+                    } if *button == primary
+                        && modifiers.ctrl
+                        && modifiers.shift
+                        && !modifiers.alt =>
+                    {
+                        Some(*pos)
+                    }
+                    _ => None,
+                })
+            })
+        {
+            self.empty_click = None;
+            self.drag = Some(Drag::Zoom(origin, self.zoom));
+        }
+        let Some(Drag::Zoom(origin, initial)) = self.drag else {
+            return false;
+        };
+        let (held, active) = res.ctx.input(|i| {
+            (
+                i.pointer.primary_down() && i.focused,
+                i.modifiers.ctrl && i.modifiers.shift,
+            )
+        });
+        if !held {
+            self.drag = None;
+        } else if active && pos.is_finite() && (pos.y != origin.y || self.zoom != initial) {
+            let target = initial - (pos.y - origin.y) / 100.;
+            self.input_zoom(origin, target / self.zoom);
+        }
+        res.ctx.set_cursor_icon(egui::CursorIcon::ResizeVertical);
+        true
+    }
+
     /// 仅在按键或菜单触发时遍历一次。多选按显式选中的对象取并集，不展开框内节点。
     /// 没有选区时遍历原版 positionableItems 对应的节点、分组、分线点。
     fn frame_bounds(&self, layout: &Geometry, g: &V) -> Option<Rect> {

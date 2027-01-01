@@ -339,6 +339,52 @@ fn loop_video_preserves_paired_input_numbers() -> Result<()> {
 // 点击必须经过原生属性面板，防止按钮只在布局中出现而实际无法命中。
 const RECOVERY: &str = include_str!("../../examples/timeline-recovery.json");
 
+/// UI 跳转只读取当前根图校验过的来源。无效旧索引不影响跳转，
+/// 但断边、字段冲突、切到同编号子图时都不能再显示原来的来源。
+#[test]
+fn timeline_rate_source_click_preserves_both_drafts() -> Result<()> {
+    use super::tests::{gesture, text_control, tick};
+    use super::timeline_recovery::rate_source;
+    let mut doc = parse(RECOVERY)?;
+    let mut meta = offline(&doc["nodes"][0]).unwrap().clone();
+    meta["category"] = json!("Better-CUI/compat");
+    meta["output_node"] = json!(true);
+    doc["nodes"][0]["inputs"][3]["link"] = json!(7);
+    doc["links"] = json!([[7, 92, 0, 1, 3, "FLOAT"]]);
+    doc["nodes"].as_array_mut().unwrap().push(json!({
+        "id":92,"type":"Rate","pos":[850,100],"size":[200,80],
+        "outputs":[{"name":"fps","type":"FLOAT","links":[]}]
+    }));
+    let mut app = App::new(doc.clone(), None, String::new());
+    // 离线控件原本不含执行端口，补齐两个合成节点的 object_info 后再走正式快照入口。
+    meta["output"] = json!(["AUDIO"]);
+    app.use_snapshot(
+        json!({(TIMELINE):meta, "Rate":{"input":{"required":{}},"output":["FLOAT"]}}),
+    )?;
+    let node = &doc["nodes"][0];
+    assert_eq!(rate_source(&app, node).as_deref(), Some("92"));
+    app.sub = Some(0);
+    assert!(rate_source(&app, node).is_none());
+    app.sub = None;
+    app.doc["links"][0][4] = json!(4);
+    assert!(rate_source(&app, node).is_none());
+    app.doc = doc.clone();
+    let mut bad = node.clone();
+    bad["widgets_values_named"]["timeline"] = json!("unmatched");
+    assert!(rate_source(&app, &bad).is_none());
+    let ctx = egui::Context::default();
+    app.inspect_node("1")?;
+    for _ in 0..3 {
+        tick(&ctx, &mut app, vec![]);
+    }
+    let at = text_control(&ctx, &mut app, "查看帧率来源", 1100.);
+    gesture(&ctx, &mut app, at, at);
+    assert_eq!(app.canvas.selected.last(), Some(&1));
+    assert!(app.undo.is_empty() && app.serial == 0);
+    assert_eq!(app.doc, doc);
+    Ok(())
+}
+
 #[test]
 fn timeline_recovery_click_and_reopen() -> Result<()> {
     use super::tests::{gesture, text_control, tick};

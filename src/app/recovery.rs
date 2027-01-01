@@ -70,17 +70,13 @@ fn saved_prompt(doc: &V, gallery: &V) -> Result<String> {
             continue;
         }
         let input = &dest["inputs"][port(edge, 4)?];
-        let body = text(&dest["widgets_values"][0]);
+        let body = crate::extensions::single_display(dest)
+            .context("显示文本为空、存在多个候选或具名值不一致，请手动选图")?;
         ensure!(
             saved.is_none()
                 && input["name"] == "text"
                 && input["type"] == "STRING"
                 && &input["link"] == slot(edge, 0)
-                && list(&dest["widgets_values"]).len() == 1
-                && dest["widgets_values_named"]
-                    .get("text_0")
-                    .is_none_or(|v| v == body)
-                && !body.trim().is_empty()
                 && body.len() <= 65536,
             "显示文本为空、存在多个候选或具名值不一致，请手动选图"
         );
@@ -675,6 +671,16 @@ mod tests {
         assert!(preview.front && preview.plan.as_ref().is_ok_and(|p| p == &plan));
         assert_eq!(app.doc, original);
         assert_eq!(app.serial, 0);
+        // PNG 将一次输出保存为单元素数组。核对执行图而非画布字节，
+        // 因为创建固定副本时还要保留 ShowText 原本的序列化格式。
+        let mut embedded = doc.clone();
+        embedded["nodes"][1]["widgets_values"][0] = json!(["line one\nline two"]);
+        let cached = prepare(&embedded, &cat)?;
+        assert_eq!(cached.api, plan.api);
+        assert_eq!(cached.prompt, plan.prompt);
+        assert_eq!(cached.doc["nodes"][1], embedded["nodes"][1]);
+        embedded["nodes"][1]["widgets_values"][0] = json!(["first", "second"]);
+        assert!(prepare(&embedded, &cat).is_err());
         doc["nodes"][1]["widgets_values_named"]["text_0"] = json!("stale");
         assert!(prepare(&doc, &cat).is_err());
         doc["nodes"][1]["widgets_values_named"] = V::Null;

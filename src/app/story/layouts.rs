@@ -209,13 +209,7 @@ impl Palette {
         if dst["type"] != "ShowText|pysssss" || &dst["inputs"][0]["link"] != slot(link, 0) {
             return None;
         }
-        let cache = &dst["widgets_values"][0];
-        if let Some(named) = dst["widgets_values_named"].get("text_0")
-            && named != cache
-        {
-            return None;
-        }
-        let line = cache.as_str()?.lines().next()?;
+        let line = crate::extensions::single_display(dst)?.lines().next()?;
         let (name, size) = line.split_once("版面=")?.1.split_once('｜')?;
         let mut hits = pages.iter().enumerate().filter(|(_, page)| {
             page.matches(name.trim()) && format!("{}×{}", page.width, page.height) == size.trim()
@@ -318,6 +312,19 @@ fn layout_rejects_invalid_points_and_stale_reports() {
     doc["nodes"][0]["widgets_values"][0] = json!("版面=单格 ｜ 128×64");
     doc["nodes"][0]["widgets_values_named"] = json!({"text_0":"旧记录"});
     assert_eq!(Palette::report(&pages, &doc, &node), None);
+    let report = "版面=单格 ｜ 128×64";
+    doc["nodes"][0]["widgets_values_named"] = json!({"text_0":[report]});
+    doc["nodes"][0]["widgets_values"] = json!([[report]]);
+    assert_eq!(Palette::report(&pages, &doc, &node), Some(0));
+    for values in [
+        json!([[report, report]]),
+        json!([report, report]),
+        json!([[[report]]]),
+    ] {
+        doc["nodes"][0]["widgets_values"] = values;
+        assert_eq!(Palette::report(&pages, &doc, &node), None);
+    }
+    doc["nodes"][0]["widgets_values"] = json!([[report]]);
     doc["nodes"][0]["widgets_values_named"] = V::Null;
     doc["links"][0][2] = json!(0);
     assert_eq!(Palette::report(&pages, &doc, &node), None);
@@ -350,5 +357,100 @@ fn storyboard_catalog_layouts() -> Result<()> {
     app.history(false);
     ensure!(app.doc == doc);
     println!("story_palette pages=196 panels=3 previous=matched apply=ok undo=ok");
+    Ok(())
+}
+
+/// 只读历史目录。分别计数直接读取单条展示文本和命中目录版式的次数。
+/// 上次报告不保证与本轮正文相符。测试不应用版面，也不打印任何用户数据。
+#[test]
+#[ignore = "需要 PNG 历史目录与含授权版式的离线节点目录"]
+fn historical_show_text() -> Result<()> {
+    let mut dirs = vec![std::path::PathBuf::from(
+        std::env::var_os("BETTER_CUI_PNG_HISTORY").context("缺少 PNG 目录")?,
+    )];
+    let catalog = crate::compat::read_catalog(std::path::Path::new(
+        &std::env::var_os("BETTER_CUI_STORY_CATALOG").context("缺少版式目录")?,
+    ))?;
+    let (mut files, mut reports, mut matched, mut unique, mut gallery, mut prompts) =
+        (0, 0, 0, 0, 0, 0);
+    let mut names = std::collections::BTreeSet::new();
+    let (mut reviews, mut direct_pages, mut direct_texts) = (0, 0, 0);
+    while let Some(dir) = dirs.pop() {
+        for entry in std::fs::read_dir(dir)? {
+            let entry = entry?;
+            let ty = entry.file_type()?;
+            if ty.is_dir() {
+                dirs.push(entry.path());
+            } else if ty.is_file()
+                && entry
+                    .path()
+                    .extension()
+                    .is_some_and(|ext| ext.eq_ignore_ascii_case("png"))
+            {
+                files += 1;
+                let Ok(doc) = crate::graph::load(&entry.path()) else {
+                    continue;
+                };
+                // 在内存副本中模拟逐个选择「采用画布文字」。分别报告无需选择的
+                // 命中数和选择后的总数，不能把显式解决冲突计为自动恢复。
+                let mut reviewed = doc.clone();
+                for n in reviewed["nodes"].as_array_mut().unwrap() {
+                    if let Some(new) = crate::app::show_cache::resolved(n, true) {
+                        ensure!(crate::extensions::single_display(n).is_none());
+                        ensure!(crate::extensions::single_display(&new).is_some());
+                        reviews += 1;
+                        *n = new;
+                    }
+                }
+                for node in list(&doc["nodes"]) {
+                    if node["type"] == crate::multiline::JSON_PAGE {
+                        reports += 1;
+                        direct_pages +=
+                            usize::from(Palette::read(&catalog, &doc, node).previous.is_some());
+                        let palette = Palette::read(&catalog, &reviewed, node);
+                        ensure!(!palette.pages.is_empty(), "离线目录没有版式");
+                        if let Some(index) = palette.previous {
+                            matched += 1;
+                            let page = &palette.pages[index];
+                            names.insert(page.id.clone());
+                            // 只验证能否像用户一样点选，不把旧记录当成版式算法的答案。
+                            if let Ok(data) =
+                                serde_json::from_str::<V>(text(&node["widgets_values"][0]))
+                                && list(&data["panels"]).len() == page.panels.len()
+                                && page.fits(&data["layout"])
+                                && !palette.overridden
+                            {
+                                unique += 1;
+                            }
+                        }
+                    } else if node["type"] == crate::board::CLASS {
+                        gallery += 1;
+                        for link in list(&doc["links"])
+                            .iter()
+                            .filter(|l| slot(l, 1) == &node["id"] && slot(l, 2) == 1)
+                        {
+                            let found = |graph: &V| {
+                                list(&graph["nodes"]).iter().any(|dst| {
+                                    &dst["id"] == slot(link, 3)
+                                        && &dst["inputs"][0]["link"] == slot(link, 0)
+                                        && crate::extensions::single_display(dst).is_some()
+                                })
+                            };
+                            if found(&reviewed) {
+                                direct_texts += usize::from(found(&doc));
+                                prompts += 1;
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    println!(
+        "png_display files={files} reviews={reviews} direct_pages={direct_pages} direct_texts={direct_texts} story={reports} matched={matched} applicable={unique} distinct={} galleries={gallery} nonempty={prompts}",
+        names.len()
+    );
+    ensure!(matched > 0 && unique > 0 && prompts > 0, "未覆盖分镜与图库");
     Ok(())
 }

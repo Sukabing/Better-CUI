@@ -18,6 +18,37 @@ pub fn lora_list(class: &str) -> bool {
 pub const TRIGGER: &str = "TriggerWord Toggle (LoraManager)";
 pub const PROMPTS: &str = "easy promptList";
 pub const SHOW: &str = "ShowText|pysssss";
+
+/// 一项可以是纯文本，或由 ShowText.notify 保存的一项运行结果。
+pub(crate) fn display_item(v: &V) -> Option<&str> {
+    match v {
+        V::Array(items) if items.len() == 1 => items[0].as_str(),
+        _ => v.as_str(),
+    }
+}
+
+/// ShowText 的工作流文件常存一条字符串，PNG 内嵌画布也会保留上次运行的
+/// 单元素列表。只在读出唯一文本时拆掉这一层，不拼接批次或修改工作流本身。
+/// 具名副本即使采用另一种包装，正文也须逐字节相同。
+pub(crate) fn single_display(node: &V) -> Option<&str> {
+    let [value] = list(&node["widgets_values"]) else {
+        return None;
+    };
+    let body = display_item(value)?;
+    if node["type"] != SHOW || body.trim().is_empty() {
+        return None;
+    }
+    let named = &node["widgets_values_named"];
+    if !named.is_null() {
+        let fields = named.as_object()?;
+        for (key, value) in fields {
+            if key.starts_with("text_") && (key != "text_0" || display_item(value) != Some(body)) {
+                return None;
+            }
+        }
+    }
+    Some(body)
+}
 const META: &str = "__lm_autocomplete_meta_text";
 
 /// 插件保存的 ID 顺序优先。早期版本没有隐藏的自动补全信息；禁止硬编码

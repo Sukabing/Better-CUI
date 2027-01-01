@@ -2,6 +2,16 @@
 
 [复测脚本](../scripts/compat/mmaudio_real.py)会启动一个独立的 ComfyUI，加载 [Kijai 的标准 MMAudio 节点](https://github.com/kijai/ComfyUI-MMAudio/tree/841b307095f3cdc448d940a5787bc36706e49f1d)和[时间线兼容节点](mmaudio-mux.md)。脚本在本机 18225 端口提交一条合成测试图，也可显式指定本机时间线兼容副本，核对它的连线。只用本地已备妥的模型，无需提供个人工作流、视频或提示词。
 
+## 直接验证原件
+
+指定原件作为 --workflow，另加 --compare-workflow 指向留存的兼容副本。脚本会用本次临时服务的同一份节点声明分别导出两图。比较发生在移除标题、置换文件、提示词和种子之前。只有全图一致，才对第一份图继续执行下文的参数检查。对照图不会排队。不要把两份本地工作流加入公开仓库。
+
+~~~powershell
+& $python scripts/compat/mmaudio_real.py --models $models --plugin-zip $plugin --vocoder-config $config --workflow $original --compare-workflow $copy --exe $exe --minute --vhs-exact --no-wmi
+~~~
+
+[时间线接线对照](timeline-wired.md)单独测试了断线、编辑参数、重新保存与原版浏览器读回。这里使用真实后端和小模型检查兼容时间线与 VHS，私有插件仍需另行核验。
+
 ## 准备环境
 
 先准备项目的 [ComfyUI 隔离环境](compatibility.md)，并让测试进程可以找到 `ffmpeg` 和 `ffprobe`。下面是已跑通的依赖组合。建议使用独立的 Python 环境，在该环境内安装依赖，避免改动常用的 ComfyUI。

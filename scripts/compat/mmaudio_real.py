@@ -179,25 +179,37 @@ def stage_vhs(plugins, exact=False):
         path.write_bytes(data)
 
 
-def workflow_graph(work, exe, workflow, catalog, precision, minute=False):
-    """只在本机读取兼容副本。核对 Rust 导出的全图，只允许已知的合成测试参数进入 /prompt。"""
+def export_local(work, exe, workflow, definitions):
+    """用当前隔离服务的声明导出，保留全部节点元数据，仅用于本机比较。"""
     # 原图引用的原片并不在隔离服务中。只导出，不要求当前服务能打开原片。
     # 捕获并丢弃程序诊断，以免原片路径、提示词或节点标题被写进公开日志。
-    definitions = work / "object_info.json"
-    definitions.write_text(json.dumps(catalog), "utf8")
     exported = work / "api.json"
     result = subprocess.run([exe, workflow, "--catalog", definitions, "--export-api", exported],
                             timeout=45, cwd=work, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-    if result.returncode:
-        raise RuntimeError("本地导出失败，请核对副本与节点目录")
     try:
-        raw = json.loads(exported.read_bytes())
+        if result.returncode:
+            raise RuntimeError("本地导出失败，请核对时间线与节点目录")
+        return json.loads(exported.read_bytes())
     finally:
-        exported.unlink()
+        exported.unlink(missing_ok=True)
+
+
+def workflow_graph(work, exe, workflow, catalog, precision, minute=False, compare=None):
+    """先逐项核对原图与副本，再用合成参数替换所有个人内容。绝不提交第二张图。"""
+    definitions = work / "object_info.json"
+    definitions.write_text(json.dumps(catalog), "utf8")
+    raw = export_local(work, exe, workflow, definitions)
+    if compare is not None:
+        # 对比必须发生在清理元数据、替换时间线和种子之前。排序仅消除映射键顺序，
+        # 保留列表、字符串空白、数值类型等差异，失败时不打印带私人内容的 diff。
+        other = export_local(work, exe, compare, definitions)
+        if json.dumps(raw, sort_keys=True) != json.dumps(other, sort_keys=True):
+            raise ValueError("原件与对照图执行参数或元数据不一致，未提交")
+        print(f"mmaudio_graph nodes={len(raw)} before_redaction=identical", flush=True)
     # 丢弃 _meta。按类别和实际连线辨别两个 PreviewAny，不依赖用户图的编号及数组顺序。
     prompt = {i: {"class_type": node["class_type"], "inputs": node["inputs"]} for i, node in raw.items()}
     if len(prompt) != 11 or not all(i.isascii() and i.isdecimal() for i in prompt):
-        raise ValueError("只支持包含 11 个 API 节点的时间线副本")
+        raise ValueError("只支持包含 11 个 API 节点的时间线工作流")
 
     def one(kind, source=None):
         matches = [i for i, n in prompt.items() if n["class_type"] == kind
@@ -235,7 +247,7 @@ def workflow_graph(work, exe, workflow, catalog, precision, minute=False):
     for i, fields in replacements.items():
         inputs = prompt[i]["inputs"]
         if any(type(inputs.get(k)) is not type(v) for k, v in fields.items()):
-            raise ValueError("副本的输入文件、采样或输出字段格式不符")
+            raise ValueError("时间线的输入文件、采样或输出字段格式不符")
         inputs.update(fields)
 
     expected = {
@@ -260,7 +272,7 @@ def workflow_graph(work, exe, workflow, catalog, precision, minute=False):
             raise ValueError(f"{prompt[i]['class_type']} 的参数或连线与预期不符，未提交")
     roots = {i for i, node in prompt.items() if catalog[node["class_type"]]["output_node"]}
     if roots != {audio, combine, mux, report, preview}:
-        raise RuntimeError("时间线副本需要 5 个输出节点")
+        raise RuntimeError("时间线工作流需要 5 个输出节点")
     return prompt, (audio, combine, mux, report, preview)
 
 
@@ -411,7 +423,8 @@ def execute(work, account, server, precision, args):
         for name in ("VHS_LoadVideo", "VHS_VideoInfoLoaded", "VHS_VideoCombine"):
             if catalog.get(name, {}).get("python_module") != f"custom_nodes.{VHS}":
                 raise RuntimeError(f"未载入原版 {name}，请检查 VHS 依赖")
-        prompt, ids = workflow_graph(work, args.exe, args.workflow, catalog, precision, args.minute)
+        prompt, ids = workflow_graph(work, args.exe, args.workflow, catalog, precision, args.minute,
+                                     args.compare_workflow)
         _, _, mux, report, _ = ids
     else:
         prompt = graph(precision)
@@ -480,7 +493,8 @@ def main():
     parser.add_argument("--models", type=Path, required=True, help="本地受信任的 MMAudio 权重目录")
     parser.add_argument("--plugin-zip", type=Path, help="固定提交的官方 ZIP")
     parser.add_argument("--vocoder-config", type=Path, help="单独存放的官方 BigVGAN 配置，校验固定摘要")
-    parser.add_argument("--workflow", type=Path, help="本地 MMAudio 时间线兼容副本，启用脱敏的 VHS 全图验证")
+    parser.add_argument("--workflow", type=Path, help="本地 MMAudio 时间线原件或副本，启用脱敏的 VHS 全图验证")
+    parser.add_argument("--compare-workflow", type=Path, help="在脱敏前比对另一份工作流，导出图不一致时停止")
     parser.add_argument("--vhs-exact", action="store_true", help="在本次隔离服务中应用 VHS 逐采样点混流，要求音轨等长")
     parser.add_argument("--minute", action="store_true", help="核对五段时间边界并测试一分钟合成片，需指定 --workflow")
     parser.add_argument("--temp-root", type=Path, default=ROOT / "target", help="本次独立服务使用的临时父目录")
@@ -498,6 +512,12 @@ def main():
         parser.error("--minute 需同时提供 --workflow 和 --exe")
     if bool(args.workflow) != bool(args.exe):
         parser.error("--workflow 与 --exe 需同时指定")
+    if args.compare_workflow:
+        if not args.workflow:
+            parser.error("--compare-workflow 需要 --workflow")
+        args.compare_workflow = args.compare_workflow.resolve(strict=True)
+        if args.compare_workflow.samefile(args.workflow):
+            parser.error("对照文件与输入文件相同")
     if args.workflow:
         args.workflow = args.workflow.resolve(strict=True)
         args.exe = args.exe.resolve(strict=True)

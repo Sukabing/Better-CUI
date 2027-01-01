@@ -103,7 +103,10 @@ pub(crate) fn conflict(n: &V, meta: &V) -> Option<&'static str> {
         if named.get(k).is_some_and(|other| other != v) {
             return Some(ORDER);
         }
-        if k == "control_after_generate" {
+        // 对于已核实的接线旧稿，fps 格仅存放离线文字。此处只判断表单协议，
+        // 编译时仍要求有效的 FLOAT 边，绝不将这格文字作为帧率提交。
+        if k == "control_after_generate" || (k == "fps" && crate::loop_video::wired_draft(n, meta))
+        {
             continue;
         }
         let valid = match text(&prompt::spec(meta, k)[0]) {

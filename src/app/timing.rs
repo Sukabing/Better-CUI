@@ -376,7 +376,7 @@ impl Editor {
             ));
     }
 
-    fn panel(&mut self, ctx: &egui::Context, ui: &mut Ui) {
+    fn panel(&mut self, ctx: &egui::Context, ui: &mut Ui, app: &App) {
         ui.horizontal_wrapped(|ui| {
             ui.heading("音频时段");
             if let Some(row) = self.rows.get(self.active) {
@@ -384,7 +384,9 @@ impl Editor {
             }
         });
         ui.label("拖动色条平移时段，拖动两端调整范围。时间单位为秒。");
-        if loop_video::invalid(&self.before) {
+        if let Some(id) = timeline_recovery::rate_source(app, &self.before) {
+            ui.colored_label(BLUE, format!("编辑现稿 · 帧率来自 #{id} · 备用栏原文不变"));
+        } else if loop_video::invalid(&self.before) {
             ui.colored_label(
                 C::LIGHT_YELLOW,
                 "仅编辑现稿。原帧率栏和生成策略仍需在属性中核对。",
@@ -575,9 +577,9 @@ impl App {
                 egui::ScrollArea::vertical()
                     .id_salt(("audio-spans", edit.session))
                     .max_height(height)
-                    .show(ui, |ui| edit.panel(ctx, ui));
+                    .show(ui, |ui| edit.panel(ctx, ui, self));
             } else {
-                edit.panel(ctx, ui);
+                edit.panel(ctx, ui, self);
             }
             edit.footer(ui)
         });

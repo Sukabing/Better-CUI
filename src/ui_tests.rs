@@ -2251,10 +2251,13 @@ fn route_mixed_selection_drag_delete_and_pack() {
     assert!((p[1] - n[1] + 98.).abs() < 0.001);
     a.history(false);
     assert_eq!(a.doc, before);
+    // 与 LiteGraph 一致，空白处按 Ctrl 拖动才是框选，按 Shift 拖动会平移视口。
     tick(
         &ctx,
         &mut a,
-        vec![Input::ModifiersChanged(Modifiers::SHIFT)],
+        vec![Input::ModifiersChanged(
+            Modifiers::COMMAND | Modifiers::CTRL,
+        )],
     );
     let start = point(&a, 310., 70.);
     let end = point(&a, 874., 570.);

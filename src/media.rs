@@ -303,7 +303,8 @@ impl Cadence {
 }
 
 /// 暂停时保留当前画面。顺序播放和每一次跳转都有各自的管道，旧管道
-/// 的迟到帧无法覆盖跳转结果。音频启用后以实际提交给声卡的样本为时钟。
+/// 的迟到帧无法覆盖跳转结果。音频启用后以声卡样本为时钟，Windows 按
+/// 已离开 WASAPI 缓冲区的帧数推进，其他平台按提交帧数推进。
 pub struct Player {
     /// 暂停和片尾会释放管道，仍需记住最后一张画面的实际来源。
     backend: &'static str,
@@ -637,7 +638,7 @@ impl Player {
             audio.set_volume(self.volume);
         }
     }
-    /// 设备反馈的是已消费的输出秒数，墙钟也是实际秒数，只在这里换算为媒体时间。
+    /// 设备时钟和墙钟均以输出秒数计量，只在这里换算为媒体时间。
     fn advance_clock(&mut self, now: Instant, audio: Option<(f64, bool)>) {
         if let Some(start) = self.clock {
             let (elapsed, ended) =
@@ -718,7 +719,7 @@ impl Player {
             }
             // CPU 忙时允许跳过已经解出的过期画面，但不能让播放进度一直超前，
             // 提前循环会让整个片尾永远不可见。无音轨时把时钟限制在已解帧的边界，
-            // 一旦队列追上就按原始时间表继续。声卡在播放时仍由实际送出的样本计时。
+            // 一旦队列追上就按原始时间表继续。声卡在播放时仍由设备时钟计时。
             if self.playing
                 && !self.waiting
                 && !v.done
