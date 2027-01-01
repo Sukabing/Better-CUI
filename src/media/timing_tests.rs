@@ -705,3 +705,28 @@ fn speed_menu_pointer_and_mute() -> Result<()> {
     assert!(!p.looping && !p.playing);
     Ok(())
 }
+
+/// 让主线程停在事件等待中。不能依赖定时轮询或鼠标移动才能看见新定位的帧。
+#[test]
+fn seek_wakes_window_when_frame_is_ready() -> Result<()> {
+    let ctx = Context::default();
+    for _ in 0..3 {
+        let _ = ctx.run_ui(Default::default(), |_| {});
+    }
+    let (tx, rx) = std::sync::mpsc::channel();
+    let owner = thread::current().id();
+    ctx.set_request_repaint_callback(move |event| {
+        if thread::current().id() != owner && event.delay.is_zero() {
+            let _ = tx.send(());
+        }
+    });
+    let mut p = Player::new(load("reorder")?, 640);
+    p.playing = false;
+    p.seek(1.65);
+    p.update(&ctx);
+    rx.recv_timeout(Duration::from_secs(5))?;
+    p.update(&ctx);
+    assert_eq!(number(p.frame.as_ref().unwrap()), 12);
+    assert!(!p.waiting && p.decoder.is_none() && p.audio.is_none());
+    Ok(())
+}

@@ -1,4 +1,5 @@
 """用已安装的原版 Canvas 预览控件测量批量输出，仅在临时 CPU 服务执行项目的无模型示例。"""
+import argparse
 import json
 import subprocess
 from pathlib import Path
@@ -21,7 +22,7 @@ CASES = [
 ]
 
 
-def exercise(user, account, env):
+def exercise(user, account, env, *, test_exe=None):
     with sync_playwright() as pw:
         browser = pw.chromium.launch(channel="msedge", headless=True,
             args=["--disable-gpu", "--disable-background-networking"])
@@ -120,12 +121,30 @@ def exercise(user, account, env):
     path=user.parent/"reference.json"
     path.write_text(json.dumps(cases),"utf8")
     print("browser_batch",len(cases),"size_labels",sum(bool(c['label']) for c in cases),flush=True)
-    subprocess.run(["cargo","test","--locked","--offline","--release","--features","metrics",
-                    "--","batch_grid_original","batch_roundtrip_and_keyboard","--ignored","--nocapture","--test-threads=1"],cwd=ROOT,check=True,
-                    env={**env,"BETTER_CUI_BATCH_RECTS":str(path),"BETTER_CUI_BATCH_ACCOUNT":account,
-                         "BETTER_CUI_TEST_SERVER":URL})
+    # 可直接核对待发布版本的测试程序，避免已有二进制与 Cargo 重新选择的构建混用。
+    command = ([test_exe] if test_exe else
+               ["cargo", "test", "--locked", "--offline", "--release", "--features", "metrics", "--"])
+    tests = ["app::relink_probe::batch_grid::batch_grid_original_backend",
+             "app::tests::batch_roundtrip_and_keyboard",
+             "gallery::batch_grid::tests::batch_grid_original"]
+    run = subprocess.run([*command, "--exact", *tests,
+                          "--ignored", "--nocapture", "--test-threads=1"], cwd=ROOT,
+                         env={**env, "BETTER_CUI_BATCH_RECTS": str(path), "BETTER_CUI_BATCH_ACCOUNT": account,
+                              "BETTER_CUI_TEST_SERVER": URL},
+                         stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+    report = run.stdout.decode("utf8", "replace")
+    print(report, end="")
+    run.check_returncode()
+    if "test result: ok. 3 passed;" not in report:
+        raise RuntimeError("未执行完整的三项批量预览测试")
 
 
 if __name__=="__main__":
+    from functools import partial
+
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--test-exe", type=Path, help="直接运行已编译的 metrics 测试程序")
+    args = parser.parse_args()
+    binary = args.test_exe.resolve(strict=True) if args.test_exe else None
     with TemporaryDirectory(prefix="better-cui-grid-") as tmp:
-        check(Path(tmp), exercise)
+        check(Path(tmp), partial(exercise, test_exe=binary))

@@ -385,6 +385,11 @@ impl Drop for Video {
         self.pipe.take();
     }
 }
+struct Delivery {
+    playing: bool,
+    looping: bool,
+    first: Option<egui::Context>,
+}
 impl Video {
     /// 仅在本轮 poll 已返回过画面后使用。即便队列已经关闭，这个值仍是
     /// 最后交给界面的画面的右开时间边界，不受播放时钟或预读进度影响。
@@ -423,6 +428,22 @@ impl Video {
         self.loop_end.is_some_and(|end| self.next >= end)
     }
 
+    pub(super) fn for_player(p: &Player, ctx: &egui::Context) -> Result<Self> {
+        Self::launch(
+            &p.source.path,
+            p.info,
+            &p.source.frame_starts,
+            p.video_position(),
+            p.edge,
+            Delivery {
+                playing: p.playing,
+                looping: p.looping && (p.muted || !p.info.has_audio()),
+                first: Some(ctx.clone()),
+            },
+        )
+    }
+
+    #[cfg(test)]
     pub fn open(
         path: &Path,
         info: Info,
@@ -431,6 +452,32 @@ impl Video {
         edge: usize,
         playing: bool,
         looping: bool,
+    ) -> Result<Self> {
+        Self::launch(
+            path,
+            info,
+            starts,
+            seconds,
+            edge,
+            Delivery {
+                playing,
+                looping,
+                first: None,
+            },
+        )
+    }
+
+    fn launch(
+        path: &Path,
+        info: Info,
+        starts: &[f64],
+        seconds: f64,
+        edge: usize,
+        Delivery {
+            playing,
+            looping,
+            mut first,
+        }: Delivery,
     ) -> Result<Self> {
         let cancel = Arc::new(AtomicBool::new(false));
         if matches!(info.codec, Codec::Animation | Codec::OpenH264) {
@@ -445,56 +492,77 @@ impl Video {
             let webp = path
                 .extension()
                 .is_some_and(|ext| ext.eq_ignore_ascii_case("webp"));
-            let file = std::fs::File::open(path)?;
+            let path = path.to_owned();
             // 大图连续播放时，在第二个独立句柄上预读下一同步段。try_clone
             // 共享文件位置，两个读取器会互相干扰。暂停定位和悬停预览不预读。
-            let prefetch = (playing
+            let prefetch = playing
                 && edge >= 1920
                 && info.large_avc()
                 && info.fps >= 24.
-                && std::thread::available_parallelism().is_ok_and(|n| n.get() >= 4))
-            .then(|| std::fs::File::open(path).ok())
-            .flatten();
-            let repeat = looping && prefetch.is_some();
+                && std::thread::available_parallelism().is_ok_and(|n| n.get() >= 4);
+            let repeat = looping && prefetch;
             let (tx, rx) = mpsc::sync_channel(2);
             let (err, error) = mpsc::channel();
             let worker = cancel.clone();
             let alpha = info.codec == Codec::Animation;
             let last_frame = starts.last().copied();
             std::thread::spawn(move || {
-                // 暂停定位只需要目标帧。即使 UI 还没轮询，也立即结束解码，
-                // 释放文件、参考帧和像素转换缓冲，避免填满队列再等接收端销毁。
-                let send = |packet| tx.send(packet).is_ok() && playing;
-                let result = if alpha {
-                    animation::stream(file, webp, seconds, size, &worker, |(end, raw)| {
-                        send((
-                            end,
-                            ColorImage::from_rgba_unmultiplied(size, &raw),
-                            "in_process_animation",
-                        ))
-                    })
-                } else {
-                    // 声音比画面长时，尾帧保持到播放器时间线结束。两种 CPU
-                    // 解码器和跨循环预读共用这个边界，不消耗下一轮的首帧。
-                    avc::play(
-                        file,
-                        prefetch,
-                        repeat,
-                        seconds,
-                        size,
-                        &worker,
-                        |(end, frame, backend)| {
-                            let until = if last_frame.is_some_and(|last| end > last) {
-                                end.max(info.seconds)
-                            } else {
-                                end
-                            };
-                            send((until, frame, backend))
-                        },
-                    )
-                };
+                // 文件打开也可能遇到慢盘。只在工作线程取句柄，避免阻塞事件循环。
+                let result = (|| -> Result<()> {
+                    if worker.load(Ordering::Relaxed) {
+                        return Ok(());
+                    }
+                    let file = std::fs::File::open(&path)?;
+                    let prefetch = prefetch.then(|| std::fs::File::open(&path).ok()).flatten();
+                    // 暂停定位只需要目标帧。即使 UI 还没轮询，也立即结束解码，
+                    // 释放文件、参考帧和像素转换缓冲，避免填满队列再等接收端销毁。
+                    if worker.load(Ordering::Relaxed) {
+                        return Ok(());
+                    }
+                    let mut send = |packet| {
+                        if tx.send(packet).is_err() {
+                            return false;
+                        }
+                        // 首帧可用时主动唤醒。后续仍按时间表显示，预读帧不能造成持续重绘。
+                        if let Some(ctx) = first.take() {
+                            ctx.request_repaint()
+                        }
+                        playing
+                    };
+                    if alpha {
+                        animation::stream(file, webp, seconds, size, &worker, |(end, raw)| {
+                            send((
+                                end,
+                                ColorImage::from_rgba_unmultiplied(size, &raw),
+                                "in_process_animation",
+                            ))
+                        })
+                    } else {
+                        // 声音比画面长时，尾帧保持到播放器时间线结束。两种 CPU
+                        // 解码器和跨循环预读共用这个边界，不消耗下一轮的首帧。
+                        avc::play(
+                            file,
+                            prefetch,
+                            repeat,
+                            seconds,
+                            size,
+                            &worker,
+                            |(end, frame, backend)| {
+                                let until = if last_frame.is_some_and(|last| end > last) {
+                                    end.max(info.seconds)
+                                } else {
+                                    end
+                                };
+                                send((until, frame, backend))
+                            },
+                        )
+                    }
+                })();
                 if let Err(e) = result {
                     let _ = err.send(format!("{e:#}"));
+                    if let Some(ctx) = first.take() {
+                        ctx.request_repaint()
+                    }
                 }
             });
             return Ok(Self {

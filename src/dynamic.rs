@@ -7,6 +7,7 @@ use crate::{
 use anyhow::{Context as _, Result, ensure};
 use serde_json::{Value as V, json};
 pub const TYPE: &str = "COMFY_DYNAMICCOMBO_V3";
+pub(crate) mod talk;
 pub fn enabled(meta: &V) -> bool {
     prompt::fields(meta).any(|(_, s)| s[0] == TYPE)
 }
@@ -169,14 +170,20 @@ fn arrange_reference(ports: &mut Vec<V>, mapping: &mut [Option<usize>]) {
     if !ports.iter().any(|p| p["name"] == "resize_type.match") {
         ports.push(json!({"name":"resize_type.match","type":"IMAGE,MASK","link":null}));
     }
-    let mut order: Vec<_> = ports.drain(..).enumerate().collect();
-    order.sort_by_key(|(_, p)| match text(&p["name"]) {
+    arrange(ports, mapping, |p| match text(&p["name"]) {
         "input" => 0,
         "resize_type" => 1,
         "resize_type.match" => 2,
         "resize_type.crop" => 3,
         _ => 4,
     });
+}
+
+/// 在已过滤的输入序列上做稳定排序，并把“旧槽到过滤后槽”的映射合成为
+/// “旧槽到最终槽”。调用方给相同优先级的普通输入仍保留原先相对顺序。
+fn arrange(ports: &mut Vec<V>, mapping: &mut [Option<usize>], rank: impl Fn(&V) -> usize) {
+    let mut order: Vec<_> = ports.drain(..).enumerate().collect();
+    order.sort_by_key(|(_, p)| rank(p));
     let mut positions = vec![0; order.len()];
     for (old, port) in order {
         positions[old] = ports.len();
@@ -226,6 +233,11 @@ pub fn rebuild(node: &mut V, meta: &V, old: &[String]) -> Result<Vec<Option<usiz
     let loop_start = node["type"] == "StartLoop" && crate::graph::loop_ports::start_schema(meta);
     let list_mode = loop_start && out.iter().any(|f| f.name == "mode" && f.value == "List");
     let resize = node["type"] == "ResizeImageMaskNode" && resize_schema(meta);
+    let talk = node["type"] == talk::CLASS && talk::schema(meta);
+    let duet = talk
+        && out
+            .iter()
+            .any(|f| f.name == "mode" && f.value == "two_speakers");
     let reference = resize
         && out
             .iter()
@@ -238,7 +250,8 @@ pub fn rebuild(node: &mut V, meta: &V, old: &[String]) -> Result<Vec<Option<usiz
         let name = text(&p["name"]);
         let unused = (old.iter().any(|k| k == name) && !out.iter().any(|f| f.name == name))
             || (loop_start && name == "mode.list" && !list_mode)
-            || (resize && name == "resize_type.match" && !reference);
+            || (resize && name == "resize_type.match" && !reference)
+            || (talk && !duet && talk::port(name));
         ensure!(
             p["link"].is_null() || !unused,
             "请先断开受动态选项影响的输入连线"
@@ -263,6 +276,9 @@ pub fn rebuild(node: &mut V, meta: &V, old: &[String]) -> Result<Vec<Option<usiz
     }
     if reference {
         arrange_reference(&mut inputs, &mut mapping);
+    }
+    if duet {
+        talk::arrange_ports(&mut inputs, &mut mapping);
     }
     node["inputs"] = V::Array(inputs);
     Ok(mapping)

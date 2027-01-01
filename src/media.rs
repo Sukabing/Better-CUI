@@ -530,7 +530,7 @@ impl Player {
     pub fn seek(&mut self, t: f64) {
         self.scrubbing = false;
         self.decoder = None;
-        self.audio = None;
+        self.replace_audio();
         let last = if self.has_audio_tail() {
             self.info.seconds
         } else if let Some(&start) = self.source.frame_starts.last() {
@@ -609,11 +609,24 @@ impl Player {
         // 恢复播放，也必须重开连续流，以免把单帧管道的结束误判为片尾。
         self.decoder = None;
     }
+    /// 先标记换源，再通过 Drop 通知设备线程。保留输出设备不等于沿用解码器，
+    /// 下一轮始终从新的媒体位置与零消费计数开始。
+    fn replace_audio(&mut self) {
+        #[cfg(windows)]
+        if self.playing
+            && !self.muted
+            && let Some(sink) = &self.audio
+        {
+            sink.replacing();
+        }
+        self.audio = None;
+    }
+
     /// 控件在 update 之后执行。以当前可见位置为新起点，不把新速度套在过去的时间上。
-    /// 视频队列仍按源时间排序，可以沿用。旧声卡流及其变速队列必须一起释放。
+    /// 视频队列仍按源时间排序，可以沿用。音频块和变速队列必须一起替换。
     fn reset_clock(&mut self) {
         self.origin = self.at;
-        self.audio = None;
+        self.replace_audio();
         self.clock = None;
     }
     fn set_speed(&mut self, speed: Speed) {
@@ -655,6 +668,7 @@ impl Player {
     /// 仅在播放时钟创建前打开设备，避免较短音轨结束后又从头播放。
     fn prepare_audio(&mut self) {
         if self.playing
+            && !self.scrubbing
             && self.clock.is_none()
             && self.audio.is_none()
             && !self.muted
@@ -693,15 +707,7 @@ impl Player {
             // 恢复播放时视频可能要从同步点重建参考帧。保留暂停画面，
             // 直到目标帧真正到达再启动播放时钟。提前打开的声卡此时仍只提交静音。
             self.waiting = true;
-            self.decoder = Some(decode::Video::open(
-                &self.source.path,
-                self.info,
-                &self.source.frame_starts,
-                self.video_position(),
-                self.edge,
-                self.playing,
-                self.looping && (self.muted || !self.info.has_audio()),
-            )?);
+            self.decoder = Some(decode::Video::for_player(self, ctx)?);
         }
         if let Some(error) = self.audio.as_ref().and_then(audio::Sink::error) {
             // 设备启动失败或被移除。保留当前画面和进度，允许用户重试新默认设备。
@@ -939,5 +945,9 @@ impl Player {
                 "播放速度"
             });
         });
+        // 控件在本帧的 update 之后运行。已明确恢复播放或开启声音时立即准备，
+        // 让设备初始化与本帧的 CPU 绘制重叠。拖动中、暂停和静音时都不开设备。
+        // PCM 的消费仍须等 advance 确认目标画面已经交付。
+        self.prepare_audio();
     }
 }

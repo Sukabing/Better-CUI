@@ -44,7 +44,11 @@ def main():
                         help="额外连接 Windows 默认输出设备，以零增益核对采样时钟，需 metrics 测试程序")
     parser.add_argument("--second-output", action="store_true",
                         help="在 --device-clock 中改用第二个真实播放端点，两个端点均只发送静音")
+    parser.add_argument("--startup", action="store_true",
+                        help="配合 --device-clock 分解五次首帧启动并交替比较重开设备和复用流")
     args = parser.parse_args()
+    if args.startup and not args.device_clock:
+        parser.error("--startup 需要 --device-clock")
     if args.second_output and not args.device_clock:
         parser.error("--second-output 需要 --device-clock")
     exe = args.test_exe.resolve(strict=True)
@@ -64,22 +68,39 @@ def main():
             env.update(BETTER_CUI_INTERNAL_ONLY="1", BETTER_CUI_DEVICE_CLOCK="1",
                        BETTER_CUI_SECOND_OUTPUT="1" if args.second_output else "0",
                        BETTER_CUI_DEVICE_DUAL=str(Path(tmp) / "second-default.mp4"))
-            result = subprocess.run([exe, "--exact", "media::audio::device_clock::silent_device_transport",
-                                     "--ignored", "--nocapture", "--test-threads=1"], env=env,
-                                    stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=90)
-            text = result.stdout.decode("utf8", "replace")
-            print(text, end="")
-            result.check_returncode()
+            def device_test(name):
+                result = subprocess.run([exe, "--exact", f"media::audio::device_clock::{name}",
+                                         "--ignored", "--nocapture", "--test-threads=1"], env=env,
+                                        stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=90)
+                report = result.stdout.decode("utf8", "replace")
+                print(report, end="")
+                result.check_returncode()
+                if "1 passed" not in report:
+                    raise RuntimeError(f"未执行设备测试 {name}")
+                return report
+
+            text = device_test("silent_device_transport")
             phases = re.findall(r"device_phase track=(\d+) speed=([\d.]+) rate=[1-9]\d* readings=[1-9]\d*", text)
             if (phases != [("2", "1"), ("2", "1"), ("1", "1"), ("1", "1"), ("1", "0.5"),
                            ("1", "0.5"), ("1", "2")]
                     or not re.search(rf"device_default changed=injected endpoint={endpoint} consumed=[1-9]\d* "
                                      r"rate=[1-9]\d* speed=0\.5 resume=match", text)
                     or not re.search(r"samples=[1-9]\d* peak_local_bytes=0 peak_nonlocal_bytes=0", text)
-                    or "1 passed" not in text or not re.search(r"device_clock callbacks=[1-9]\d* ", text)
+                    or not re.search(r"device_clock callbacks=[1-9]\d* ", text)
                     or "device_reopen failure=injected same_device_retry=ok" not in text
                     or "gain=0 silent=true pause=ok seek=ok switched=ok released=true" not in text):
                 raise RuntimeError("默认声卡的静音回调或播放器时钟验收不完整")
+            if args.startup:
+                # 不设本机毫秒阈值。设备从省电状态恢复会显著影响首次打开时间。
+                starts = device_test("silent_startup")
+                if (re.findall(r"trial=(\d+) first_ms=", starts) != list("01234")
+                        or len(re.findall(r"audio_start_ms .* callback=.* write=.* drain=", starts)) != 5):
+                    raise RuntimeError("缺少首帧或设备启动阶段")
+                pairs = device_test("silent_handoff")
+                if (re.findall(r"handoff=(\w+) pairs=6 reopen_ms=\S+ reuse_ms=\S+ cold_ms=", pairs)
+                        != ["track", "speed", "seek"]
+                        or "handoff_burst speed_changes=3 extra_opens=0" not in pairs):
+                    raise RuntimeError("设备复用对照或连续变速验收不完整")
 
 
 if __name__ == "__main__":

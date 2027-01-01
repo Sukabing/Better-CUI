@@ -26,6 +26,27 @@ cargo test --locked --release dynamic::resize_tests::
 
 本机 ComfyUI 0.45.0、前端 1.58.5、Edge 159.0.4402.78 对照结果如下。修复前，原版导出的样例在导入时提示「#3 找不到输入 resize_type.match」。修复后，图片主输入的 4 节点 3 条连线和遮罩主输入的 5 节点 4 条连线都通过 Rust 导入、导出和原版重开。两份执行图的节点类型和参数均保持一致，CPU 运行后均得到 48×32 预览。遮罩在预览前经 `MaskToImage` 转换。
 
+## 给 Wan InfiniteTalk 增加第二位说话人
+
+使用 ComfyUI 0.45.0 的 `WanInfiniteTalkToVideo` 节点，将 `mode` 从 `single_speaker` 切换到 `two_speakers`。原有的第一路音频仍接 `audio_encoder_output_1`。模式后会增加三个接线口，宽、高、长度、运动帧数和音频强度等控件保留原值。
+
+| 端口 | 接入内容 |
+| --- | --- |
+| `mode.audio_encoder_output_2` | 第二路 `AudioEncoderEncode` 的输出 |
+| `mode.mask_1` | 第一位说话人的遮罩 |
+| `mode.mask_2` | 第二位说话人的遮罩 |
+
+这三个端口在后端目录中标记为可选。按 `nodes_wan.py` 的执行逻辑，接入第二路音频时需要同时接入两个遮罩，两个遮罩都已接线时也需要第二路音频。Better-CUI 会在执行前指出缺少的端口。若要切回单人模式，先断开上述三条线，避免切换时丢失接线。
+
+[隔离脚本](../scripts/compat/wan_talk.py)在 18221 端口启动 CPU 服务。使用本机 Edge 调用原版 LiteGraph 的动态菜单回调，依次切换单人、双人、单人、双人模式，在原版连接两路音频和两份遮罩，导出执行图。加 `--exe` 后，还会由 Rust 恢复画布、重新导出，再让原版重开并比对所有节点类型和参数。临时模型目录只有供菜单选择的空文件，脚本禁止提交，不验证 Wan 模型推理。
+
+```powershell
+cargo test --locked --release dynamic::talk::tests::
+& .\target\test-venv\Scripts\python.exe -B -s -X utf8 scripts/compat/wan_talk.py --no-wmi --exe .\target\release\Better-CUI.exe
+```
+
+本机 ComfyUI 0.45.0、前端 1.58.5 和 Edge 159.0.4402.78 实测，端口数依次为 15、18、15、18，控件始终为 6 个，预先接到宽度的整数连线未丢失。旧版在导入双人模式时报「#1 找不到输入 mode.audio_encoder_output_2」。修复后，单人模式 13 节点 13 条连线、双人模式 13 节点 16 条连线，均通过 Rust 导入、导出和原版重开。分别断开三个专属端口中的任意一个时，预检均指出对应缺项。三口全空或只接一个遮罩时均通过预检。
+
 ## 复测
 
 在项目根目录执行。浏览器对照需要 Playwright、本机 Edge 和项目的 18189 隔离服务。下列命令中的 `--execute-gradient` 仅向隔离服务提交内置缩放示例三次，比较修改前、Rust 修改后和原版修改后的 RGB 数据。去掉此参数即可只比较编辑、导出和重开。带采样器的用例只构造执行图。

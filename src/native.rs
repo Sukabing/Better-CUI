@@ -543,6 +543,14 @@ impl Host {
     }
 }
 impl ApplicationHandler for Host {
+    /// 工作线程的即时请求只负责唤醒。绘制和窗口状态始终在事件线程上处理。
+    fn user_event(&mut self, _el: &ActiveEventLoop, (): ()) {
+        if let Some((win, _, _)) = &self.view
+            && win.is_minimized() != Some(true)
+        {
+            win.request_redraw();
+        }
+    }
     fn resumed(&mut self, el: &ActiveEventLoop) {
         if self.view.is_none()
             && let Err(e) = self.open(el)
@@ -1037,7 +1045,17 @@ impl Host {
     }
 
     fn run(mut self) -> Result<()> {
-        EventLoop::new()?.run_app(&mut self)?;
+        let events = EventLoop::new()?;
+        let wake = events.create_proxy();
+        let owner = std::thread::current().id();
+        // draw 返回后，解码线程可能恰好交付首帧。此时仅修改 egui 的 repaint_delay
+        // 无法唤醒已经睡眠的 winit。绘制线程本身的请求仍由本帧的输出合并处理。
+        self.cpu.ctx.set_request_repaint_callback(move |info| {
+            if info.delay.is_zero() && std::thread::current().id() != owner {
+                let _ = wake.send_event(());
+            }
+        });
+        events.run_app(&mut self)?;
         #[cfg(all(windows, feature = "metrics"))]
         if let Some(m) = self.meter
             && self.error.is_none()

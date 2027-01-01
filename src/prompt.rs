@@ -1103,6 +1103,17 @@ fn check_inputs(api: &V, catalog: &V) -> Result<()> {
         crate::autogrow::check(m, input, id, required)
             .map_err(|e| crate::issues::Issue::local(id, class, "", format!("{e:#}")))?;
         if required {
+            // 二人模式的数据端口在目录中均为可选，组合约束由实际接线决定。
+            if class == crate::dynamic::talk::CLASS
+                && let Some(k) = crate::dynamic::talk::missing(m, input)
+            {
+                bail!(crate::issues::Issue::local(
+                    id,
+                    class,
+                    k,
+                    format!("#{id} {class} 双人音频与遮罩需要配套连接，缺少 {k}")
+                ))
+            }
             // match 是模式专属的数据输入，顶层 required 不包含它。
             // 未连接到输出的草稿节点仍遵循外层可达性规则。
             if class == "ResizeImageMaskNode"

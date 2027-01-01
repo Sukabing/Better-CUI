@@ -19,6 +19,11 @@ pub(super) fn observer() -> Option<Arc<Audit>> {
 
 #[derive(Default)]
 pub(super) struct Audit {
+    // 测试只记录第一条请求相对界面发起时刻的时间，回调只做一次原子写入。
+    begin: std::sync::OnceLock<Instant>,
+    marks: [AtomicU64; 10],
+    opened: AtomicU32,
+    reused: AtomicU32,
     active: AtomicU32,
     change_default: AtomicBool,
     alternate_output: AtomicBool,
@@ -42,6 +47,40 @@ impl Drop for Guard<'_> {
 }
 
 impl Audit {
+    pub(super) fn mark(&self, step: usize) {
+        let slot = &self.marks[step];
+        if slot.load(Ordering::Relaxed) == 0 {
+            let us = self.begin.get_or_init(Instant::now).elapsed().as_micros() as u64;
+            slot.store(us + 1, Ordering::Relaxed);
+        }
+    }
+
+    fn stages(&self) -> Result<()> {
+        let times = self.marks.each_ref().map(|v| v.load(Ordering::Relaxed));
+        ensure!(times.iter().all(|v| *v > 0), "启动事件不完整 {times:?}");
+        let [
+            request,
+            worker,
+            device,
+            config,
+            decode,
+            build,
+            start,
+            callback,
+            write,
+            drain,
+        ] = times.map(|v| (v - 1) as f64 / 1000.);
+        println!(
+            "audio_start_ms request={request:.2} worker={worker:.2} device={device:.2} config={config:.2} decode={decode:.2} build={build:.2} gate={start:.2} callback={callback:.2} write={write:.2} drain={drain:.2}"
+        );
+        ensure!(drain >= write && write >= start && write >= callback);
+        Ok(())
+    }
+
+    pub(super) fn reused(&self) {
+        self.reused.fetch_add(1, Ordering::Relaxed);
+    }
+
     pub(super) fn alternate(&self) -> bool {
         self.alternate_output.load(Ordering::Acquire)
     }
@@ -52,6 +91,7 @@ impl Audit {
     }
 
     pub(super) fn opening(&self) -> Guard<'_> {
+        self.opened.fetch_add(1, Ordering::Relaxed);
         assert_eq!(self.active.fetch_add(1, Ordering::AcqRel), 0);
         Guard(self)
     }
@@ -84,10 +124,12 @@ impl Audit {
     pub(super) fn observe_queue(&self, frames: u64, consumed: u64, pending: u64) {
         let call = self.calls.load(Ordering::Relaxed);
         if frames > 0 {
+            self.mark(8);
             self.last_write.store(call, Ordering::Relaxed);
             self.submitted.fetch_add(frames, Ordering::Relaxed);
         }
         if consumed > 0 {
+            self.mark(9);
             self.last_drain.store(call, Ordering::Relaxed);
             self.drained.fetch_add(consumed, Ordering::Relaxed);
         }
@@ -298,6 +340,9 @@ fn silent_device_transport() -> Result<()> {
     println!("device_reopen failure=injected same_device_retry=ok");
     p.set_speed(Speed::Half);
     advance(&mut p, &ctx, &mut meter, &audit, Speed::Half, 0.15)?;
+    let reused = audit.reused.load(Ordering::Relaxed);
+    println!("device_reuse track_and_speed={reused}");
+    ensure!(reused >= 2, "切轨和变速未保留同一默认端点");
     let previous = p.audio.as_ref().unwrap().state.clone();
     let origin = p.origin;
     let endpoint = if std::env::var("BETTER_CUI_SECOND_OUTPUT").as_deref() == Ok("1") {
@@ -516,6 +561,7 @@ fn silent_device_mux() -> Result<()> {
     let error = consumed as f64 / f64::from(rate) - SECONDS;
     audit.released()?;
     audit.verify_drained(consumed)?;
+    audit.stages()?;
     meter.report()?;
     println!(
         "device_mux track=1 gain=0 silent=true rate={rate} callbacks={} readings={readings} consumed={consumed} error_ms={:.4} wall_ms={:.2} max_cpal_lead_us={} frames={} skipped={skipped} flashes={flashes}/14 max_gap_ms={:.2} max_start_offset_ms={:.2} max_video_late_ms={:.2} tail=match released=true",
@@ -607,4 +653,169 @@ fn silent_device_minute_tails() -> Result<()> {
         }
     }
     meter.report()
+}
+
+/// 只读本机合成的双轨图案，验证实际声卡首次消费及后续冷重开。窗口提交另由可视探针覆盖。
+#[test]
+#[ignore = "需要双轨样例与默认音频设备"]
+fn silent_startup() -> Result<()> {
+    ensure!(
+        std::env::var("BETTER_CUI_DEVICE_CLOCK").as_deref() == Ok("1") && media::internal_only()
+    );
+    let path = PathBuf::from(std::env::var_os("BETTER_CUI_DEVICE_DUAL").context("需要双轨样例")?);
+    ensure!(path.ends_with("second-default.mp4") || path.ends_with("result.mp4"));
+    let (_, source) = media::local(&path)?;
+    ensure!(
+        source
+            .media
+            .is_some_and(|i| i.video && i.tracks.count == 2 && i.seconds >= 2.)
+    );
+    let ctx = egui::Context::default();
+    let source = Arc::new(source);
+    for trial in 0..5 {
+        let (audit, _reset) = observe();
+        let mut p = Player::new(source.clone(), 1920);
+        p.set_volume(0);
+        p.set_muted(false);
+        let begin = Instant::now();
+        let mut first = None;
+        let mut second = None;
+        let mut max_update = Duration::ZERO;
+        while p.frames < 2 || audit.drained.load(Ordering::Relaxed) == 0 {
+            ensure!(begin.elapsed() < Duration::from_secs(15), "启动超时");
+            let now = Instant::now();
+            p.update(&ctx);
+            max_update = max_update.max(now.elapsed());
+            ensure!(!p.muted && p.error.is_empty(), "{}", p.error);
+            // 分开记录收到两张新画面的时刻，不能把轮询最后一次休眠算入间隔。
+            if p.frames == 1 && first.is_none() {
+                ensure!(p.frame_index() == Some(0), "首帧序号有误");
+                first = Some(begin.elapsed());
+            }
+            if p.frames == 2 && second.is_none() {
+                ensure!(p.frame_index() == Some(1), "跳过了第二帧");
+                second = Some(begin.elapsed());
+            }
+            thread::sleep(Duration::from_millis(2));
+        }
+        let first = first.context("没有交付首帧")?;
+        println!(
+            "trial={trial} first_ms={:.2} gap_ms={:.2} max_update_ms={:.2}",
+            first.as_secs_f64() * 1000.,
+            (second.context("没有交付第二帧")? - first).as_secs_f64() * 1000.,
+            max_update.as_secs_f64() * 1000.
+        );
+        drop(p);
+        audit.released()?;
+        audit.stages()?;
+    }
+    Ok(())
+}
+
+/// 同一进程、同一端点交替强制重开与正常换源，减少系统设备预热对两组数据的影响。
+/// 计时终点为界面首次看见新音源的已消费样本，不是调用 play 的时刻。
+#[test]
+#[ignore = "需要双轨样例与默认音频设备"]
+fn silent_handoff() -> Result<()> {
+    ensure!(
+        std::env::var("BETTER_CUI_DEVICE_CLOCK").as_deref() == Ok("1") && media::internal_only()
+    );
+    let path = PathBuf::from(std::env::var_os("BETTER_CUI_DEVICE_DUAL").context("需要双轨样例")?);
+    ensure!(path.ends_with("second-default.mp4"));
+    let (_, source) = media::local(&path)?;
+    ensure!(
+        source
+            .media
+            .is_some_and(|i| i.video && i.tracks.count == 2 && i.seconds == 2.)
+    );
+    let ctx = egui::Context::default();
+    let (audit, _reset) = observe();
+    let mut p = Player::new(Arc::new(source), 640);
+    p.set_volume(0);
+    p.set_muted(false);
+    p.looping = false;
+    let mut readings = [
+        [Vec::new(), Vec::new()],
+        [Vec::new(), Vec::new()],
+        [Vec::new(), Vec::new()],
+    ];
+    let wait = |p: &mut Player| -> Result<f64> {
+        let from = p.position();
+        let t = Instant::now();
+        while p.position() <= from {
+            ensure!(t.elapsed() < Duration::from_secs(8), "启动超时");
+            p.update(&ctx);
+            audit.verify()?;
+            ensure!(
+                p.playing && !p.muted && p.error.is_empty() && p.volume == 0,
+                "{}",
+                p.error
+            );
+            if p.position() > from {
+                break;
+            }
+            thread::sleep(Duration::from_millis(1));
+        }
+        let elapsed = t.elapsed().as_secs_f64() * 1000.;
+        let state = &p.audio.as_ref().context("缺少新音源")?.state;
+        ensure!(
+            state.clock.load(Ordering::Acquire) > 0 && !state.cancelled.load(Ordering::Acquire)
+        );
+        Ok(elapsed)
+    };
+    let cold = wait(&mut p)?;
+    for round in 0..6 {
+        for reuse in [round % 2, 1 - round % 2] {
+            for (action, values) in readings.iter_mut().enumerate() {
+                let old = p.audio.as_ref().unwrap().state.clone();
+                let before = audit.reused.load(Ordering::Relaxed);
+                let start = Instant::now();
+                if reuse == 0 {
+                    // 仅对照组按原逻辑先释放 Sink，后续仍走完整的真实播放器。
+                    p.audio = None;
+                }
+                match action {
+                    0 => p.select_track(1 - p.track),
+                    1 => p.set_speed(if p.speed == Speed::Half {
+                        Speed::Normal
+                    } else {
+                        Speed::Half
+                    }),
+                    _ => p.seek(if p.position() < 0.5 { 0.8 } else { 0.1 }),
+                }
+                ensure!(old.cancelled.load(Ordering::Acquire) && p.audio.is_none());
+                let since = start.elapsed().as_secs_f64() * 1000.;
+                let ms = since + wait(&mut p)?;
+                ensure!(
+                    audit.reused.load(Ordering::Relaxed) - before == reuse as u32,
+                    "设备流复用与预期不符"
+                );
+                ensure!(!Arc::ptr_eq(&old, &p.audio.as_ref().unwrap().state));
+                values[reuse].push(ms);
+            }
+        }
+    }
+    // 快速连续切换三次。中间请求即使已经入队，也不应为最后一次再开流。
+    let opened = audit.opened.load(Ordering::Relaxed);
+    for speed in [Speed::Half, Speed::Double, Speed::Normal] {
+        p.set_speed(speed);
+        p.prepare_audio();
+    }
+    wait(&mut p)?;
+    ensure!(audit.opened.load(Ordering::Relaxed) == opened && p.speed == Speed::Normal);
+    println!("handoff_burst speed_changes=3 extra_opens=0");
+    p.set_muted(true);
+    audit.released()?;
+    for (label, mut values) in ["track", "speed", "seek"].into_iter().zip(readings) {
+        let medians = values.each_mut().map(|list| {
+            list.sort_by(f64::total_cmp);
+            (list[2] + list[3]) * 0.5
+        });
+        println!(
+            "handoff={label} pairs=6 reopen_ms={:.2} reuse_ms={:.2} cold_ms={cold:.2}",
+            medians[0], medians[1]
+        );
+    }
+    ensure!(audit.reused.load(Ordering::Relaxed) >= 19);
+    Ok(())
 }

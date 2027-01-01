@@ -85,6 +85,7 @@ impl Original {
 mod batch_grid;
 pub(crate) mod history;
 mod image_copy;
+mod lightbox;
 pub use batch_grid::GridHit;
 
 pub struct Frame {
@@ -163,6 +164,8 @@ pub struct Gallery {
     pending: Option<Pending>,
     // 只记录发起复制时的静态原件。切图、关闭或替换批次时撤销尚未完成的写入。
     copy_image: Option<Arc<Original>>,
+    // 遮罩与图片共享拖拽区域，记住按下点以免从图内拖至背景时误关。
+    mask_pressed: bool,
     detail: Option<Arc<egui::ColorImage>>,
     pub blit: Option<crate::blit::Blit>,
     pub(crate) notice: String,
@@ -507,6 +510,7 @@ impl Gallery {
         }
     }
     fn select(&mut self, id: String, index: usize) {
+        self.mask_pressed = false;
         self.copy_image = None;
         self.popup_video = None;
         self.player = None;
@@ -614,6 +618,7 @@ impl Gallery {
         }
     }
     pub fn close(&mut self) {
+        self.mask_pressed = false;
         self.copy_image = None;
         self.blit = None;
         self.popup_video = None;
@@ -1039,13 +1044,21 @@ impl Gallery {
         let ppp = ctx.pixels_per_point();
         // 播放器可能显示波形或经过旋转的视频，只有静态图按文件原始像素布局。
         let frame = &batch[self.index];
+        // 静图侧边按钮绘制在背景上。给后合成的 CPU 位图留下独立裁剪边界，
+        // 保证放大和平移时按钮仍可见；任务占位、文字和播放器沿用原来的区域。
+        let static_image = frame.original.as_ref().is_some_and(|o| o.media.is_none());
+        let sides = lightbox::Sides::new(area, static_image && length > 1);
+        let side_choice = sides.buttons(ui, self.index, length);
+        if side_choice.is_some() {
+            target_index = side_choice;
+        }
         let [w, h] = if frame.original.as_ref().is_some_and(|o| o.media.is_some()) {
             self.detail.as_ref().unwrap_or(&frame.pixels).resolution()
         } else {
             frame.size()
         };
         let original = vec2(w as f32, h as f32);
-        let fitted = fit(area.shrink(12.), original)
+        let fitted = fit(sides.viewport.shrink(12.), original)
             .size()
             .max(Vec2::splat(0.01));
         if self.actual_size {
@@ -1073,7 +1086,7 @@ impl Gallery {
         } else {
             fitted * self.zoom
         };
-        let limit = ((area.size() + size) * 0.5 - Vec2::splat(24.)).max(Vec2::ZERO);
+        let limit = ((sides.viewport.size() + size) * 0.5 - Vec2::splat(24.)).max(Vec2::ZERO);
         self.pan = self.pan.clamp(-limit, limit);
         let mut origin = area.center() + self.pan - size * 0.5;
         if self.actual_size {
@@ -1082,6 +1095,11 @@ impl Gallery {
             origin.y = (origin.y * ppp).round() / ppp;
         }
         let target = Rect::from_min_size(origin, size);
+        if static_image && sides.close_on_mask(ui, &res, target, &mut self.mask_pressed) {
+            self.close();
+            ctx.request_repaint();
+            return None;
+        }
         // 切换文件会在本帧替换整个批次，因此用当前帧的元数据计算时间。
         let mut playhead = None;
         if let Some(info) = batch[self.index].original.as_ref().and_then(|o| o.media)
@@ -1125,7 +1143,7 @@ impl Gallery {
             {
                 PopupVideo::paint(&mut self.popup_video, &p, frame, target);
             } else {
-                paint(&p, thumb, target);
+                paint(&p.with_clip_rect(sides.viewport), thumb, target);
             }
             if let Some(fraction) = playhead {
                 paint_playhead(&p, target, fraction);
@@ -1135,10 +1153,10 @@ impl Gallery {
                 playhead,
                 image: img.clone(),
                 target,
-                clip: area.intersect(p.clip_rect()),
+                clip: sides.viewport.intersect(p.clip_rect()),
             });
         }
-        let mut choice = None;
+        let mut choice = side_choice;
         if batch.len() > 1 {
             egui::ScrollArea::horizontal()
                 .max_height(84.)

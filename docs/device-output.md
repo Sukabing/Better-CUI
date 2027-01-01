@@ -6,11 +6,19 @@
 
 [CPAL 0.16.0 的 WASAPI 输出实现](https://github.com/RustAudio/cpal/blob/36b9fed079e3d3066acaa58b1ae935caf5c2bfb1/src/host/wasapi/stream.rs)每轮查询[共享渲染端点尚在排队的音频帧数](https://learn.microsoft.com/en-us/windows/win32/api/audioclient/nf-audioclient-iaudioclient-getcurrentpadding)，取得所有可写空间并整块提交。第一次回调时没有上一块。此后每次可写的槽位数等于上次查询以来腾出的帧数。该版本的 playback 时间戳由 callback 时间加本次可写帧时长估算，日志中的 max_cpal_lead_us 不能用作扬声器延迟补偿。
 
-[消费队列](../src/media/audio/output_queue.rs)为每个设备帧记录一个字节。预热和解码断粮时的填充记为 0，成功解码的媒体记为 1，保留音轨自身的静音和软件增益为零的帧。回调先按腾出的槽位数移除旧标记，只把其中的媒体帧计入进度，然后写入本次标记。片尾只需等最后的媒体帧离开队列，尾随的填充静音无需等待。定位和切轨各自重建队列，旧请求的迟到回调无法推进新位置。
+[消费队列](../src/media/audio/output_queue.rs)为每个设备帧记录一个字节。预热和解码断粮时的填充记为 0，成功解码的媒体记为 1，保留音轨自身的静音和软件增益为零的帧。回调先按腾出的槽位数移除旧标记，只把其中的媒体帧计入进度，然后写入本次标记。片尾只需等最后的媒体帧离开队列，尾随的填充静音无需等待。切轨和定位会重置媒体计数。若沿用物理流，已提交的槽位仍保留原顺序，这段缓冲即使整块为静音也会影响新音轨的起算时刻。
 
 以 48 kHz、初始缓冲 1,056 帧、每次腾出 480 帧为例，若设备已经预热，最后 480 帧写入时前方还有 576 帧静音。接下来三轮对进度的贡献分别为 0、384、96 帧。[单元测试](../src/media/audio/output_queue.rs)还覆盖了未预热首块、不同长度的回调、缺数据后恢复以及设备返回异常尺寸。
 
 队列在创建设备流时预留约一秒的标记空间，最少 48,000、最多 384,000 字节。可写帧数超过预留空间时播放器报告音频设备错误并转为静音，回调自身不会为标记扩容。此计数依赖当前锁定的 CPAL 后端，升级时需要复核 get_available_frames 和 process_output。其他平台继续按提交帧数计时。
+
+## 播放中切轨、变速和跳转
+
+启用声音后，播放器可在控件响应的同一帧准备设备。目标画面交付前只允许预读，设备回调输出静音。内置视频解码线程在后台打开源文件，首帧到达或失败会唤醒窗口，由界面线程绘制。
+
+同一播放器在连续播放时切换音轨、改变速度或直接定位，会通知[设备线程](../src/media/audio/handoff.rs)等待下一条请求，最长等 80 毫秒。只有同一原片、相同端点和格式且内部解码成功时才复用共享流。新音轨换用独立的解码队列、读指针和时钟。设备回调只尝试取走新请求，遇到锁竞争先写静音，下一轮重试。设备已缓冲的旧轨尾部仍可能听见，后续不会把它计入新轨。暂停、静音、持续拖动进度条会释放设备，松手后的启动耗时应单独评估。外部 FFmpeg 管道也会重新打开。
+
+下方的 `--startup` 先记录五轮从播放请求到首帧、第二帧与首批音频消费的时间，再在同一进程中交替测量强制重开和正常复用，每种操作六对。计时终点为播放器观察到新音轨消费，未测量扬声器到耳朵的声学延迟。连续三次改速另行检查额外开流次数。设备预热、后台负载和驱动都会影响毫秒数，脚本只约束行为和记录的完整性。
 
 ## 跟随 Windows 默认播放设备
 
@@ -25,7 +33,7 @@
 在 Windows 准备 FFmpeg 和 FFprobe。将 $tests 指向 cargo test --release --features metrics --no-run 产生的测试程序，$exe 指向普通发行版。脚本会创建临时样片并连接默认输出设备，测试始终以零增益播放，回调在交还设备前再次写入静音。不会更改系统音量或采集声音。
 
 ~~~powershell
-python -B scripts/compat/audio_tracks.py --test-exe $tests --device-clock
+python -B scripts/compat/audio_tracks.py --test-exe $tests --device-clock --startup
 python -B scripts/compat/audio_tracks.py --test-exe $tests --device-clock --second-output
 python -B scripts/compat/mux_sync.py --exe $exe --device-test $tests
 ~~~

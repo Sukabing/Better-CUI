@@ -90,6 +90,9 @@ struct State {
     // WASAPI 报错时默认端点可能已经切换。等设备线程核对后再决定重开或提示中断。
     #[cfg(windows)]
     driver_error: AtomicBool,
+    // 仅连续切换允许短暂保留现有输出。暂停、静音和销毁仍立即通知设备退出。
+    #[cfg(windows)]
+    replace: AtomicBool,
     #[cfg(windows)]
     reroute: AtomicBool,
     startup_error: std::sync::OnceLock<String>,
@@ -109,14 +112,36 @@ impl Drop for Sink {
     }
 }
 
+#[cfg(windows)]
+mod handoff;
+
+struct Output {
+    _stream: cpal::Stream,
+    _pipe: Option<Pipe>,
+    // 字段按声明顺序释放，保证外部解码器退出后才允许删除临时原片。
+    _source: Arc<super::Original>,
+    #[cfg(windows)]
+    device: cpal::Device,
+    #[cfg(windows)]
+    config: cpal::StreamConfig,
+    #[cfg(windows)]
+    format: SampleFormat,
+    #[cfg(windows)]
+    slot: handoff::Handoff,
+    // 驱动错误回调绑定物理流的初始状态。后续换源只替换媒体时钟。
+    #[cfg(windows)]
+    driver: Arc<State>,
+}
+
 impl Worker {
     fn spawn() -> Result<Self> {
         let (tx, rx) = mpsc::channel::<Request>();
         std::thread::Builder::new()
             .name("preview-audio".into())
             .spawn(move || {
-                for request in rx {
-                    let state = &request.state;
+                let mut pending = None;
+                while let Some(request) = pending.take().or_else(|| rx.recv().ok()) {
+                    let state = request.state.clone();
                     if state.cancelled.load(Ordering::Acquire) {
                         continue;
                     }
@@ -125,17 +150,15 @@ impl Worker {
                     // CPAL 流不保证可跨线程转移。创建、等待关闭以及析构在同一个线程完成。
                     // request 持有原文件，直至流和可能存在的 FFmpeg 管道都已回收。
                     match request.open() {
-                        Ok(Some((device, stream, pipe))) => {
+                        Ok(Some(output)) => {
                             #[cfg(windows)]
-                            let changed = request.wait_for_output(&device);
+                            {
+                                pending = output.follow(request, &rx);
+                            }
                             #[cfg(not(windows))]
-                            let _ = request.release.recv();
-                            // 停止旧回调后再发布切换请求。读取方可以安全取最后的已消费
-                            // 帧数，未离开设备缓冲区的声音会由新设备从此处重新解码。
-                            drop((stream, pipe, device));
-                            #[cfg(windows)]
-                            if changed {
-                                state.reroute.store(true, Ordering::Release);
+                            {
+                                let _ = request.release.recv();
+                                drop(output);
                             }
                         }
                         Ok(None) => {}
@@ -176,9 +199,21 @@ impl Request {
     }
 
     /// 打开默认设备前后都允许取消。过期请求不启动解码，尤其不能在切换后突然出声。
-    fn open(&self) -> Result<Option<(cpal::Device, cpal::Stream, Option<Pipe>)>> {
+    fn open(&self) -> Result<Option<Output>> {
+        #[cfg(all(test, windows, feature = "metrics"))]
+        if let Some(audit) = &self.state.audit {
+            audit.mark(1);
+        }
         let device = self.output().context("未找到音频设备")?;
+        #[cfg(all(test, windows, feature = "metrics"))]
+        if let Some(audit) = &self.state.audit {
+            audit.mark(2);
+        }
         let config = device.default_output_config()?;
+        #[cfg(all(test, windows, feature = "metrics"))]
+        if let Some(audit) = &self.state.audit {
+            audit.mark(3);
+        }
         let rate = config.sample_rate().0;
         anyhow::ensure!(rate > 0 && config.channels() > 0, "无效的音频输出格式");
         let state = &self.state;
@@ -200,9 +235,21 @@ impl Request {
         if state.cancelled.load(Ordering::Acquire) {
             return Ok(None);
         }
+        #[cfg(all(test, windows, feature = "metrics"))]
+        if let Some(audit) = &self.state.audit {
+            audit.mark(4);
+        }
         let rx = self.speed.stream(rx, rate, config.channels());
         state.rate.store(rate, Ordering::Release);
-        let params = (&device, config.config(), rx, state.clone());
+        #[cfg(windows)]
+        let slot = handoff::Handoff::default();
+        let params = Config {
+            device: &device,
+            config: config.config(),
+            feed: Feed::new(rx, state.clone()),
+            #[cfg(windows)]
+            slot: slot.clone(),
+        };
         let stream = match config.sample_format() {
             SampleFormat::F32 => build::<f32>(params)?,
             SampleFormat::I16 => build::<i16>(params)?,
@@ -212,21 +259,40 @@ impl Request {
         if state.cancelled.load(Ordering::Acquire) {
             return Ok(None);
         }
+        #[cfg(all(test, windows, feature = "metrics"))]
+        if let Some(audit) = &self.state.audit {
+            audit.mark(5);
+        }
         stream.play()?;
-        Ok(Some((device, stream, pipe)))
+        Ok(Some(Output {
+            _stream: stream,
+            _pipe: pipe,
+            _source: self.source.clone(),
+            #[cfg(windows)]
+            device,
+            #[cfg(windows)]
+            config: config.config(),
+            #[cfg(windows)]
+            format: config.sample_format(),
+            #[cfg(windows)]
+            slot,
+            #[cfg(windows)]
+            driver: state.clone(),
+        }))
     }
 
     /// 等到界面释放请求或默认输出改变。只在持有活动流时查询，暂停、静音和
     /// 切轨通过通道立即唤醒此线程。COM 查询不占用绘制线程或实时音频回调。
     #[cfg(windows)]
-    fn wait_for_output(&self, active: &cpal::Device) -> bool {
+    fn wait_for_output(&self, active: &Output) -> bool {
         while let Err(mpsc::RecvTimeoutError::Timeout) =
             self.release.recv_timeout(Duration::from_millis(250))
         {
-            let interrupted = self.state.driver_error.load(Ordering::Acquire);
+            active.slot.collect();
+            let interrupted = active.driver.driver_error.load(Ordering::Acquire);
             let changed = self
                 .output()
-                .is_some_and(|next| !same_endpoint(active, &next));
+                .is_some_and(|next| !same_endpoint(&active.device, &next));
             #[cfg(all(test, feature = "metrics"))]
             let changed = changed || self.state.audit.as_ref().is_some_and(|a| a.inject_switch());
             if changed {
@@ -252,6 +318,10 @@ impl Sink {
             audit: device_clock::observer(),
             ..Default::default()
         });
+        #[cfg(all(test, windows, feature = "metrics"))]
+        if let Some(audit) = &state.audit {
+            audit.mark(0);
+        }
         let (tx, release) = mpsc::channel();
         let request = Request {
             source: player.source.clone(),
@@ -276,7 +346,16 @@ impl Sink {
         })
     }
 
+    #[cfg(windows)]
+    pub(super) fn replacing(&self) {
+        self.state.replace.store(true, Ordering::Release);
+    }
+
     pub fn start(&self) {
+        #[cfg(all(test, windows, feature = "metrics"))]
+        if let Some(audit) = &self.state.audit {
+            audit.mark(6);
+        }
         self.state.started.store(true, Ordering::Release);
     }
 
@@ -313,12 +392,29 @@ impl Sink {
         )
     }
 }
-type Config<'a> = (
-    &'a cpal::Device,
-    cpal::StreamConfig,
-    Receiver<Vec<u8>>,
-    Arc<State>,
-);
+struct Config<'a> {
+    device: &'a cpal::Device,
+    config: cpal::StreamConfig,
+    feed: Feed,
+    #[cfg(windows)]
+    slot: handoff::Handoff,
+}
+struct Feed {
+    playback: Playback,
+    rx: Receiver<Vec<u8>>,
+    state: Arc<State>,
+}
+
+impl Feed {
+    fn new(rx: Receiver<Vec<u8>>, state: Arc<State>) -> Self {
+        Self {
+            playback: Playback::default(),
+            rx,
+            state,
+        }
+    }
+}
+
 /// CPAL 缓冲区长度与解码块长无关。保留跨回调的读指针，缺数据时
 /// 填零但不前进；音轨自身的静音则随普通 PCM 一起计入播放时钟。
 #[derive(Default)]
@@ -381,46 +477,94 @@ mod minute;
 #[cfg(any(windows, test))]
 mod output_queue;
 
+impl Feed {
+    /// 处理一次完整设备写入。测试可以在没有系统时间戳的情况下复现首回调就被取消的情况。
+    /// driver 随物理流存活，当前音轨的状态随换源独立更新。
+    fn write_callback<T: SizedSample + FromSample<f32>>(
+        &mut self,
+        buf: &mut [T],
+        channels: usize,
+        _info: Option<&cpal::OutputCallbackInfo>,
+        #[cfg(windows)] queue: &mut output_queue::OutputQueue,
+        #[cfg(windows)] driver: &State,
+    ) {
+        let Feed {
+            playback,
+            rx,
+            state,
+        } = self;
+        #[cfg(all(test, windows, feature = "metrics"))]
+        if let Some(audit) = &state.audit {
+            audit.mark(7);
+        }
+        // 即使增益非零，授权前也不能读取第一个块，尤其不能消耗容器剪辑表的前导静音。
+        let (frames, finished) = playback.render(buf, rx, channels, state);
+        if state.cancelled.load(Ordering::Acquire) {
+            buf.fill(T::EQUILIBRIUM);
+            // 即使第一次回调时原请求已取消，WASAPI 仍会提交整块静音。
+            // 记录物理缓冲占位，但不能把旧音轨的消费归到下一次请求。
+            #[cfg(windows)]
+            if queue.advance(buf.len() / channels, 0, false).is_none() {
+                driver.driver_error.store(true, Ordering::Release);
+            }
+            return;
+        }
+        #[cfg(all(test, windows, feature = "metrics"))]
+        if let Some(audit) = &state.audit {
+            audit.check(buf, _info.expect("设备测量需要 CPAL 回调时间戳"));
+        }
+        // 本次写入的尾帧尚未交给 WASAPI。若立刻更新时钟，UI 可能在 CPAL
+        // 调用 ReleaseBuffer 之前就判定片尾并关闭该流。
+        #[cfg(windows)]
+        let (frames, finished) = {
+            let Some(progress) = queue.advance(buf.len() / channels, frames, finished) else {
+                buf.fill(T::EQUILIBRIUM);
+                driver.driver_error.store(true, Ordering::Release);
+                state.failed.store(true, Ordering::Release);
+                return;
+            };
+            #[cfg(all(test, feature = "metrics"))]
+            if let Some(audit) = &state.audit {
+                audit.observe_queue(frames, progress.0, queue.pending);
+            }
+            progress
+        };
+        state.clock.fetch_add(frames, Ordering::Relaxed);
+        if finished {
+            state.stopped.store(true, Ordering::Release);
+        }
+    }
+}
+
 fn build<T: SizedSample + FromSample<f32>>(
-    (device, config, rx, state): Config<'_>,
+    Config {
+        device,
+        config,
+        mut feed,
+        #[cfg(windows)]
+        slot,
+    }: Config<'_>,
 ) -> Result<cpal::Stream> {
-    let mut playback = Playback::default();
-    let error = state.clone();
+    let error = feed.state.clone();
+    #[cfg(windows)]
+    let driver = error.clone();
     let channels = usize::from(config.channels);
     #[cfg(windows)]
     let mut queue = output_queue::OutputQueue::new(config.sample_rate.0);
     Ok(device.build_output_stream(
         &config,
         move |buf: &mut [T], _info| {
-            // 即使增益非零，授权前也不能读取第一个块，尤其不能消耗容器剪辑表的前导静音。
-            let (frames, finished) = playback.render(buf, &rx, channels, &state);
-            if state.cancelled.load(Ordering::Acquire) {
-                buf.fill(T::EQUILIBRIUM);
-                return;
-            }
-            #[cfg(all(test, windows, feature = "metrics"))]
-            if let Some(audit) = &state.audit {
-                audit.check(buf, _info);
-            }
-            // 本次写入的尾帧尚未交给 WASAPI。若立刻更新时钟，UI 可能在 CPAL
-            // 调用 ReleaseBuffer 之前就判定片尾并关闭该流。
             #[cfg(windows)]
-            let (frames, finished) = {
-                let Some(progress) = queue.advance(buf.len() / channels, frames, finished) else {
-                    buf.fill(T::EQUILIBRIUM);
-                    state.failed.store(true, Ordering::Release);
-                    return;
-                };
-                #[cfg(all(test, feature = "metrics"))]
-                if let Some(audit) = &state.audit {
-                    audit.observe_queue(frames, progress.0, queue.pending);
-                }
-                progress
-            };
-            state.clock.fetch_add(frames, Ordering::Relaxed);
-            if finished {
-                state.stopped.store(true, Ordering::Release);
-            }
+            slot.adopt(&mut feed, &mut queue);
+            feed.write_callback(
+                buf,
+                channels,
+                Some(_info),
+                #[cfg(windows)]
+                &mut queue,
+                #[cfg(windows)]
+                &driver,
+            );
         },
         move |_| {
             #[cfg(all(test, windows, feature = "metrics"))]
@@ -856,5 +1000,38 @@ fn prepared_request_cancelled_before_resume() -> Result<()> {
     player.prepare_audio();
     assert!(second.state.cancelled.load(Ordering::Acquire));
     assert!(player.audio.is_none() && rx.try_recv().is_err());
+    Ok(())
+}
+
+/// 不打开系统设备，使用独立请求队列验证点击后的同一帧已开始预热。
+#[test]
+fn controls_preroll_is_early_but_cannot_consume_media() -> Result<()> {
+    let (_, mut source) =
+        super::local(&Path::new(env!("CARGO_MANIFEST_DIR")).join("examples/timing.mp4"))?;
+    source.media.as_mut().unwrap().tracks = super::Tracks::SINGLE;
+    let mut player = Player::new(Arc::new(source), 640);
+    let (tx, rx) = mpsc::channel();
+    player.audio_worker = Some(Worker(tx));
+    let ctx = egui::Context::default();
+    let draw = |p: &mut Player| {
+        let _ = ctx.run_ui(egui::RawInput::default(), |ui| p.controls(ui));
+    };
+    draw(&mut player);
+    assert!(rx.try_recv().is_err());
+    player.set_muted(false);
+    // 下一次无指针输入的 draw 会结束拖动并提交当前位置。
+    // 先在拖动未结束时验证预热入口，随后让控件自身执行定位。
+    player.scrubbing = true;
+    player.at = 0.5;
+    player.prepare_audio();
+    assert!(rx.try_recv().is_err());
+    draw(&mut player);
+    draw(&mut player);
+    let pending = rx.try_recv()?;
+    assert_eq!(pending.start, 0.5);
+    assert!(rx.try_recv().is_err() && !pending.state.started.load(Ordering::Acquire));
+    player.toggle();
+    draw(&mut player);
+    assert!(rx.try_recv().is_err() && pending.state.cancelled.load(Ordering::Acquire));
     Ok(())
 }

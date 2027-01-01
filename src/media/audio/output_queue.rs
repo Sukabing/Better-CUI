@@ -23,6 +23,16 @@ impl OutputQueue {
         }
     }
 
+    /// 切换音源不能撤回已提交的设备样本。保留这些槽位的物理长度，但清除
+    /// 媒体归属，否则新请求会把旧音轨的尾部计入自己的播放时钟。
+    #[cfg(windows)]
+    pub(super) fn discard_media(&mut self) {
+        let (a, b) = self.slots.as_mut_slices();
+        a.fill(0);
+        b.fill(0);
+        self.pending = 0;
+    }
+
     /// 返回本次腾出的媒体帧数以及是否可以释放流。先移除旧块，再登记新块。
     /// 缺数据时每块尾部的填充帧仍占用设备槽位，不可将它们算在后续媒体头上。
     pub(super) fn advance(
