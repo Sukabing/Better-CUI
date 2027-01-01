@@ -24,15 +24,20 @@
 
 安装[固定版目录](story-page.md#指定目录版式)后，在「整页版式」或「预览附注副本…」的「搜索版式名或 ID」中输入名称、英文名或 ID 片段。与[上游选择器](https://github.com/sepiablue-ai/ComfyUI-MossPanelDataset/blob/89f12fe8ea22604d2e587695d669060ec4d26d3b/web/picker.js#L89-L99)一样，名称检索忽略大小写。可直接搜索 `straight_01`。列表只显示同格数版式，保留原编号，尺寸不符的缩略图不可选。「定位当前」会按已选版式的 ID 筛选，「清空搜索」恢复同格数列表。搜索不会修改草稿，即使只剩一个匹配项也需要点选。按种子选版仍使用所有符合格数和画幅的候选。
 
-[历史核对脚本](../scripts/compat/story_history.py)逐页比对原输入与本次输出保留的报告。23 份分镜全部使用 `auto:N`，无外层种子或版式覆盖。按报告名称、画幅和格数匹配固定目录，得到以下结果。
+[历史核对脚本](../scripts/compat/story_history.py)逐页比对执行输入与画布保留的报告。23 份分镜全部使用 `auto:N`，无外层种子或版式覆盖。其中 5 份报告与具名值一致，另 18 份按[人工核对画布值](story-page.md#只读复测)的方式在内存中复测。按报告名称、画幅和格数匹配固定目录后，结果如下。
 
-| 格数 | 报告命中的版式 | 份数 |
-| --- | --- | ---: |
-| 2 | `catalog_2_straight_01` | 1 |
-| 3 | `catalog_3_straight_01` | 19 |
-| 5 | `catalog_5_straight_01` | 3 |
+| 格数 | 报告命中的版式 | 报告数 | 不同正文 | 不同种子 | 不同风格 |
+| --- | --- | ---: | ---: | ---: | ---: |
+| 2 | `catalog_2_straight_01` | 1 | 1 | 1 | 1 |
+| 3 | `catalog_3_straight_01` | 19 | 15 | 6 | 2 |
+| 5 | `catalog_5_straight_01` | 3 | 3 | 3 | 1 |
+| 全部 | 全局去重 | 23 | 19 | 10 | 2 |
 
-[上游节点](https://github.com/sepiablue-ai/ComfyUI-MossPanelDataset/blob/89f12fe8ea22604d2e587695d669060ec4d26d3b/nodes.py#L129)按所选名称[载入版式](https://github.com/sepiablue-ai/ComfyUI-MossPanelDataset/blob/89f12fe8ea22604d2e587695d669060ec4d26d3b/dataset.py#L38-L42)。这批数据没有四格、六格样本，也没有同版原插件的自动选版代码。将候选按 ID 排序取首项，或按兼容节点的种子取余规则选择，均为 0/23 命中。程序保留 `auto:N` 的现有文字模板行为，未把上述观察固化为默认版式。复用旧版式前请核对历史报告，或手动选择目录缩略图。
+正文按完整 JSON 解析后排序对象键再去重，保留数组顺序、种子、风格和附注。不同种子和风格分别按 `layout.seed` 和 `layout.style` 计数。结果只输出数量。重复的正文和跨组重复的风格会减少独立样本数。
+
+按正文格数和已填写的尺寸筛选候选，再按 ID 排序。全体候选的首项和按种子取余的选择均为 0/23 命中。只看 ID 以 `catalog_N_straight_` 开头的直格时，23 份都有候选，首项全部命中。这个规则来自同一批历史记录，缺少独立样本验证，也没有四格、六格记录。
+
+[上游节点](https://github.com/sepiablue-ai/ComfyUI-MossPanelDataset/blob/89f12fe8ea22604d2e587695d669060ec4d26d3b/nodes.py#L129)按所选名称[载入版式](https://github.com/sepiablue-ai/ComfyUI-MossPanelDataset/blob/89f12fe8ea22604d2e587695d669060ec4d26d3b/dataset.py#L38-L42)。尚未取得同版原插件的自动选版代码。程序保留 `auto:N` 的现有文字模板行为。复用旧版式前请核对历史报告，或手动选择目录缩略图。
 
 ### 角色和引用
 

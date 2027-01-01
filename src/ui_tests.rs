@@ -2275,7 +2275,16 @@ fn route_mixed_selection_drag_delete_and_pack() {
     a.canvas.points = [2, 3].into();
     a.action(Action::Delete).unwrap();
     assert_eq!(list(&a.doc["nodes"]).len(), 5);
-    assert_eq!(route_positions(a.g()), [vec![[840., 80.], [899., 200.]]]);
+    // 原版删除羽化节点时，创建遮罩直连合成节点。保留输入点 1 和无关边
+    // 的两个点，选中的 2、3 与原输出边专有的 4 都应消失。
+    assert_eq!(
+        route_positions(a.g()),
+        [vec![[280., 370.]], vec![[840., 80.], [899., 200.]]]
+    );
+    let routes = crate::routes::Routes::read(a.g()).unwrap();
+    let index = routes.paths.iter().position(|p| p == &[1]).unwrap();
+    let edge = &a.g()["links"][index];
+    assert_eq!(&list(edge)[1..], list(&json!([3, 0, 5, 2, "MASK"])));
     a.history(false);
     assert_eq!(a.doc, before);
 }

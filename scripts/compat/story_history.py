@@ -4,7 +4,8 @@
 有冲突的样本，显式按 PNG 画布中本次结果复测，不能据此自动改写任何稿件。
 """
 import argparse
-from collections import Counter
+from collections import Counter, defaultdict
+from hashlib import sha256
 from importlib import import_module
 import json
 import logging
@@ -26,8 +27,9 @@ def require(ok):
         raise ValueError("分镜样本的记录或输出不一致")
 
 
-def compare_layout(catalog, layout, count, name, size, counts):
+def compare_layout(catalog, data, name, size, counts, distinct):
     """旧报告仅作观测值。按格数和正文尺寸筛选候选，报告宽高不能用于预测。"""
+    layout, count = data["layout"], len(data["panels"])
     if layout.get("layout_id") != f"auto:{count}":
         return
     candidates = [p for p in catalog if len(p["panels"]) == count]
@@ -42,12 +44,26 @@ def compare_layout(catalog, layout, count, name, size, counts):
     counts["auto_reports"] += 1
     counts["first_id_matches"] += int(active == ids[0])
     counts["seeded_matches"] += int(active == ids[layout["seed"] % len(ids)])
+    # 比较同格数直格 ID 的字典序首项。缺少 01 时首项未必是 01，因此下方
+    # 仍单列历史样本的精确 ID 命中数，没有直格候选则单列为未覆盖。
+    first = next((i for i in ids if i.startswith(f"catalog_{count}_straight_")), None)
+    counts["first_straight_available"] += int(first is not None)
+    counts["first_straight_matches"] += int(active == first)
     # 仅汇总观察到的目录条目，不把样本中的集中分布当作自动选版算法。
     counts[f"auto_{count}_pages"] += 1
     counts[f"auto_{count}_straight_01"] += int(active == f"catalog_{count}_straight_01")
 
+    # 文件去重后，同一份正文仍可能对应多次生成。只消除 JSON 键序和排版差异，
+    # 保留数组顺序、种子、附注等内容。摘要仅在内存里去重，不写入计数报告。
+    body = json.dumps(data, sort_keys=True, separators=(",", ":")).encode("utf8")
+    digest = sha256(body).digest()
+    for group in ("auto", f"auto_{count}"):
+        distinct[f"{group}_distinct_bodies"].add(digest)
+        distinct[f"{group}_distinct_seeds"].add(layout["seed"])
+        distinct[f"{group}_distinct_styles"].add(layout["style"])
 
-def audit(page, catalog, api, doc, counts):
+
+def audit(page, catalog, api, doc, counts, distinct):
     """同一张 PNG 可包含多个分镜。分别核对执行输入、画布输入和唯一 REPORT 接线。"""
     nodes = {str(n["id"]): n for n in doc["nodes"]}
     require(len(nodes) == len(doc["nodes"]))
@@ -82,7 +98,7 @@ def audit(page, catalog, api, doc, counts):
             number = float(raw) if field == "cfg" else int(raw)
             require(number == layout[field])
             expected.append(number)
-        compare_layout(catalog, layout, len(panels), name.strip(), expected[:2], counts)
+        compare_layout(catalog, data, name.strip(), expected[:2], counts, distinct)
         boxes = [p["boxes"] for p in panels if "boxes" in p]
         silent = sum(p["actors"] == "none" for p in panels)
         require(report.count("无人物") == silent and report.count("boxes") == len(boxes))
@@ -119,6 +135,7 @@ def audit(page, catalog, api, doc, counts):
 
 def check(folder, source):
     counts = Counter()
+    distinct = defaultdict(set)
     with TemporaryDirectory(prefix="story-history-") as tmp:
         package = Path(tmp) / "verified_story"
         package.mkdir()
@@ -154,8 +171,9 @@ def check(folder, source):
             api = json.loads(meta.get("prompt", "{}"))
             if any(n.get("class_type") == NODE for n in api.values()):
                 counts["story_files"] += 1
-                audit(page, catalog, api, json.loads(meta["workflow"]), counts)
+                audit(page, catalog, api, json.loads(meta["workflow"]), counts, distinct)
     require(counts["reports"] > 0 and counts["catalog_matched"] > 0)
+    counts.update({key: len(values) for key, values in distinct.items()})
     print("story_history", json.dumps(counts, sort_keys=True), "submitted=0 written=0")
 
 

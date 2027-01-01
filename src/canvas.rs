@@ -401,6 +401,8 @@ pub enum Action {
     Detach(V),
     // Ctrl+Alt 操作的是端口上的全部连接，包含未绘制的隐藏边和已有线头。
     DisconnectPort(usize, usize, bool),
+    // 剪切沿用原有的纯移除行为，不能在移动一组节点时顺便改接原图。
+    Cut,
     Delete,
     Preview(String, crate::gallery::GridHit),
     Inspect,

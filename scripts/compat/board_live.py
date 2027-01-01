@@ -73,8 +73,14 @@ async def posts(request):
                 "tag_string_artist": "author", "tag_string_copyright": "test_series",
                 "tag_string_general": tags + " omit_this test_series"}
 
+    # 直接运行先测纯文字。第一页有同图但没有有效提示词，必须保留下一页的 102。
+    # 只为第一轮合成查询插入，配对插件和接图分支仍使用原来的候选集。
+    extra = []
+    if PROMPT_DUPLICATE and counts["pages"] == [1]:
+        extra.append(dict(post(109, "leaf", ""), tag_string_artist="",
+                          tag_string_copyright="", tag_string_general="omit_this"))
     return web.json_response({
-        1: [post(101, "sky", "blue_sky"), post(110, "blocked", "skip_me"),
+        1: [post(101, "sky", "blue_sky"), *extra, post(110, "blocked", "skip_me"),
             post(111, "other", "other", "s")],
         2: [post(101, "duplicate", "duplicate"), post(102, "leaf", "tree_(leaf)")],
         3: [post(112, "leaf", "duplicate_url")],
@@ -82,7 +88,7 @@ async def posts(request):
 """
 
 
-def stage(folder, module):
+def stage(folder, module, *, prompt_duplicate=False):
     fixture = COMFY / "custom_nodes/better_board_fixture/__init__.py"
     source = fixture.read_text("utf8")
     wanted = ["_fetch_supported_media", "DanbooruGalleryNode"]
@@ -90,7 +96,7 @@ def stage(folder, module):
     assert [n.name for n in nodes] == wanted
     plugin = folder / "custom_nodes" / module
     plugin.mkdir(parents=True)
-    code = ["import io, json, logging, torch, numpy as np", "from PIL import Image",
+    code = [f"PROMPT_DUPLICATE = {prompt_duplicate!r}", "import io, json, logging, torch, numpy as np", "from PIL import Image",
             "logger = logging.getLogger(__name__)"]
     code.extend(ast.get_source_segment(source, n) for n in nodes)
     code.extend(['NODE_CLASS_MAPPINGS = {"DanbooruGalleryNode": DanbooruGalleryNode}', ROUTES])
@@ -119,7 +125,7 @@ def verify_history():
         assert item == all_items[{42: 1, 43: 0}[seed]]
         samples.add((prompts_only, seed))
     assert len(samples) == 4
-    print("board_direct tasks=4 queries=2 pages=6 thumbnails=0 synthetic_images=2 histories=match")
+    print("board_direct tasks=4 queries=2 pages=6 thumbnails=0 synthetic_images=2 histories=match prompt_duplicate=filtered")
 
 
 def run(folder, binary):
@@ -127,7 +133,7 @@ def run(folder, binary):
     test = folder / "board-test.exe"
     shutil.copyfile(binary, test)
     module = "better_board_draw_" + os.urandom(8).hex()
-    stage(folder, module)
+    stage(folder, module, prompt_duplicate=True)
     with socket.socket() as guard:
         guard.bind(("127.0.0.1", 18221))
     env = {**os.environ, "PYTHONPATH": str(ROOT / "target/test-venv/Lib/site-packages"),

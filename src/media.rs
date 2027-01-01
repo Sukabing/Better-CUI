@@ -896,11 +896,13 @@ impl Player {
                     .show_value(false)
                     .smart_aim(false),
             );
-            // 拖动期间只预览单帧。失去捕获也要按最终位置提交一次，避免永久静音。
+            // 拖动时只显示预览，失去捕获也要按最终位置提交一次，避免永久静音。
             if bar.dragged() {
                 self.scrub_to(value, ui.ctx());
             } else if bar.drag_stopped() || self.scrub.is_some() {
                 self.finish_scrub(value);
+                // 本帧已绘制过媒体区域。命中暂停缓存后没有解码线程再唤醒窗口。
+                ui.ctx().request_repaint();
             } else if bar.changed() {
                 self.seek(value);
             }

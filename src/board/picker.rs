@@ -188,15 +188,15 @@ impl Picker {
         Ok(())
     }
 
-    /// 先按原图地址去重，再按本次提示词分类排空。预览标号和确认写入共用同一顺序，
+    /// 和自动抽取一样，先排除不可用的条目，再按原图地址去重。预览标号和确认写入共用同一顺序，
     /// 否则空提示词被剔除后，种子可能选到与绿色序号不一致的条目。
     fn page_indices(&self, prompts_only: bool) -> Vec<usize> {
         let mut seen = std::collections::HashSet::new();
         self.items
             .iter()
             .enumerate()
-            .filter(|(_, p)| seen.insert(p.original.as_str()))
-            .filter_map(|(i, p)| (!prompts_only || p.has_prompt(&self.format)).then_some(i))
+            .filter(|(_, p)| p.eligible(&self.format, prompts_only))
+            .filter_map(|(i, p)| seen.insert(p.original.as_str()).then_some(i))
             .collect()
     }
 
@@ -922,4 +922,15 @@ impl Picker {
             result
         }
     }
+}
+
+#[test]
+fn gallery_manual_first_eligible_duplicate() {
+    let mut picker = Picker::new("", 0, &serde_json::json!({"widgets_values":["{}", "{}"]}));
+    let first = Post::tag_fixture().retag(&Default::default());
+    let mut second = Post::tag_fixture();
+    second.id = "13".into();
+    picker.items = vec![first, second];
+    assert_eq!(picker.page_indices(true), [1]);
+    assert_eq!(picker.page_indices(false), [0]);
 }

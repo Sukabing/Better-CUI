@@ -574,6 +574,102 @@ mod tests {
     use super::*;
     use serde_json::json;
 
+    /// 以原版任务弹层的三张合成图为对照，读取实际提交 CPU 合成的矩形。
+    /// 直接填好全部任务项，不请求服务；桌面缩放 200% 时仍按逻辑尺寸打开小图。
+    #[test]
+    fn history_lightbox_intrinsic_size_and_switch() -> Result<()> {
+        use egui::{Event, Modifiers, PointerButton, RawInput, ViewportId};
+        let assets = ["small.png", "large.png", "portrait.png"].map(|name| Asset {
+            node: "7".into(),
+            name: name.into(),
+            url: name.into(),
+            owner: String::new(),
+            kind: Kind::Still,
+        });
+        let ctx = Context::default();
+        let mut viewer = History::request("", "offline", assets[0].clone(), false);
+        viewer.setup(&ctx, assets.to_vec(), false);
+        for (i, (w, h)) in [(128, 64), (2000, 1000), (80, 160)].into_iter().enumerate() {
+            let mut out = std::io::Cursor::new(Vec::new());
+            image::RgbaImage::from_pixel(w, h, image::Rgba([0, 0, 255, 255]))
+                .write_to(&mut out, image::ImageFormat::Png)?;
+            let (thumb, size) = backend::decode_scaled(out.get_ref(), 160)?;
+            let original = Original::store(out.get_ref(), size)?;
+            let frame = &mut viewer.gallery.nodes.get_mut("offline").unwrap()[i];
+            replace(&ctx, frame, thumb, Some(Arc::new(original)));
+            viewer.files.as_mut().unwrap().slots[i].thumbnail = true;
+        }
+        let draw = |viewer: &mut History, events| {
+            let mut raw = RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1280., 900.))),
+                events,
+                ..Default::default()
+            };
+            raw.viewports
+                .get_mut(&ViewportId::ROOT)
+                .unwrap()
+                .native_pixels_per_point = Some(2.);
+            ctx.run_ui(raw, |ui| {
+                assert!(viewer.show(ui, None, None).is_none());
+            })
+        };
+        let press = |viewer: &mut History, key| {
+            let events = [true, false].map(|pressed| Event::Key {
+                key,
+                pressed,
+                physical_key: None,
+                repeat: false,
+                modifiers: Modifiers::NONE,
+            });
+            let _ = draw(viewer, events.into());
+        };
+        let size = |v: &History| v.gallery.blit.as_ref().unwrap().target.size();
+        for _ in 0..3 {
+            let _ = draw(&mut viewer, vec![]);
+        }
+        assert_eq!(ctx.pixels_per_point(), 2.);
+        assert_eq!(size(&viewer), vec2(128., 64.));
+        for expected in [vec2(1152., 576.), vec2(80., 160.), vec2(128., 64.)] {
+            press(&mut viewer, Key::ArrowRight);
+            assert!(
+                (size(&viewer) - expected).length() < 0.01,
+                "{:?}",
+                size(&viewer)
+            );
+        }
+        // 「实际像素」按物理像素计算，「适应」仍可显式放大。离开后不能把
+        // 两种模式的倍率带进下一张小图。
+        press(&mut viewer, Key::Num1);
+        assert_eq!(size(&viewer), vec2(64., 32.));
+        let at = draw(&mut viewer, vec![])
+            .shapes
+            .iter()
+            .find_map(|s| {
+                if let egui::Shape::Text(t) = &s.shape
+                    && t.galley.text() == "适应"
+                {
+                    Some(t.pos + t.galley.size() * 0.5)
+                } else {
+                    None
+                }
+            })
+            .expect("没有适应按钮");
+        let button = |pressed| Event::PointerButton {
+            pos: at,
+            button: PointerButton::Primary,
+            pressed,
+            modifiers: Modifiers::NONE,
+        };
+        let _ = draw(&mut viewer, vec![Event::PointerMoved(at), button(true)]);
+        let _ = draw(&mut viewer, vec![button(false)]);
+        assert!(size(&viewer).x > 128.);
+        press(&mut viewer, Key::ArrowLeft);
+        assert_eq!(size(&viewer), vec2(80., 160.));
+        press(&mut viewer, Key::Escape);
+        assert!(!viewer.gallery.opened && viewer.gallery.blit.is_none());
+        Ok(())
+    }
+
     /// 只观察 egui 平台命令，不改测试机的剪贴板。原件和预览都在内存生成，
     /// 两个槽位均已准备好，历史查看器不会请求任何远程资源。
     #[test]

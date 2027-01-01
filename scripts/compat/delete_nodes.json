@@ -1,0 +1,25 @@
+{
+  "types": {
+    "Start": [[], ["IMAGE", "MASK", "IMAGE"]],
+    "Pass": [["IMAGE"], ["IMAGE"]],
+    "Convert": [["IMAGE"], ["MASK"]],
+    "Cross": [["IMAGE", "MASK"], ["MASK", "IMAGE"]],
+    "Pair": [["IMAGE", "IMAGE"], ["IMAGE", "IMAGE"]],
+    "Merge": [["IMAGE", "IMAGE"], ["IMAGE"]],
+    "View": [["IMAGE"], []],
+    "MaskView": [["MASK"], []]
+  },
+  "cases": [
+    ["single", ["Start", "Pass", "View"], [[1,0,2,0],[2,0,3,0]], [2], [[1,0,3,0]]],
+    ["fanout", ["Start", "Pass", "View", "View"], [[1,0,2,0],[2,0,3,0],[2,0,4,0]], [2], [[1,0,3,0],[1,0,4,0]]],
+    ["chain", ["Start", "Pass", "Pass", "View"], [[1,2,2,0],[2,0,3,0],[3,0,4,0]], [2,3], [[1,2,4,0]]],
+    ["reverse", ["Start", "Pass", "Pass", "View"], [[1,2,2,0],[2,0,3,0],[3,0,4,0]], [3,2], [[1,2,4,0]]],
+    ["different", ["Start", "Convert", "MaskView"], [[1,0,2,0],[2,0,3,0]], [2], []],
+    ["cross", ["Start", "Cross", "View", "MaskView"], [[1,0,2,0],[1,1,2,1],[2,1,3,0],[2,0,4,0]], [2], [[1,0,3,0],[1,1,4,0]]],
+    ["strict", ["Start", "Cross", "View", "MaskView"], [[1,0,2,0],[1,1,2,1],[2,1,3,0],[2,0,4,0]], [2], [], false],
+    ["pair", ["Start", "Pair", "View", "View"], [[1,0,2,0],[1,2,2,1],[2,1,3,0],[2,0,4,0]], [2], [[1,0,4,0],[1,2,3,0]]],
+    ["missing_first", ["Start", "Merge", "View"], [[1,2,2,1],[2,0,3,0]], [2], [[1,2,3,0]]],
+    ["source", ["Start", "Pass", "View"], [[1,0,2,0],[2,0,3,0]], [1,2], []],
+    ["siblings", ["Start", "Pass", "Pass", "View","View"], [[1,0,2,0],[1,2,3,0],[2,0,4,0],[3,0,5,0]], [3], [[1,0,2,0],[1,2,5,0],[2,0,4,0]]]
+  ]
+}

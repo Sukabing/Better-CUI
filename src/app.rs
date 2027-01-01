@@ -32,6 +32,7 @@ mod choices;
 mod color_tests;
 #[cfg(test)]
 mod completion_tests;
+mod delete_nodes;
 mod embedded_probe;
 mod execution;
 mod fit;
@@ -1746,6 +1747,7 @@ impl App {
                 | Action::Detach(..)
                 | Action::DisconnectPort(..)
                 | Action::DeleteWires
+                | Action::Cut
                 | Action::Delete
                 | Action::Join(..)
                 | Action::Branch(..)
@@ -1757,6 +1759,7 @@ impl App {
                 | Action::Detach(..)
                 | Action::DisconnectPort(..)
                 | Action::DeleteWires
+                | Action::Cut
                 | Action::Delete
                 | Action::Join(..)
                 | Action::Branch(..)
@@ -2010,7 +2013,7 @@ impl App {
                 self.canvas.points.clear();
                 disconnect(self.edit(), &id);
             }
-            Action::Delete => {
+            Action::Delete | Action::Cut => {
                 if ids.is_empty() && self.canvas.points.is_empty() {
                     return self.dissolve_groups(&self.canvas.selected_groups().clone());
                 }
@@ -2018,20 +2021,19 @@ impl App {
                     ids.iter().all(|&i| i < list(&self.g()["nodes"]).len()),
                     "节点选区已失效"
                 );
-                // 分线点与框可能失效。在副本中验证全部编辑后才创建一个撤销点。
-                if !self.canvas.points.is_empty() || !self.canvas.selected_groups().is_empty() {
-                    let mut updated = self.g().clone();
-                    Self::remove_frames(&mut updated, self.canvas.selected_groups())?;
-                    if !self.canvas.points.is_empty() {
-                        crate::routes::remove(&mut updated, &self.canvas.points)?;
-                    }
-                    delete(&mut updated, &ids);
-                    self.checkpoint();
-                    *self.edit() = updated;
-                } else {
-                    self.checkpoint();
-                    delete(self.edit(), &ids);
+                // 重接、分线点与框一起提交。中途失败时原图和重做历史都不变。
+                let mut updated = self.g().clone();
+                Self::remove_frames(&mut updated, self.canvas.selected_groups())?;
+                if !self.canvas.points.is_empty() {
+                    crate::routes::remove(&mut updated, &self.canvas.points)?;
                 }
+                if matches!(a, Action::Cut) {
+                    delete(&mut updated, &ids);
+                } else {
+                    delete_nodes::reconnect_and_delete(&mut updated, &ids)?;
+                }
+                self.checkpoint();
+                *self.edit() = updated;
                 self.canvas.cancel_drag();
             }
             Action::AddPreview(i, port) => self.add_preview(i, port)?,
@@ -2731,7 +2733,7 @@ impl App {
                 self.status = format!("无法复制 · {e}");
                 return;
             }
-            if cut && let Err(e) = self.action(Action::Delete) {
+            if cut && let Err(e) = self.action(Action::Cut) {
                 self.status = e.to_string();
             }
         }

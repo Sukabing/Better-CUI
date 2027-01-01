@@ -160,6 +160,9 @@ pub struct Gallery {
     zoom: f32,
     // 1:1 随显示器 DPI 重算。滚轮离开等倍后仍保留原图，避免继续放大却退回缩略图。
     actual_size: bool,
+    // 原版任务弹层初次打开按图片固有逻辑尺寸显示，只有明确点「适应」才放大小图。
+    // 与实际像素模式分开，避免高 DPI 下把 CSS 尺寸误作物理像素。
+    history_fit: bool,
     full_detail: bool,
     pan: Vec2,
     pending: Option<Pending>,
@@ -512,6 +515,7 @@ impl Gallery {
         }
     }
     fn select(&mut self, id: String, index: usize) {
+        self.history_fit = false;
         self.image_pointer = Default::default();
         self.mask_pressed = false;
         self.copy_image = None;
@@ -1003,6 +1007,7 @@ impl Gallery {
         }
         if reset {
             self.reset_view();
+            self.history_fit = files.is_some();
         } else if pixels && let Err(err) = self.actual_size() {
             self.notice = err.to_string();
         }
@@ -1051,6 +1056,7 @@ impl Gallery {
         // 静图侧边按钮绘制在背景上。给后合成的 CPU 位图留下独立裁剪边界，
         // 保证放大和平移时按钮仍可见；任务占位、文字和播放器沿用原来的区域。
         let static_image = frame.original.as_ref().is_some_and(|o| o.media.is_none());
+        let placeholder = files.is_some() && frame.original.is_none();
         let sides = lightbox::Sides::new(area, static_image && length > 1);
         let side_choice = sides.buttons(ui, self.index, length);
         if side_choice.is_some() {
@@ -1062,19 +1068,28 @@ impl Gallery {
             frame.size()
         };
         let original = vec2(w as f32, h as f32);
-        let fitted = fit(sides.viewport.shrink(12.), original)
+        let full = fit(sides.viewport.shrink(12.), original)
             .size()
             .max(Vec2::splat(0.01));
+        let mut fitted = if files.is_some() && static_image && !self.history_fit {
+            // MediaLightbox 的 size-auto + max-w-[90vw] + max-h-[90vh]。
+            // 还要为本地工具栏、侧边按钮和缩略图留出空间；始终按原件而非缩略图计算。
+            let bounds = full.min(ctx.content_rect().size() * 0.9);
+            original * (bounds.x / original.x).min(bounds.y / original.y).min(1.)
+        } else {
+            full
+        };
         if self.actual_size {
             self.zoom = original.x / (ppp * fitted.x);
         }
         let panned = if static_image {
             self.image_gestures(ui, sides.viewport)
         } else {
-            // 播放器、采样中间帧和任务占位仍使用原有的平滑滚动与拖动阈值。
+            // 原件未到时不把对占位区域的操作带入新图。播放器和采样中间帧继续
+            // 使用原有的平滑滚动与拖动阈值。
             self.image_pointer = Default::default();
             let scroll = ui.input(|i| i.smooth_scroll_delta().y);
-            if !reading && res.hovered() && scroll != 0. {
+            if !placeholder && !reading && res.hovered() && scroll != 0. {
                 self.actual_size = false;
                 let old = self.zoom;
                 self.zoom = (old * (scroll * 0.003).exp()).clamp(old.min(0.2), old.max(24.));
@@ -1083,11 +1098,13 @@ impl Gallery {
             }
             false
         };
-        if res.double_clicked() && !panned {
+        if !placeholder && res.double_clicked() && !panned {
             self.reset_view();
+            self.history_fit = files.is_some();
+            fitted = full;
             ctx.request_repaint();
         }
-        if !static_image {
+        if !static_image && !placeholder {
             self.pan += res.drag_delta();
         }
         let batch = &self.nodes[&self.current];

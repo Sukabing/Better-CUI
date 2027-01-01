@@ -203,7 +203,7 @@ impl Post {
     }
 
     /// 手动页每帧都要计算绿色序号。只检查分类和可见字符，避免为每张图反复组装长文本。
-    pub(super) fn has_prompt(&self, fmt: &Format) -> bool {
+    fn has_prompt(&self, fmt: &Format) -> bool {
         self.tags.iter().enumerate().any(|(i, tags)| {
             (fmt.categories[i] || !fmt.categories.contains(&true))
                 && tags.iter().any(|tag| {
@@ -211,6 +211,12 @@ impl Post {
                         .any(|c| !c.is_whitespace() && (!fmt.spaces || c != '_'))
                 })
         })
+    }
+
+    /// 先按输出需求筛选，再登记已用的地址和帖子编号。否则同图的第一条记录
+    /// 在当前分类下没有文字时，会遮住后面有文字的记录。图片分支仍允许空提示词。
+    pub(super) fn eligible(&self, fmt: &Format, prompts_only: bool) -> bool {
+        !prompts_only || self.has_prompt(fmt)
     }
 
     /// 固定版后端见到 image_url 就会读取原图。纯文本任务只允许两个必要字段，
@@ -481,6 +487,35 @@ fn select_page(
     Ok(out)
 }
 
+/// 每次查询独立去重。只跨页保留入选记录的编号、原图地址和输出字段，
+/// 及时释放上一页的原始分类标签，避免多页抽取时把所有标签都留在内存中。
+#[derive(Default)]
+struct Candidates {
+    ids: HashSet<String>,
+    urls: HashSet<String>,
+    entries: Vec<V>,
+}
+
+impl Candidates {
+    fn extend(&mut self, items: Vec<Post>, format: &Format, prompts_only: bool) {
+        for post in items {
+            if !post.eligible(format, prompts_only)
+                || self.ids.contains(&post.id)
+                || self.urls.contains(&post.original)
+            {
+                continue;
+            }
+            self.entries.push(if prompts_only {
+                post.prompt_only(format)
+            } else {
+                post.selection(format)
+            });
+            self.ids.insert(post.id);
+            self.urls.insert(post.original);
+        }
+    }
+}
+
 /// 每批从当前筛选起点取最多三页。只读帖子数据，不请求缩略图。输出仍交给
 /// 统一的列表抽取器按每轮种子无放回选择，不能提前消耗种子或恢复历史提示词。
 pub(super) fn candidates(
@@ -493,32 +528,17 @@ pub(super) fn candidates(
 ) -> Result<V> {
     let first = query.filter.search()?.0;
     let rules = Rules::fetch(client, base, &cancelled)?;
-    let mut posts_seen = HashSet::new();
-    let mut urls = HashSet::new();
-    let mut entries = Vec::new();
+    let mut selected = Candidates::default();
     for page in first..=first.saturating_add(2) {
         ensure!(!cancelled(), "已取消抽取");
         let (items, more) = search_page(client, base, query, page, &rules, &cancelled)?;
-        for post in items {
-            if !posts_seen.insert(post.id.clone()) || !urls.insert(post.original.clone()) {
-                continue;
-            }
-            let item = if prompts_only {
-                if !post.has_prompt(format) {
-                    continue;
-                }
-                post.prompt_only(format)
-            } else {
-                post.selection(format)
-            };
-            entries.push(item);
-        }
+        selected.extend(items, format, prompts_only);
         if !more {
             break;
         }
     }
     ensure!(!cancelled(), "已取消抽取");
-    Ok(json!({"selections": entries}))
+    Ok(json!({"selections": selected.entries}))
 }
 
 /// 缩略图和手动查看原图都只走同一 ComfyUI 的代理。地址由当前页解析时校验，
@@ -578,6 +598,28 @@ mod tests {
         assert!(post.has_prompt(&fmt));
         assert_eq!(post.prompt_only(&fmt), json!({"post_id":"12","prompt":"a"}));
         assert_eq!(post.selection(&fmt)["image_url"], "original");
+    }
+
+    #[test]
+    fn gallery_first_eligible_duplicate_across_pages() {
+        let fmt = Format::default();
+        let mut first = Post::tag_fixture();
+        first.tags[3].clear();
+        first.tags[0].push("excluded_artist".into());
+        let mut second = Post::tag_fixture();
+        second.id = "13".into();
+        // 重复的 URL 和跨页重复的编号均只能占用一个候选位置。
+        let mut repeated = second.clone();
+        repeated.original = "https://cdn.donmai.us/other.png".into();
+        let mut text = Candidates::default();
+        text.extend(vec![first.clone()], &fmt, true);
+        text.extend(vec![second.clone(), repeated], &fmt, true);
+        assert_eq!(text.entries, [json!({"post_id":"13","prompt":"blue sky"})]);
+
+        let mut images = Candidates::default();
+        images.extend(vec![first.clone()], &fmt, false);
+        images.extend(vec![second], &fmt, false);
+        assert_eq!(images.entries, [first.selection(&fmt)]);
     }
 
     #[test]

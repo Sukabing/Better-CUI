@@ -335,9 +335,76 @@ pub(super) fn play(
     start: f64,
     size: [usize; 2],
     cancel: &AtomicBool,
-    mut emit: impl FnMut((f64, ColorImage, &'static str)) -> bool,
+    emit: impl FnMut((f64, ColorImage, &'static str)) -> bool,
+) -> Result<()> {
+    play_movie(
+        Movie::open(file)?,
+        prefetch,
+        repeat,
+        start,
+        size,
+        cancel,
+        emit,
+    )
+}
+
+/// 拖动时从同一个安全同步段顺带取得邻帧。向前最多回看三张，绝不为
+/// 缓存前一张图多解一个 GOP。时间表的 anchor 和 rank 都含不可见的预卷。
+pub(super) fn scrub_window(
+    file: File,
+    start: f64,
+    index: usize,
+    size: [usize; 2],
+    capacity: usize,
+    cancel: &AtomicBool,
+    mut emit: impl FnMut(usize, ColorImage, &'static str) -> bool,
 ) -> Result<()> {
     let movie = Movie::open(file)?;
+    let starts = &movie.times.starts;
+    ensure!(
+        capacity > 0 && starts.get(index) == Some(&start),
+        "拖动期间视频帧表改变"
+    );
+    let (rank, anchor) = movie.times.seek(starts[index]);
+    let back = ((capacity - 1) / 2).min(rank - anchor).min(index);
+    let mut next = index - back;
+    let stop = (next + capacity).min(starts.len());
+    // 文件是播放器的私有只读副本。只保留本次窗口的右端点，避免在界面线程
+    // 复制整条长片时间表或让工作线程持有原片直到最后一帧解码结束。
+    let first = next;
+    let begin = starts[first];
+    let ends: Vec<_> = (first..stop)
+        .map(|i| starts.get(i + 1).copied().unwrap_or(movie.info.seconds))
+        .collect();
+    // 不使用连续播放的第二路预读。两个解码器都在重排 B 帧后才交付，
+    // 系统路径回退时从尚未交付的画面继续，逐个核对区间右端以防错位。
+    play_movie(
+        movie,
+        None,
+        false,
+        begin,
+        size,
+        cancel,
+        |(end, image, backend)| {
+            if next >= stop || end != ends[next - first] {
+                return false;
+            }
+            let current = next;
+            next += 1;
+            emit(current, image, backend) && next < stop
+        },
+    )
+}
+
+fn play_movie(
+    movie: Movie,
+    prefetch: Option<File>,
+    repeat: bool,
+    start: f64,
+    size: [usize; 2],
+    cancel: &AtomicBool,
+    mut emit: impl FnMut((f64, ColorImage, &'static str)) -> bool,
+) -> Result<()> {
     #[cfg(all(windows, target_arch = "x86_64"))]
     let (movie, start) = {
         let mut movie = movie;

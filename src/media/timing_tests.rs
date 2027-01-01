@@ -741,7 +741,9 @@ fn scrub_pointer_decodes_vfr_without_playing_or_reopening_same_frame() -> Result
         mouse.send(&mut p, 0.75, Some(true));
         assert!(p.scrub.is_some());
         mouse.send(&mut p, 0.3, None);
-        assert!(p.decoder.is_some());
+        assert!(p.scrub.as_ref().unwrap().pending());
+        // 即使工作线程尚未启动，关闭播放器也应由主线程释放私有副本。
+        assert_eq!(Arc::strong_count(&p.source), 1);
         for fraction in [0.3, 0.88, 0.12] {
             mouse.send(&mut p, fraction, None);
             let pos = p.position();
@@ -765,7 +767,7 @@ fn scrub_pointer_decodes_vfr_without_playing_or_reopening_same_frame() -> Result
         }
         mouse.send(&mut p, 0.9, None);
         mouse.send(&mut p, 0.9, Some(false));
-        assert!(p.scrub.is_none() && p.waiting && !p.playing && p.decoder.is_none());
+        assert!(p.scrub.is_none() && !p.playing && p.decoder.is_none());
         let want = p.frame_index().unwrap();
         assert_eq!(fetch(&mut p, &mouse.ctx), want);
         assert_eq!(p.frames, 1);
@@ -793,6 +795,7 @@ fn scrub_to_end_matches_browser_pause_and_resume() -> Result<()> {
                 assert!(Instant::now() < until, "按住片尾未看到最后一帧");
                 thread::sleep(Duration::from_millis(2));
             }
+            let last = p.frame.clone().unwrap();
             assert_eq!(p.position(), p.info.seconds);
             assert!(p.scrub.is_some() && p.clock.is_none());
             mouse.send(&mut p, 1., Some(false));
@@ -801,6 +804,7 @@ fn scrub_to_end_matches_browser_pause_and_resume() -> Result<()> {
             assert_eq!(fetch(&mut p, &mouse.ctx), if playing { 0 } else { 20 });
             if !playing {
                 assert!(p.clock.is_none() && p.decoder.is_none());
+                assert!(Arc::ptr_eq(&last, p.frame.as_ref().unwrap()));
                 p.toggle();
                 assert_eq!(p.position(), 0.);
             }

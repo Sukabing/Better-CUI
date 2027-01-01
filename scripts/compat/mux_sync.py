@@ -255,6 +255,25 @@ def exercise(root, exe, play, device_test=None, *, uhd=False):
                 or "tail=match released=true" not in proc.stdout
                 or not re.search(r"samples=[1-9]\d* peak_local_bytes=0 peak_nonlocal_bytes=0", proc.stdout)):
             raise RuntimeError("长片设备回调、帧数、片尾或显存验收不完整")
+        if uhd:
+            # 在同一码流上逐像素比较。两条解码路径的 YUV 舍入可能不同，各自以
+            # 同一解码器的顺序输出为准，既校验实际后端，也校验只派发一个窗口。
+            for force, backend in [("0", "in_process_mf_cpu"), ("1", "in_process_openh264")]:
+                trial = subprocess.run([device_test, "--ignored", "--exact",
+                                        "media::scrub::adjacent_frames", "--nocapture", "--test-threads=1"],
+                                       env={**env, "BETTER_CUI_OPENH264_ONLY": force}, timeout=180,
+                                       stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                                       encoding="utf8", errors="replace")
+                print(trial.stdout, end="", flush=True)
+                trial.check_returncode()
+                if (trial.stdout.count(f"backend={backend} latency_ms=") != 11
+                        or "windows=1 resident=" not in trial.stdout
+                        or "paused_release=exact" not in trial.stdout
+                        or "scrub_copy=released" not in trial.stdout
+                        or "adjacent=10 pixels=match" not in trial.stdout
+                        or not re.search(r"samples=[1-9]\d* peak_local_bytes=0 peak_nonlocal_bytes=0", trial.stdout)
+                        or "1 passed" not in trial.stdout):
+                    raise RuntimeError(f"4K 相邻帧定位验收不完整 {backend}")
 
 
 if __name__ == "__main__":
@@ -264,7 +283,7 @@ if __name__ == "__main__":
                         help="4K 运动片，120 帧 GOP。与 --device-test 同用时要求全片 MF CPU 软解")
     parser.add_argument("--play", action="store_true", help="需要 Windows metrics 版，静音播放全片")
     parser.add_argument("--device-test", type=Path, metavar="METRICS_TEST_EXE",
-                        help="用 Windows metrics 测试程序连接默认声卡，零增益播放整片后倒序定位 28 帧")
+                        help="用 Windows metrics 测试程序连接默认声卡，零增益播放整片后倒序定位 28 帧，4K 另检两种软解的相邻帧")
     args = parser.parse_args()
     if os.environ.get("BETTER_CUI_INTERNAL_ONLY") == "1":
         parser.error("本地混流需要 FFmpeg")
