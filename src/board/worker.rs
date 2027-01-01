@@ -101,6 +101,10 @@ pub(crate) fn serve(port: u16) -> Result<()> {
 }
 
 #[cfg(test)]
+#[path = "draw_reference.rs"]
+mod draw_reference;
+
+#[cfg(test)]
 mod tests {
     use super::*;
 

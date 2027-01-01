@@ -2,11 +2,14 @@
 
 仅在鼠标松开前改变 Shift，避免把拖线开始时的换源手势混入松线动作。
 记录菜单和搜索框关闭前后的连线，区分真正断线、暂存线头和打开搜索。
+传入 --test-exe 时，Rust 共用本次操作表及节点目录，导出后再逐份在原版重开。
 """
 import argparse
 from importlib.metadata import version
 import json
+import os
 from pathlib import Path
+import subprocess
 import tempfile
 
 from playwright.sync_api import sync_playwright
@@ -136,7 +139,46 @@ def run_case(page, original, start, end, shift, action, step):
     print(start, end, "shift" if shift else "plain", action, step, "links", len(doc["links"]), flush=True)
 
 
-def verify(base):
+def check_saved(doc, original, case):
+    start, end, _, action, step = case
+    check_graph(doc, original, start, end, action, step)
+    # 边表正确时仍可能残留孤立的端口引用。原版重开可能自行修复，必须先查原文件。
+    inputs = {}
+    outputs = {}
+    for node in doc["nodes"]:
+        for index, slot in enumerate(node.get("inputs", [])):
+            if slot.get("link") is not None:
+                inputs[node["id"], index] = slot["link"]
+        for index, slot in enumerate(node.get("outputs", [])):
+            if slot.get("links"):
+                outputs[node["id"], index] = sorted(slot["links"])
+    expected_in = {}
+    expected_out = {}
+    for edge, source, out_slot, target, in_slot, _ in doc["links"]:
+        expected_in[target, in_slot] = edge
+        expected_out.setdefault((source, out_slot), []).append(edge)
+    assert inputs == expected_in, (case, inputs, expected_in)
+    assert outputs == {k: sorted(v) for k, v in expected_out.items()}, (case, outputs, expected_out)
+
+
+def reopen(page, base, tests, folder, original, cases):
+    # 脚本按本次隔离后端的声明顺序提供 object_info。不能排序，前五项建议受它影响。
+    folder.mkdir()
+    for filename, data in (("cases", cases), ("object_info", get("/object_info", base))):
+        (folder / f"{filename}.json").write_text(json.dumps(data, ensure_ascii=False), encoding="utf8")
+    subprocess.run([tests, "--ignored", "--exact", "app::release_tests::release_browser_export",
+                    "--nocapture"], check=True, cwd=folder, timeout=150,
+                   env=dict(os.environ, BETTER_CUI_RELEASE_DIR=str(folder)))
+    for i, case in enumerate(cases):
+        doc = json.loads((folder / f"{i}.json").read_bytes())
+        check_saved(doc, original, case)
+        page.evaluate("async doc => { await app.loadGraphData(doc, true, true) }", doc)
+        check_saved(capture(page), original, case)
+        print("reopened", i, *case, flush=True)
+    return len(cases)
+
+
+def verify(base, tests, folder):
     cases = [
         ("out", "blank", False, SEARCH, "esc"),
         ("out", "blank", True, MENU, "Add Node"),
@@ -188,11 +230,15 @@ def verify(base):
             page.evaluate("""([shift, action]) => app.ui.settings.setSettingValue(
                 'Comfy.LinkRelease.Action' + (shift ? 'Shift' : ''), action)""", [shift, action])
             run_case(page, original, start, "blank", shift, action, step)
+        all_cases = cases + [(start, "blank", shift, action, step)
+                             for start, shift, action, step in overrides]
+        assert len(all_cases) == 18
+        reopened = reopen(page, base, tests, folder, original, all_cases) if tests else 0
         browser.close()
     assert not get("/history", base)
     queue = get("/queue", base)
     assert queue["queue_running"] == queue["queue_pending"] == []
-    print(f"release_reference defaults={len(cases)} overrides={len(overrides)} submitted=0")
+    print(f"release_reference defaults={len(cases)} overrides={len(overrides)} reopened={reopened} submitted=0")
 
 
 if __name__ == "__main__":
@@ -200,7 +246,9 @@ if __name__ == "__main__":
         raise RuntimeError("请勿关闭断言")
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--no-wmi", action="store_true", help="仅在隔离后端禁用 WMI 查询")
+    parser.add_argument("--test-exe", type=Path, help="启用 Rust 事件回放并在原版重开其结果")
     args = parser.parse_args()
+    tests = args.test_exe.resolve(strict=True) if args.test_exe else None
     with tempfile.TemporaryDirectory(prefix="better-release-") as tmp:
         with backend(Path(tmp), args.no_wmi, port=18227) as base:
-            verify(base)
+            verify(base, tests, Path(tmp) / 'rust-release')

@@ -2,7 +2,7 @@
 //! 只为交互窗口创建存储，批处理和探针始终从显式启动参数开始。
 use super::{App, shortcut_panel::storage::Storage};
 use crate::{
-    canvas::{autopan, camera::Navigation, links::Style, minimap::Minimap, navigation},
+    canvas::{autopan, camera::Navigation, links::Style, minimap::Minimap, navigation, release},
     gallery::Gallery,
     layout::grid::Grid,
     route_view::Mode,
@@ -21,6 +21,8 @@ mod tests;
 pub(super) struct Values {
     #[serde(flatten)]
     controls: navigation::Options,
+    #[serde(flatten)]
+    release: release::Options,
     #[serde(rename = "Comfy.LinkRenderMode")]
     mode: i8,
     #[serde(rename = "Comfy.Graph.ZoomSpeed")]
@@ -66,6 +68,7 @@ impl Values {
                 (_, Mode::Spline) => 2,
             },
             controls: nav.controls,
+            release: release::Options::read(ctx),
             zoom: nav.wheel,
             quick: nav.ctrl_shift,
             pan: autopan::speed(ctx),
@@ -94,7 +97,8 @@ impl Values {
                 && (1.01..=2.5).contains(&next.zoom)
                 && next.pan <= 30
                 && (1..=500).contains(&next.grid)
-                && next.padding <= 100,
+                && next.padding <= 100
+                && release::SUGGESTIONS.contains(&next.release.count),
             "画布设置超出可用范围"
         );
         Ok(next)
@@ -119,6 +123,7 @@ impl Values {
             middle_reroute: self.middle_reroute,
         }
         .set(ctx);
+        self.release.set(ctx);
         autopan::set_speed(ctx, self.pan);
         Grid {
             step: self.grid,
@@ -440,6 +445,49 @@ impl Values {
                         ui.checkbox(&mut self.middle_reroute, text).on_hover_text(
                             "点击已连线的输入端口会替换原连线。关闭此项仍可中键拖动画布。",
                         );
+                    },
+                );
+                for (id, label, target) in [
+                    (
+                        "Comfy.LinkRelease.Action",
+                        "释放连线时的操作",
+                        &mut self.release.plain,
+                    ),
+                    (
+                        "Comfy.LinkRelease.ActionShift",
+                        "释放连线时的操作（Shift）",
+                        &mut self.release.shift,
+                    ),
+                ] {
+                    row("松线", id, label, &mut |ui, text| {
+                        ui.label(text);
+                        let label = |action| match action {
+                            release::Behavior::Search => "搜索框",
+                            release::Behavior::Menu => "上下文菜单",
+                            release::Behavior::None => "无操作",
+                        };
+                        // 外层 row 使用原版设置 ID 分隔两个控件，即使值相同也独立展开。
+                        egui::ComboBox::from_id_salt("release")
+                            .selected_text(label(*target))
+                            .show_ui(ui, |ui| {
+                                use release::Behavior::{Menu, None, Search};
+                                for behavior in [Menu, Search, None] {
+                                    ui.selectable_value(target, behavior, label(behavior));
+                                }
+                            });
+                    });
+                }
+                row(
+                    "松线",
+                    "Comfy.NodeSuggestions.number",
+                    "节点建议数量",
+                    &mut |ui, text| {
+                        ui.label(text);
+                        ui.add(egui::Slider::new(
+                            &mut self.release.count,
+                            release::SUGGESTIONS,
+                        ))
+                        .on_hover_text("包含转接节点，仅限制快捷建议数量。");
                     },
                 );
                 for (id, label, target) in [

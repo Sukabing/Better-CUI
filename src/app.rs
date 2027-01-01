@@ -78,6 +78,8 @@ mod proxy_tests;
 pub(crate) mod recovery;
 #[cfg(test)]
 mod recovery_live;
+#[cfg(test)]
+mod release_tests;
 mod relink_probe;
 pub(crate) mod reuse;
 mod reuse_probe;
@@ -1759,6 +1761,7 @@ impl App {
                 | Action::Relink(..)
                 | Action::Detach(..)
                 | Action::DisconnectPort(..)
+                | Action::DropMoved(..)
                 | Action::DeleteWires
                 | Action::Cut
                 | Action::Delete
@@ -1771,6 +1774,7 @@ impl App {
                 | Action::Relink(..)
                 | Action::Detach(..)
                 | Action::DisconnectPort(..)
+                | Action::DropMoved(..)
                 | Action::DeleteWires
                 | Action::Cut
                 | Action::Delete
@@ -2020,6 +2024,21 @@ impl App {
                 self.canvas.points.retain(|id| points.contains(id));
                 *self.edit() = next;
                 self.status = format!("已断开 {count} 条连线 · Ctrl+Z 撤销");
+            }
+            Action::DropMoved(ids) => {
+                // 只移除本次搬动的普通边。其它共享端口的悬空边不属于本次手势。
+                let mut next = self.g().clone();
+                for id in ids {
+                    disconnect(&mut next, &id);
+                }
+                if next == *self.g() {
+                    return Ok(());
+                }
+                verify_links(&next)?;
+                self.checkpoint();
+                let remaining = crate::routes::point_ids(&next);
+                self.canvas.points.retain(|id| remaining.contains(id));
+                *self.edit() = next;
             }
             Action::Detach(id) => {
                 self.checkpoint();
@@ -2295,7 +2314,9 @@ impl App {
                 self.insert_from_search(note, None)?;
             }
             Action::Search(pos) => self.open_picker(pos, None)?,
-            Action::SearchLink(source, pos) => self.open_picker(pos, Some(source))?,
+            Action::ReleaseLink(wire, behavior, count) => {
+                self.release_link(wire, behavior, count)?
+            }
             Action::MiddleReroute(endpoint, out, pos) => self.insert_middle(endpoint, out, pos)?,
         }
         if refresh_switches {
@@ -4722,6 +4743,8 @@ impl App {
                     ui.visuals_mut().disabled_alpha = 1.;
                     ui.disable();
                 }
+                self.canvas.pending_link =
+                    self.search.as_ref().and_then(picker::Picker::pending_link);
                 let actions = self.canvas.show(
                     ui,
                     g,

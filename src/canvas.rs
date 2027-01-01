@@ -26,6 +26,7 @@ mod middle;
 pub(crate) mod minimap;
 pub(crate) mod navigation;
 pub(crate) mod numbers;
+pub(crate) mod release;
 pub(crate) mod resize;
 mod slots;
 pub(crate) mod spline;
@@ -390,7 +391,8 @@ pub enum Action {
     State(StateChange),
     Open(usize),
     Search(Pos2),
-    SearchLink(LinkStart, Pos2),
+    ReleaseLink(release::Wire, release::Behavior, usize),
+    DropMoved(Vec<V>),
     MiddleReroute(Endpoint, bool, Pos2),
     Park(LinkStart, Pos2),
     Join(u64, u64, Endpoint),
@@ -1038,6 +1040,10 @@ pub struct Canvas {
     // 只允许两次都命中同一空输入。第一次点在有线的插槽上会触发原有断线操作。
     empty_click: Option<(V, usize)>,
     middle_press: Option<middle::Press>,
+    // 已有输入线一旦被拖出 35 单位的断开圆，再拖回来也按远处松线处理。
+    left_disconnect_zone: bool,
+    // 菜单和搜索尚未确认时，以松手点继续绘制预览，不能真的写入文档。
+    pub(crate) pending_link: Option<release::Wire>,
     /// 最近一帧悬停回显的边序号、线段数和临时圆点数。只读诊断，不参与后续命中。
     pub(crate) revealed: Option<(usize, usize, usize)>,
     // 鼠标按下时的 Ctrl 决定是否框选。起拖后再按 Ctrl 只暂停携带组内成员。
@@ -1086,6 +1092,8 @@ impl Default for Canvas {
             rename_link: None,
             empty_click: None,
             middle_press: None,
+            left_disconnect_zone: false,
+            pending_link: None,
             revealed: None,
             group_press_ctrl: false,
             press_modifiers: egui::Modifiers::NONE,
@@ -1195,6 +1203,7 @@ impl Canvas {
     /// 切走时只结束瞬时操作。已有选区、子图视口、分线点与便签滚动位置留在当前页。
     pub(crate) fn suspend(&mut self) {
         self.viewport = Rect::NOTHING;
+        self.pending_link = None;
         self.middle_press = None;
         self.navigation = Default::default();
         self.camera = Default::default();
@@ -1479,7 +1488,10 @@ impl Canvas {
             self.menu_link = None;
         }
         let mut moving = vec![];
-        let segments = if style.visible || matches!(self.drag, Some(Drag::Wire(..))) {
+        let segments = if style.visible
+            || self.pending_link.is_some()
+            || matches!(self.drag, Some(Drag::Wire(..)))
+        {
             layout.links.segments.as_slice()
         } else {
             &[]
@@ -1513,8 +1525,13 @@ impl Canvas {
         } else {
             segments
         };
+        // 弹窗期间延续原先的拖动预览，避免同时显示旧线和待选的新线。
+        let pending = self.drag.or_else(|| {
+            self.pending_link
+                .map(|wire| Drag::Wire(wire.start, self.screen(wire.origin)))
+        });
         for (index, seg) in direct.iter().enumerate() {
-            if let Some(Drag::Wire(start, _)) = self.drag
+            if let Some(Drag::Wire(start, _)) = pending
                 && let Some(at) = wiring::moving_anchor(start, g, seg)
             {
                 moving.push(self.screen(at));
@@ -3554,6 +3571,7 @@ impl Canvas {
             }
         }
         if res.drag_started() {
+            self.left_disconnect_zone = false;
             self.edge_pan.reset();
             // Shift 起拖应将命中的节点或组追加到选区。先确定移动对象的并集，
             // 随后统一生成 GroupMotion，避免组内已经选中的节点被移动两遍。
@@ -3888,6 +3906,9 @@ impl Canvas {
                 }
             }
             Some(Drag::Wire(start, origin)) => {
+                if matches!(start, LinkStart::MoveInput(_)) && pos.distance(origin) >= 35. * z {
+                    self.left_disconnect_zone = true;
+                }
                 let pending = wiring::Pending::new(g, start);
                 // 落点优先级与圆心拖动一致。即使无法接线，也不要把已命中的
                 // 分线点当成空白处弹出节点搜索，尤其是换源时落回原根点。
@@ -3918,15 +3939,60 @@ impl Canvas {
                         && mark.is_none_or(|m| m.resume.is_none() && m.branches == 0)
                     {
                         let world = self.world(pos);
-                        actions.push(if mods.command && start.can_park(g) {
-                            Action::Park(start, world)
-                        } else {
-                            Action::SearchLink(start, world)
-                        });
+                        // 同一帧可能在释放鼠标后就松开 Shift。起拖时记录的修饰键
+                        // 决定移动哪端，而这里必须读取释放事件本身的快照。
+                        let released = ui
+                            .input(|i| {
+                                i.events.iter().rev().find_map(|event| match event {
+                                    egui::Event::PointerButton {
+                                        button: egui::PointerButton::Primary,
+                                        pressed: false,
+                                        modifiers,
+                                        ..
+                                    } => Some(*modifiers),
+                                    _ => None,
+                                })
+                            })
+                            .unwrap_or(mods);
+                        let options = release::Options::read(ui.ctx());
+                        let wire = release::Wire {
+                            start,
+                            origin: self.world(origin),
+                            at: world,
+                        };
+                        actions.push(
+                            if matches!(start, LinkStart::MoveInput(_))
+                                && !self.left_disconnect_zone
+                            {
+                                Action::ReleaseLink(wire, release::Behavior::None, options.count)
+                            } else if (released.command || released.ctrl) && start.can_park(g) {
+                                Action::Park(start, world)
+                            } else {
+                                let behavior = if released.shift {
+                                    options.shift
+                                } else {
+                                    options.plain
+                                };
+                                Action::ReleaseLink(wire, behavior, options.count)
+                            },
+                        );
                     }
                 }
             }
             _ => {}
+        }
+        if let Some(wire) = self.pending_link {
+            if moving.is_empty() {
+                moving.push(self.screen(wire.origin));
+            }
+            wiring::Pending::new(g, wire.start).paint(
+                &p,
+                &moving,
+                self.screen(wire.at),
+                None,
+                z,
+                style.mode,
+            );
         }
         // 本帧的几何和命中已用旧偏移画完。下一帧接线时，无现成连线可作为
         // 锚点的输出端口也要随视口移动，鼠标端则继续保持实际屏幕坐标。

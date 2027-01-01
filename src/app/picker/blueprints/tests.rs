@@ -33,6 +33,33 @@ fn candidate(doc: V) -> Result<Entry> {
         .context("未找到蓝图")
 }
 
+/// 分类菜单与搜索的落点、选区和换线规则不同，但都要能一次撤销蓝图定义。
+#[test]
+fn blueprint_from_release_menu() -> Result<()> {
+    let mut app = sample()?;
+    let before = app.doc.clone();
+    let entry = candidate(extract(&app)?)?;
+    let old = (Some(4), 0);
+    let id = input_link(app.g(), old).clone();
+    ensure!(!id.is_null(), "示例输入应已接线");
+    app.place_entry(
+        &entry,
+        pos2(420., 150.),
+        Some((LinkStart::MoveInput(old), 0)),
+        false,
+    )?;
+    verify_links(app.g())?;
+    assert_eq!(app.canvas.selected, [4]);
+    assert!(input_link(app.g(), old).is_null());
+    let new = input_link(app.g(), (Some(5), 0));
+    assert!(!new.is_null() && *new != id);
+    assert_eq!(subgraphs(&app.doc).len(), 2);
+    assert_eq!(app.undo.len(), 1);
+    app.history(false);
+    assert_eq!(app.doc, before);
+    Ok(())
+}
+
 #[test]
 fn blueprint_detach_and_wire() -> Result<()> {
     let mut app = sample()?;

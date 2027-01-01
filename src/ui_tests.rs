@@ -4016,7 +4016,41 @@ fn picker_catalog() -> V {
 }
 
 fn picker_drop(ctx: &Context, a: &mut App, start: Pos2, end: Pos2, query: &str) {
-    gesture(ctx, a, start, end);
+    // Shift 在起拖时选择分支或移动输出，松开时另有独立的菜单含义。
+    // 本组验证搜索，先建立拖动再松开修饰键。持续按住的路径由松线回放覆盖。
+    let mods = ctx.input(|i| i.modifiers);
+    if mods.shift {
+        tick(
+            ctx,
+            a,
+            vec![
+                Input::PointerMoved(start),
+                Input::PointerButton {
+                    pos: start,
+                    button: PointerButton::Primary,
+                    pressed: true,
+                    modifiers: mods,
+                },
+            ],
+        );
+        tick(ctx, a, vec![Input::PointerMoved(end)]);
+        tick(
+            ctx,
+            a,
+            vec![
+                Input::ModifiersChanged(Modifiers::NONE),
+                Input::PointerButton {
+                    pos: end,
+                    button: PointerButton::Primary,
+                    pressed: false,
+                    modifiers: Modifiers::NONE,
+                },
+            ],
+        );
+        tick(ctx, a, vec![]);
+    } else {
+        gesture(ctx, a, start, end);
+    }
     assert!(a.search.is_some(), "未打开搜索 {}", a.status);
     tick(ctx, a, vec![Input::Text(query.into())]);
 }
@@ -4446,6 +4480,12 @@ fn relink_picker_moves_existing_connections() -> Result<()> {
     let (start, end) = (point(&a, 628., 155.), point(&a, 425., 116.));
     picker_drop(&ctx, &mut a, start, end, "Pair right");
     find_shortcut(&ctx, &mut a, Key::Escape, Modifiers::NONE);
+    // 原版移动输入到空白处后取消搜索会断开旧线，撤销必须精确恢复原图。
+    assert!(a.doc["nodes"][4]["inputs"][0]["link"].is_null());
+    assert_eq!(list(&a.doc["links"]).len(), 4);
+    verify_links(a.g())?;
+    assert_eq!(a.undo.len(), 1);
+    a.history(false);
     assert_eq!(a.doc, original);
     picker_drop(&ctx, &mut a, start, end, "Pair right");
     find_shortcut(&ctx, &mut a, Key::Enter, Modifiers::NONE);

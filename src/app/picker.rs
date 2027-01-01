@@ -6,6 +6,7 @@ use std::sync::Arc;
 mod blueprints;
 mod facets;
 mod panel;
+mod release;
 mod search;
 pub(super) mod shelf;
 #[cfg(test)]
@@ -76,6 +77,7 @@ struct Entry {
 pub(super) struct Picker {
     at: Pos2,
     source: Option<Source>,
+    release: Option<release::Release>,
     query: String,
     entries: Option<Vec<Entry>>,
     matches: Vec<usize>,
@@ -93,6 +95,9 @@ impl Picker {
         // 异步收到新 object_info 后保留已输入的文本，丢弃旧端口序号。
         self.entries = None;
         self.preview = None;
+        if let Some(release) = &mut self.release {
+            release.invalidate();
+        }
     }
     /// 延迟到达时只更新下一次查询的权重，不移动眼前的行和键盘选区。
     pub(super) fn weights_arrived(&mut self, weights: &backend::SearchWeights) {
@@ -238,6 +243,11 @@ impl Picker {
             }
             _ => None,
         };
+        if let Some(release) = &self.release
+            && let Some((start, _)) = connection
+        {
+            release.validate(app.g(), start)?;
+        }
         app.insert_entry(e, pos, connection)
     }
 
@@ -375,6 +385,7 @@ impl App {
         self.search = Some(Picker {
             at,
             source,
+            release: None,
             entries: None,
             matches: vec![],
             row: 0,
@@ -399,7 +410,19 @@ impl App {
         pos: Pos2,
         connection: Option<(LinkStart, usize)>,
     ) -> Result<()> {
-        if let Some(bp) = &e.blueprint {
+        self.place_entry(e, pos, connection, true)
+    }
+
+    /// 搜索会选中新节点，松线菜单则保留选区。蓝图展开也走同一条接线路径，
+    /// 避免从分类面板添加蓝图时遗漏换线规则，或产生多余的子图历史。
+    fn place_entry(
+        &mut self,
+        e: &Entry,
+        pos: Pos2,
+        connection: Option<(LinkStart, usize)>,
+        select_new: bool,
+    ) -> Result<()> {
+        let (mut g, idx, expanded) = if let Some(bp) = &e.blueprint {
             let (doc, idx) = crate::clipboard::place_blueprint(
                 &self.doc,
                 self.sub,
@@ -407,8 +430,24 @@ impl App {
                 pos.into(),
                 &self.catalog,
             )?;
-            let g = graph(&doc, self.sub).clone();
-            self.finish_insertion(g, idx, connection, Some(doc), true)?;
+            (graph(&doc, self.sub).clone(), idx, Some(doc))
+        } else {
+            let mut g = self.g().clone();
+            let idx = insert(&mut g, e.create(&self.catalog, pos))?;
+            (g, idx, None)
+        };
+        // 从菜单替换已接输入会重新分配边号。先在副本拆线，接线失败时原图不变。
+        let connection = match connection {
+            Some((LinkStart::MoveInput(old), slot)) if !select_new => {
+                let from = LinkStart::MoveInput(old).fixed(&g)?[0];
+                let id = input_link(&g, old).clone();
+                disconnect(&mut g, &id);
+                Some((LinkStart::Output(from), slot))
+            }
+            other => other,
+        };
+        self.finish_insertion(g, idx, connection, expanded, select_new)?;
+        if let Some(bp) = &e.blueprint {
             self.status = format!("已放置蓝图 · {}", e.name);
             if bp.warning {
                 self.status
@@ -418,10 +457,8 @@ impl App {
                 self.status
                     .push_str(&format!(" · 保留旧代理控件（{reason}）"));
             }
-            Ok(())
-        } else {
-            self.insert_from_search(e.create(&self.catalog, pos), connection)
         }
+        Ok(())
     }
 
     pub(super) fn insert_from_search(
@@ -492,6 +529,14 @@ impl App {
         let Some(mut picker) = self.search.take() else {
             return;
         };
+        if picker.release.as_ref().is_some_and(|r| r.menu) {
+            match picker.menu(self, ctx) {
+                Ok(true) => self.search = Some(picker),
+                Ok(false) => ctx.request_repaint(),
+                Err(e) => self.status = e.to_string(),
+            }
+            return;
+        }
         let mut cancel = false;
         let mut park = None;
         let (nudge, enter) = picker.navigation(ctx);
@@ -554,9 +599,16 @@ impl App {
             picker.content(ui, nudge, enter, &self.catalog)
         });
         if cancel || dialog.should_close() {
+            if let Err(e) = picker.cancel_release(self) {
+                self.status = e.to_string();
+            }
             ctx.request_repaint();
         } else if let Some(start) = park {
-            if let Err(e) = self.action(Action::Park(start, picker.at)) {
+            let valid = picker
+                .release
+                .as_ref()
+                .map_or(Ok(()), |r| r.validate(self.g(), start));
+            if let Err(e) = valid.and_then(|()| self.action(Action::Park(start, picker.at))) {
                 self.status = e.to_string();
             }
             ctx.request_repaint();

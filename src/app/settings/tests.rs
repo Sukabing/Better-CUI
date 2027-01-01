@@ -38,6 +38,11 @@ fn display_settings_roundtrip_and_runtime_overrides() -> Result<()> {
     let original = a.doc.clone();
     let values = Values {
         controls: Default::default(),
+        release: release::Options {
+            plain: release::Behavior::None,
+            shift: release::Behavior::Search,
+            count: 100,
+        },
         mode: 0,
         zoom: 1.35,
         quick: false,
@@ -136,6 +141,11 @@ fn bad_or_concurrently_changed_settings_cannot_be_overwritten() -> Result<()> {
         r#"{"Comfy.Canvas.NavigationMode":"unknown"}"#,
         r#"{"Comfy.Canvas.LeftMouseClickBehavior":"drag"}"#,
         r#"{"Comfy.Canvas.MouseWheelScroll":true}"#,
+        r#"{"Comfy.LinkRelease.Action":"other"}"#,
+        r#"{"Comfy.LinkRelease.ActionShift":false}"#,
+        r#"{"Comfy.NodeSuggestions.number":0}"#,
+        r#"{"Comfy.NodeSuggestions.number":101}"#,
+        r#"{"Comfy.NodeSuggestions.number":2.5}"#,
         "[",
     ] {
         let (ctx, mut a) = setup();
@@ -348,5 +358,77 @@ fn navigation_conflicting_saved_fields_are_custom() -> Result<()> {
             }
         );
     }
+    Ok(())
+}
+
+/// 将默认值保存为显式设置会干扰旧配置的迁移。只改 Shift 时，普通松线
+/// 不应写入文件；在另一个窗口改普通松线时也必须保留已有的 Shift 值。
+#[test]
+fn link_release_actions_are_independent_and_searchable() -> Result<()> {
+    use release::{Behavior, Options};
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("settings.json");
+    let mut saved = json!({"Comfy.NodeSuggestions.number":1,"other":42});
+    fs::write(&path, serde_json::to_vec(&saved)?)?;
+    let mut expected = Options {
+        plain: Behavior::Search,
+        shift: Behavior::Menu,
+        count: 1,
+    };
+    for (query, selected, changed, key, value) in [
+        (
+            "Comfy.LinkRelease.ActionShift",
+            "上下文菜单",
+            "无操作",
+            "Comfy.LinkRelease.ActionShift",
+            "no action",
+        ),
+        (
+            "释放连线",
+            "搜索框",
+            "上下文菜单",
+            "Comfy.LinkRelease.Action",
+            "context menu",
+        ),
+    ] {
+        let (ctx, mut app) = setup();
+        let original = app.doc.clone();
+        assert_eq!(
+            Options::read(&ctx),
+            Options {
+                count: 5,
+                ..Options::default()
+            }
+        );
+        app.load_preferences(&ctx, &path);
+        assert_eq!(Options::read(&ctx), expected);
+        app.shortcut_panel.begin_settings(&ctx);
+        click_setting(&ctx, &mut app, "搜索设置...");
+        tick(&ctx, &mut app, vec![Event::Text(query.to_owned())]);
+        click_setting(&ctx, &mut app, selected);
+        click_setting(&ctx, &mut app, changed);
+        if key.ends_with("Shift") {
+            expected.shift = Behavior::None;
+        } else {
+            expected.plain = Behavior::Menu;
+        }
+        assert_eq!(Options::read(&ctx), expected);
+        app.save_preferences(&ctx);
+        saved[key] = json!(value);
+        assert_eq!(serde_json::from_slice::<Value>(&fs::read(&path)?)?, saved);
+        assert_eq!(app.doc, original);
+        assert!(app.undo.is_empty());
+    }
+    let (ctx, mut app) = setup();
+    app.load_preferences(&ctx, &path);
+    assert_eq!(Options::read(&ctx), expected);
+    app.shortcut_panel.begin_settings(&ctx);
+    click_setting(&ctx, &mut app, "搜索设置...");
+    tick(
+        &ctx,
+        &mut app,
+        vec![Event::Text("Comfy.NodeSuggestions.number".to_owned())],
+    );
+    text_control(&ctx, &mut app, "节点建议数量", 0.);
     Ok(())
 }

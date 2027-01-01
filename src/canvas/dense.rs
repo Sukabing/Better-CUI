@@ -229,6 +229,8 @@ fn prepare(
         || canvas.zoom * 3. > 1.
         || !(1.0..=2.5).contains(&dpi)
         || canvas.wires.is_some()
+        // 弹窗未关闭时旧线的一部分也可能暂时隐藏，不能复用包含整条边的图层。
+        || canvas.pending_link.is_some()
         || matches!(canvas.drag, Some(Drag::Wire(..)))
         || !p.is_visible()
     {

@@ -1,6 +1,5 @@
-//! 对应原版 Comfy.SlotDefaults 的首选项判断。注册表按对端类型分组，
-//! 每个非空分组首项为 Reroute。只在中键点中时查询当前目录，避免刷新
-//! object_info 后沿用上一个服务的建议，也不在每帧为节点搜索建索引。
+//! Comfy.SlotDefaults 按对端类型注册节点。中键选首项，松线菜单取前 N 项。
+//! 仅在实际点击或松线时读取当前目录，避免缓存上个服务的建议或逐帧重建索引。
 use crate::graph::{list, text};
 use serde_json::Value as V;
 
@@ -8,33 +7,81 @@ const MATCH: &str = "COMFY_MATCHTYPE_V3";
 
 /// 注册时拆开逗号声明，查找时却按当前槽的完整类型键匹配。通配符同样
 /// 需要自己的分组，不代表可以随便找一个有声明的类型代替。
-pub(super) fn supported(catalog: &V, slot: &V, out: bool) -> bool {
+fn slot_key(slot: &V) -> Option<&str> {
     let kind = match &slot["type"] {
         V::Array(items) if items.len() == 1 => text(&items[0]),
         v if v == -1 || v == "-1" => "_event_",
         v => text(v),
     };
-    if kind.is_empty() || kind.contains(',') {
-        return false;
-    }
-    catalog.as_object().is_some_and(|nodes| {
-        nodes.values().any(|node| {
-            if out {
-                // 点输出时要有节点能消费该类型。搜索器也展示可选输入，
-                // 中键菜单只注册必填输入，不能共用搜索器的宽松过滤条件。
-                inputs(&node["input"], kind, None, true)
+    (!kind.is_empty() && !kind.contains(',')).then_some(kind)
+}
+
+fn matches(node: &V, kind: &str, out: bool) -> bool {
+    if out {
+        // 点输出时要有节点能消费该类型。搜索器也展示可选输入，
+        // 松线菜单只注册必填输入，不能共用搜索器的宽松过滤条件。
+        inputs(&node["input"], kind, None, true)
+    } else {
+        list(&node["output"]).iter().enumerate().any(|(i, ty)| {
+            if ty == MATCH {
+                let id = text(&node["output_matchtypes"][i]);
+                !id.is_empty() && inputs(&node["input"], kind, Some(id), true)
             } else {
-                list(&node["output"]).iter().enumerate().any(|(i, ty)| {
-                    if ty == MATCH {
-                        let id = text(&node["output_matchtypes"][i]);
-                        !id.is_empty() && inputs(&node["input"], kind, Some(id), true)
-                    } else {
-                        declared(ty, kind)
-                    }
-                })
+                declared(ty, kind)
             }
         })
-    })
+    }
+}
+
+/// 中键只需判断表中是否存在该类型，避免为首项分配和排序整个目录。
+pub(super) fn supported(catalog: &V, slot: &V, out: bool) -> bool {
+    let Some(kind) = slot_key(slot) else {
+        return false;
+    };
+    catalog
+        .as_object()
+        .is_some_and(|nodes| nodes.values().any(|n| matches(n, kind, out)))
+}
+
+/// 返回类名而非显示名。原版按 Object.keys 的注册顺序取候选，和搜索热度无关。
+/// Reroute 仅在至少有一个匹配项时出现，并占用用户设置的一个名额。
+pub(super) fn suggestions(catalog: &V, slot: &V, out: bool, count: usize) -> Vec<String> {
+    let mut result = Vec::new();
+    let (Some(nodes), Some(kind)) = (catalog.as_object(), slot_key(slot)) else {
+        return result;
+    };
+    if count == 0 {
+        return result;
+    }
+    // serde_json 的 preserve_order 保留接口顺序。纯整数键是例外，浏览器把它们
+    // 按数组下标升序放在开头。"03" 和 2^32-1 仍是普通字符串，维持插入顺序。
+    let mut ordered: Vec<_> = nodes.iter().collect();
+    ordered.sort_by_key(|(id, _)| {
+        id.parse::<u32>()
+            .ok()
+            .filter(|v| v.to_string() == **id)
+            .unwrap_or(u32::MAX)
+    });
+    for (key, node) in ordered {
+        if !matches(node, kind, out) {
+            continue;
+        }
+        if result.is_empty() {
+            result.push(crate::graph::legacy::CLASS.to_owned());
+        }
+        // 部分离线目录只用键保存类名。插件别名或多端口匹配都只能占一个位置。
+        let name = node["name"]
+            .as_str()
+            .filter(|s| !s.is_empty())
+            .unwrap_or(key);
+        if result.len() < count && !result.iter().any(|id| id == name) {
+            result.push(name.to_owned());
+        }
+        if result.len() == count {
+            break;
+        }
+    }
+    result
 }
 
 /// 旧版组合框可能把模型文件名列表直接写在类型位置。不要把文件名当成端口类型。
@@ -190,5 +237,102 @@ mod tests {
                 matches!(kind, "C" | "D" | "E")
             );
         }
+    }
+
+    #[test]
+    fn suggestion_order_and_limit_match_registration() {
+        let both = |name: &str| {
+            json!({
+                "name":name, "display_name":"相同标题",
+                "input":{"required":{"a":["IMAGE"],"b":["IMAGE, MASK"]}},
+                "output":["IMAGE","IMAGE"]
+            })
+        };
+        let catalog = json!({
+            "Z":both("Z"),"duplicate":both("Z"),
+            "03":both("03"),"8":both("8"),"2":both("2"),
+            "A":both("A"),"Reroute":both("Reroute"),
+            "alias":both("A"),"offline":{"input":{"required":{"i":["IMAGE"]}},"output":["IMAGE"]}
+        });
+        let slot = json!({"type":"IMAGE"});
+        let order = ["Reroute", "2", "8", "Z", "03", "A", "offline"];
+        for out in [true, false] {
+            for cap in [0, 1, 5, 100] {
+                assert_eq!(
+                    suggestions(&catalog, &slot, out, cap),
+                    order[..cap.min(order.len())]
+                );
+            }
+            for key in ["NOT_AVAILABLE", "IMAGE,MASK", "image"] {
+                assert!(suggestions(&catalog, &json!({"type":key}), out, 5).is_empty());
+            }
+        }
+    }
+
+    #[test]
+    fn real_menu_heads_keep_class_names_in_both_directions() {
+        let catalog = json!({
+            "VAEEncode":{"input":{"required":{"pixels":["IMAGE"]}}},
+            "VAEEncodeForInpaint":{"input":{"required":{"pixels":["IMAGE"],"mask":["MASK"]}}},
+            "SaveImage":{"input":{"required":{"images":["IMAGE"]}}},
+            "SkipOptional":{"input":{"optional":{"image":["IMAGE"]}}},
+            "PreviewImage":{"input":{"required":{"images":["IMAGE"]}}},
+            "ImageScale":{"input":{"required":{"image":["IMAGE"]}}},
+            "GetImageSize":{"output":["INT","INT"]},
+            "GetLatentSize":{"output":["INT"]},
+            "TrainLoraNode":{"output":["LORA","INT"]},
+            "GetAudioLatentSize":{"output":["INT"]}
+        });
+        assert_eq!(
+            suggestions(&catalog, &json!({"type":"IMAGE"}), true, 5),
+            [
+                "Reroute",
+                "VAEEncode",
+                "VAEEncodeForInpaint",
+                "SaveImage",
+                "PreviewImage"
+            ]
+        );
+        assert_eq!(
+            suggestions(&catalog, &json!({"type":"INT"}), false, 5),
+            [
+                "Reroute",
+                "GetImageSize",
+                "GetLatentSize",
+                "TrainLoraNode",
+                "GetAudioLatentSize"
+            ]
+        );
+    }
+
+    /// 真实运行时表由隔离浏览器导出。直接比对每组完整类名序列，
+    /// 不能只按长度、前五项或集合判定，否则同类节点换序不会暴露。
+    #[test]
+    #[ignore = "由 scripts/compat/slot_defaults_reference.py 提供原版注册表和目录"]
+    fn browser_catalog_suggestions() -> anyhow::Result<()> {
+        let path = std::env::var_os("BETTER_CUI_SLOT_DEFAULTS")
+            .ok_or_else(|| anyhow::anyhow!("缺少原版注册表"))?;
+        let data: V = serde_json::from_reader(std::io::BufReader::new(std::fs::File::open(path)?))?;
+        let catalog = &data["catalog"];
+        assert!(catalog.as_object().is_some_and(|map| !map.is_empty()));
+        for cap in [1usize, 5, 100] {
+            let tables = &data["tables"][cap.to_string()];
+            for (side, out) in [("out", true), ("in", false)] {
+                let sets = tables[side].as_object().expect("缺少建议表");
+                assert!(!sets.is_empty());
+                for (kind, expected) in sets {
+                    let slot = json!({"type":kind});
+                    let names = suggestions(catalog, &slot, out, cap);
+                    assert!(!names.is_empty());
+                    assert_eq!(json!(names), *expected, "{side} {kind} cap={cap}");
+                    assert!(supported(catalog, &slot, out));
+                }
+                println!(
+                    "slot_defaults count={cap} side={side} groups={}",
+                    sets.len()
+                );
+            }
+        }
+        Ok(())
     }
 }
