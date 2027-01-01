@@ -730,3 +730,164 @@ fn seek_wakes_window_when_frame_is_ready() -> Result<()> {
     assert!(!p.waiting && p.decoder.is_none() && p.audio.is_none());
     Ok(())
 }
+
+/// 倒拖时上一帧可能仍在解码。用实际色块辨别结果，避免只检查位置文字就放行。
+#[test]
+fn scrub_pointer_decodes_vfr_without_playing_or_reopening_same_frame() -> Result<()> {
+    for clip in ["reorder", "plain", "lag"] {
+        let mut p = Player::new(load(clip)?, 640);
+        p.playing = false;
+        let mouse = scrub::Pointer::new(&mut p);
+        mouse.send(&mut p, 0.75, Some(true));
+        assert!(p.scrub.is_some());
+        mouse.send(&mut p, 0.3, None);
+        assert!(p.decoder.is_some());
+        for fraction in [0.3, 0.88, 0.12] {
+            mouse.send(&mut p, fraction, None);
+            let pos = p.position();
+            assert!((pos / p.info.seconds - f64::from(fraction)).abs() < 0.025);
+            let want = p.frame_index().unwrap();
+            let until = Instant::now() + Duration::from_secs(4);
+            while p.frame.as_deref().map(number) != Some(want) {
+                assert!(
+                    Instant::now() < until,
+                    "拖动 {clip} 位置 {pos} 未取得第 {want} 帧"
+                );
+                mouse.send(&mut p, fraction, None);
+                thread::sleep(Duration::from_millis(2));
+            }
+            let shown = p.frame.clone().unwrap();
+            thread::sleep(Duration::from_millis(85));
+            mouse.send(&mut p, fraction, None);
+            assert!(Arc::ptr_eq(&shown, p.frame.as_ref().unwrap()) && p.decoder.is_none());
+            assert!(p.clock.is_none() && p.audio.is_none() && p.scrub.is_some());
+            assert_eq!(p.position(), pos);
+        }
+        mouse.send(&mut p, 0.9, None);
+        mouse.send(&mut p, 0.9, Some(false));
+        assert!(p.scrub.is_none() && p.waiting && !p.playing && p.decoder.is_none());
+        let want = p.frame_index().unwrap();
+        assert_eq!(fetch(&mut p, &mouse.ctx), want);
+        assert_eq!(p.frames, 1);
+    }
+    Ok(())
+}
+
+/// 原版桌面查看器与画布的 loop 默认值不同，按住片尾和松手恢复的行为相同。
+#[test]
+fn scrub_to_end_matches_browser_pause_and_resume() -> Result<()> {
+    let clip = load("reorder")?;
+    for playing in [false, true] {
+        for looping in [false, true] {
+            let mut p = Player::new(clip.clone(), 640);
+            p.playing = playing;
+            p.looping = looping;
+            let mouse = scrub::Pointer::new(&mut p);
+            mouse.send(&mut p, 0.35, Some(true));
+            let until = Instant::now() + Duration::from_secs(4);
+            loop {
+                mouse.send(&mut p, 1., None);
+                if p.frame.as_deref().map(number) == Some(20) {
+                    break;
+                }
+                assert!(Instant::now() < until, "按住片尾未看到最后一帧");
+                thread::sleep(Duration::from_millis(2));
+            }
+            assert_eq!(p.position(), p.info.seconds);
+            assert!(p.scrub.is_some() && p.clock.is_none());
+            mouse.send(&mut p, 1., Some(false));
+            assert!(p.scrub.is_none() && p.playing == playing && p.looping == looping);
+            assert_eq!(p.position(), if playing { 0. } else { p.info.seconds });
+            assert_eq!(fetch(&mut p, &mouse.ctx), if playing { 0 } else { 20 });
+            if !playing {
+                assert!(p.clock.is_none() && p.decoder.is_none());
+                p.toggle();
+                assert_eq!(p.position(), 0.);
+            }
+        }
+    }
+    Ok(())
+}
+
+/// 用十毫秒的末帧验证分界来自帧表。仅替换播放器看到的轨道信息，
+/// 测试不打开声卡，也不需要外部容器生成器。
+#[test]
+fn scrub_last_picture_preserves_audio_until_media_end() -> Result<()> {
+    let mut p = Player::new(load("reorder")?, 640);
+    let ctx = Context::default();
+    let commit = |p: &mut Player, at| {
+        p.scrub_to(at, &ctx);
+        p.finish_scrub(at);
+        p.position()
+    };
+    for looping in [false, true] {
+        p.looping = looping;
+        p.info.tracks = Tracks::default();
+        p.info.seconds = 2.49;
+        assert_eq!(commit(&mut p, 2.479), 2.479);
+        assert_eq!(commit(&mut p, 2.48), 0.);
+        assert_eq!(commit(&mut p, 2.485), 0.);
+        p.toggle();
+        assert_eq!(commit(&mut p, 2.485), 2.485);
+        p.toggle();
+        p.info.tracks = Tracks::SINGLE;
+        assert_eq!(commit(&mut p, 2.485), 2.485);
+        assert_eq!(commit(&mut p, 2.49), 0.);
+        p.info.tracks.end = 3.5;
+        p.info.seconds = p.info.preview_seconds();
+        assert_eq!(commit(&mut p, 2.49), 2.49);
+        assert_eq!(commit(&mut p, 3.499), 3.499);
+        assert_eq!(commit(&mut p, 3.5), 0.);
+    }
+    Ok(())
+}
+
+/// 与原版进度条对照使用同一视频码流。三个版本只增减无声 AAC，
+/// 通过容器探测判断有无尾音，既不替换元数据也不打开声卡。
+#[test]
+#[ignore = "需要 scrub_reference.py 创建的隔离素材"]
+fn scrub_reference_containers() -> Result<()> {
+    let root = PathBuf::from(std::env::var_os("BETTER_CUI_SCRUB_FIXTURES").unwrap());
+    let ctx = Context::default();
+    for (file, duration, audio) in [
+        ("silent.mp4", 3., false),
+        ("equal.mp4", 3., true),
+        ("long.mp4", 4., true),
+    ] {
+        let (_, clip) = local(&root.join(file))?;
+        let mut p = Player::new(Arc::new(clip), 640);
+        assert!(p.info.codec == Codec::OpenH264 && p.source.frame_starts.len() == 36);
+        assert_eq!(p.info.has_audio(), audio);
+        assert!((p.info.seconds - duration).abs() < 1e-6);
+        for looping in [false, true] {
+            for playing in [false, true] {
+                p.looping = looping;
+                p.playing = playing;
+                for at in [34.5 / 12., 35.5 / 12., duration - 0.005, duration] {
+                    p.scrub_to(at, &ctx);
+                    let before = p.frame.clone();
+                    let until = Instant::now() + Duration::from_secs(5);
+                    while p
+                        .frame
+                        .as_ref()
+                        .is_none_or(|f| before.as_ref().is_some_and(|b| Arc::ptr_eq(f, b)))
+                    {
+                        p.update(&ctx);
+                        assert!(Instant::now() < until, "拖动解码超时 {file} {at}");
+                        thread::sleep(Duration::from_millis(2));
+                    }
+                    assert!(p.audio.is_none() && p.clock.is_none());
+                    p.finish_scrub(at);
+                    let reset = playing && (at == duration || !audio && at > 35. / 12.);
+                    assert_eq!(
+                        p.position(),
+                        if reset { 0. } else { at },
+                        "{file} {at} {playing} {looping}"
+                    );
+                }
+            }
+        }
+    }
+    println!("scrub_containers=3 positions=48 audio_device=off");
+    Ok(())
+}

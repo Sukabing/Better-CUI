@@ -47,6 +47,29 @@ cargo test --locked --release dynamic::talk::tests::
 
 本机 ComfyUI 0.45.0、前端 1.58.5 和 Edge 159.0.4402.78 实测，端口数依次为 15、18、15、18，控件始终为 6 个，预先接到宽度的整数连线未丢失。旧版在导入双人模式时报「#1 找不到输入 mode.audio_encoder_output_2」。修复后，单人模式 13 节点 13 条连线、双人模式 13 节点 16 条连线，均通过 Rust 导入、导出和原版重开。分别断开三个专属端口中的任意一个时，预检均指出对应缺项。三口全空或只接一个遮罩时均通过预检。
 
+## 给 UltraTex 增加多视角参考图
+
+在 `UltraTexConditioning` 节点里，正面参考图始终接到 `reference`，可选的正面遮罩接到 `reference_mask`。使用 ComfyUI 0.45.0 的节点目录，将 `extra_views` 从 `off` 改为 `on`，就能分别为其他视角接入不同图片。
+
+| 视角 | 端口名 |
+| --- | --- |
+| 右 | `extra_views.right` |
+| 后 | `extra_views.back` |
+| 左 | `extra_views.left` |
+| 顶 | `extra_views.top` |
+| 底 | `extra_views.bottom` |
+
+五个输入都可以留空。按上游 `nodes_ultratex.py` 的视角顺序，四视图只用到正面和右、后、左三个侧向参考，六视图还会读取顶、底两张。切回 `off` 前请先断开额外参考图的普通连线，并移除对应的悬空线。固定输入的连线无需断开。
+
+[离线对照脚本](../scripts/compat/ultratex.py)直接读取本地 ComfyUI 核心类的节点声明，用 Playwright 在 Edge 中加载已安装的原版 1.58.5 前端。页面请求全部在测试进程中拦截。输入与输出使用两个合成节点，把五张图分别接到不同来源槽，检查原版切换模式时新增的端口及实际执行图。指定 `--exe` 后，脚本将节点目录按键名排序，让 Rust 导入、导出，再由原版重开，核对视角与图源的对应关系。无需启动后端，不加载模型或提交推理。
+
+```powershell
+cargo test --locked --release dynamic::ultratex::
+& .\target\test-venv\Scripts\python.exe -B -s -X utf8 scripts/compat/ultratex.py --exe .\target\release\Better-CUI.exe
+```
+
+本机 Edge 159.0.4402.78 在原版 LiteGraph 中依次切换关闭、开启、关闭、开启，输入数依次为 7、12、7、12，控件始终只有一个。旧版导入原版生成的工作流时报告「#2 找不到输入 extra_views.right」。修复后，3 个节点、12 条连线的执行图经 Rust 还原、导出和原版重开，五个参考视角与其余参数均一致。
+
 ## 复测
 
 在项目根目录执行。浏览器对照需要 Playwright、本机 Edge 和项目的 18189 隔离服务。下列命令中的 `--execute-gradient` 仅向隔离服务提交内置缩放示例三次，比较修改前、Rust 修改后和原版修改后的 RGB 数据。去掉此参数即可只比较编辑、导出和重开。带采样器的用例只构造执行图。

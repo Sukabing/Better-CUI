@@ -436,8 +436,9 @@ impl Video {
             p.video_position(),
             p.edge,
             Delivery {
-                playing: p.playing,
-                looping: p.looping && (p.muted || !p.info.has_audio()),
+                // 拖动只允许单帧请求，原先的播放状态在松手后继续使用。
+                playing: p.playing && p.scrub.is_none(),
+                looping: p.looping && p.scrub.is_none() && (p.muted || !p.info.has_audio()),
                 first: Some(ctx.clone()),
             },
         )
@@ -483,11 +484,9 @@ impl Video {
         if matches!(info.codec, Codec::Animation | Codec::OpenH264) {
             // 预读循环把 next == loop_end 视为已交付末帧。拖到尾音末端时
             // 首次轮询仍须取一帧，两个解码器也必须从同一个有效的显示时间开始。
-            let seconds = if info.codec == Codec::OpenH264 {
-                starts.last().map_or(seconds, |last| seconds.min(*last))
-            } else {
-                seconds
-            };
+            // GIF/WebP 的最后一帧同样是右开区间。指针按在进度条最右端时
+            // 仍需交付这帧，不能在 duration 处得到空迭代器。
+            let seconds = starts.last().map_or(seconds, |last| seconds.min(*last));
             let size = avc::scaled(info, edge);
             let webp = path
                 .extension()

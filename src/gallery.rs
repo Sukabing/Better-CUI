@@ -86,6 +86,7 @@ mod batch_grid;
 pub(crate) mod history;
 mod image_copy;
 mod lightbox;
+mod zoom_pane;
 pub use batch_grid::GridHit;
 
 pub struct Frame {
@@ -166,6 +167,7 @@ pub struct Gallery {
     copy_image: Option<Arc<Original>>,
     // 遮罩与图片共享拖拽区域，记住按下点以免从图内拖至背景时误关。
     mask_pressed: bool,
+    image_pointer: zoom_pane::ImagePointer,
     detail: Option<Arc<egui::ColorImage>>,
     pub blit: Option<crate::blit::Blit>,
     pub(crate) notice: String,
@@ -510,6 +512,7 @@ impl Gallery {
         }
     }
     fn select(&mut self, id: String, index: usize) {
+        self.image_pointer = Default::default();
         self.mask_pressed = false;
         self.copy_image = None;
         self.popup_video = None;
@@ -618,6 +621,7 @@ impl Gallery {
         }
     }
     pub fn close(&mut self) {
+        self.image_pointer = Default::default();
         self.mask_pressed = false;
         self.copy_image = None;
         self.blit = None;
@@ -1064,20 +1068,28 @@ impl Gallery {
         if self.actual_size {
             self.zoom = original.x / (ppp * fitted.x);
         }
-        let scroll = ui.input(|i| i.smooth_scroll_delta().y);
-        if !reading && res.hovered() && scroll != 0. {
-            self.actual_size = false;
-            let old = self.zoom;
-            // 小图的原生尺寸可能低于常规缩放下限。第一下滚轮也应当连续缩放。
-            self.zoom = (old * (scroll * 0.003).exp()).clamp(old.min(0.2), old.max(24.));
-            let at = res.hover_pos().unwrap_or(area.center()) - area.center();
-            self.pan = at - (at - self.pan) * (self.zoom / old);
-        }
-        if res.double_clicked() {
+        let panned = if static_image {
+            self.image_gestures(ui, sides.viewport)
+        } else {
+            // 播放器、采样中间帧和任务占位仍使用原有的平滑滚动与拖动阈值。
+            self.image_pointer = Default::default();
+            let scroll = ui.input(|i| i.smooth_scroll_delta().y);
+            if !reading && res.hovered() && scroll != 0. {
+                self.actual_size = false;
+                let old = self.zoom;
+                self.zoom = (old * (scroll * 0.003).exp()).clamp(old.min(0.2), old.max(24.));
+                let at = res.hover_pos().unwrap_or(area.center()) - area.center();
+                self.pan = at - (at - self.pan) * (self.zoom / old);
+            }
+            false
+        };
+        if res.double_clicked() && !panned {
             self.reset_view();
             ctx.request_repaint();
         }
-        self.pan += res.drag_delta();
+        if !static_image {
+            self.pan += res.drag_delta();
+        }
         let batch = &self.nodes[&self.current];
         let thumb = &batch[self.index].thumb;
         let img = self.detail.as_ref().unwrap_or(&batch[self.index].pixels);
@@ -1095,7 +1107,8 @@ impl Gallery {
             origin.y = (origin.y * ppp).round() / ppp;
         }
         let target = Rect::from_min_size(origin, size);
-        if static_image && sides.close_on_mask(ui, &res, target, &mut self.mask_pressed) {
+        if static_image && sides.close_on_mask(ui, &res, target, &mut self.mask_pressed) && !panned
+        {
             self.close();
             ctx.request_repaint();
             return None;
@@ -1211,6 +1224,8 @@ impl Gallery {
                 ui.weak("空格播放或暂停    点击波形定位    滚轮缩放    左右键切换文件");
             } else if self.player.is_some() {
                 ui.weak("空格播放或暂停    拖动进度条定位    滚轮缩放    左右键切换文件");
+            } else if static_image {
+                ui.weak("1 实际像素    滚轮缩放    左键或中键拖动平移    双击复位    ← → 切图");
             } else {
                 ui.weak("1 实际像素    滚轮缩放    拖动平移    双击复位    左右键切图");
             }

@@ -251,6 +251,7 @@ def exercise(root, exe, play, device_test=None, *, uhd=False):
             raise RuntimeError("4K 软件解码器、预览尺寸或全片交付不符")
         if ("1 passed" not in proc.stdout or "device_mux track=1 gain=0 silent=true" not in proc.stdout
                 or "frames=1500 skipped=0 flashes=14/14" not in proc.stdout
+                or "mux_scrub positions=28 flashes=14" not in proc.stdout
                 or "tail=match released=true" not in proc.stdout
                 or not re.search(r"samples=[1-9]\d* peak_local_bytes=0 peak_nonlocal_bytes=0", proc.stdout)):
             raise RuntimeError("长片设备回调、帧数、片尾或显存验收不完整")
@@ -263,7 +264,7 @@ if __name__ == "__main__":
                         help="4K 运动片，120 帧 GOP。与 --device-test 同用时要求全片 MF CPU 软解")
     parser.add_argument("--play", action="store_true", help="需要 Windows metrics 版，静音播放全片")
     parser.add_argument("--device-test", type=Path, metavar="METRICS_TEST_EXE",
-                        help="用 Windows metrics 测试程序额外连接默认声卡，以零增益播放整片")
+                        help="用 Windows metrics 测试程序连接默认声卡，零增益播放整片后倒序定位 28 帧")
     args = parser.parse_args()
     if os.environ.get("BETTER_CUI_INTERNAL_ONLY") == "1":
         parser.error("本地混流需要 FFmpeg")

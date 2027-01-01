@@ -73,8 +73,9 @@ struct Request {
     track: usize,
     speed: Speed,
     state: Arc<State>,
-    // 仅界面持有发送端。释放 Sink 时自动断开，唤醒当前设备线程。
-    release: Receiver<()>,
+    // 仅界面持有发送端。拖动开始时发送保留设备的绝对截止时刻，
+    // 释放 Sink 时自动断开，唤醒当前设备线程。
+    release: Receiver<std::time::Instant>,
 }
 
 #[derive(Default)]
@@ -100,9 +101,12 @@ struct State {
     audit: Option<Arc<device_clock::Audit>>,
 }
 
+#[cfg(windows)]
+const SCRUB_HOLD: Duration = Duration::from_secs(2);
+
 pub struct Sink {
     state: Arc<State>,
-    _release: Sender<()>,
+    _release: Sender<std::time::Instant>,
 }
 
 impl Drop for Sink {
@@ -181,6 +185,13 @@ fn same_endpoint(left: &cpal::Device, right: &cpal::Device) -> bool {
     match (left.as_inner(), right.as_inner()) {
         (Wasapi(old), Wasapi(new)) => old == new,
     }
+}
+
+#[cfg(windows)]
+enum OutputEnd {
+    Released,
+    Changed,
+    Expired,
 }
 
 impl Request {
@@ -284,10 +295,42 @@ impl Request {
     /// 等到界面释放请求或默认输出改变。只在持有活动流时查询，暂停、静音和
     /// 切轨通过通道立即唤醒此线程。COM 查询不占用绘制线程或实时音频回调。
     #[cfg(windows)]
-    fn wait_for_output(&self, active: &Output) -> bool {
-        while let Err(mpsc::RecvTimeoutError::Timeout) =
-            self.release.recv_timeout(Duration::from_millis(250))
-        {
+    fn wait_for_output(&self, active: &Output) -> OutputEnd {
+        let mut hold: Option<std::time::Instant> = None;
+        loop {
+            let period = Duration::from_millis(250);
+            let wait = hold.map_or(period, |until| {
+                until
+                    .saturating_duration_since(std::time::Instant::now())
+                    .min(period)
+            });
+            if wait.is_zero() {
+                // 即使窗口不再绘制也释放流。绝不能让超时与松手竞争时再等一轮换源。
+                return OutputEnd::Expired;
+            }
+            match self.release.recv_timeout(wait) {
+                Ok(until) => {
+                    // 内置解码也可能回退到 FFmpeg，按实际管道判定。
+                    if active._pipe.is_some() {
+                        return OutputEnd::Expired;
+                    }
+                    hold.get_or_insert(until);
+                    continue;
+                }
+                Err(mpsc::RecvTimeoutError::Disconnected) => {
+                    return if hold.is_some_and(|until| std::time::Instant::now() >= until) {
+                        OutputEnd::Expired
+                    } else {
+                        OutputEnd::Released
+                    };
+                }
+                Err(mpsc::RecvTimeoutError::Timeout) => {
+                    // 到期时直接关流，省掉可能较慢的 COM 端点枚举。
+                    if hold.is_some_and(|until| std::time::Instant::now() >= until) {
+                        return OutputEnd::Expired;
+                    }
+                }
+            }
             active.slot.collect();
             let interrupted = active.driver.driver_error.load(Ordering::Acquire);
             let changed = self
@@ -296,16 +339,15 @@ impl Request {
             #[cfg(all(test, feature = "metrics"))]
             let changed = changed || self.state.audit.as_ref().is_some_and(|a| a.inject_switch());
             if changed {
-                return true;
+                return OutputEnd::Changed;
             }
             // 短暂查不到默认设备时不打断仍在工作的流。设备的确报错且无新端点
             // 可接手时沿用静音与手动重试，避免对同一故障设备反复重开。
             if interrupted {
                 self.state.failed.store(true, Ordering::Release);
-                return false;
+                return OutputEnd::Expired;
             }
         }
-        false
     }
 }
 
@@ -344,6 +386,13 @@ impl Sink {
             state,
             _release: tx,
         })
+    }
+
+    #[cfg(windows)]
+    pub(super) fn hold_silent(&self) {
+        // 旧音轨永久取消。复用只交换音源，绝不能在松手时重启旧队列。
+        self.state.cancelled.store(true, Ordering::Release);
+        let _ = self._release.send(std::time::Instant::now() + SCRUB_HOLD);
     }
 
     #[cfg(windows)]
@@ -501,6 +550,10 @@ impl Feed {
         let (frames, finished) = playback.render(buf, rx, channels, state);
         if state.cancelled.load(Ordering::Acquire) {
             buf.fill(T::EQUILIBRIUM);
+            #[cfg(all(test, windows, feature = "metrics"))]
+            if let Some(audit) = &state.audit {
+                audit.cancelled_write(buf);
+            }
             // 即使第一次回调时原请求已取消，WASAPI 仍会提交整块静音。
             // 记录物理缓冲占位，但不能把旧音轨的消费归到下一次请求。
             #[cfg(windows)]
@@ -1021,8 +1074,7 @@ fn controls_preroll_is_early_but_cannot_consume_media() -> Result<()> {
     player.set_muted(false);
     // 下一次无指针输入的 draw 会结束拖动并提交当前位置。
     // 先在拖动未结束时验证预热入口，随后让控件自身执行定位。
-    player.scrubbing = true;
-    player.at = 0.5;
+    player.scrub_to(0.5, &ctx);
     player.prepare_audio();
     assert!(rx.try_recv().is_err());
     draw(&mut player);

@@ -183,6 +183,19 @@ mod tests {
         }
         let (_, source) = crate::media::read("test.gif", std::fs::File::open(file.path())?)?;
         let mut player = crate::media::Player::new(std::sync::Arc::new(source), 640);
+        // Pointer 仍按在进度条右端，未触发松手时的 seek 钳位。
+        let ctx = egui::Context::default();
+        player.scrub_to(player.info.seconds, &ctx);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+        while player.frame.is_none() {
+            player.update(&ctx);
+            assert!(std::time::Instant::now() < deadline, "未显示拖动末帧");
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        let shown = player.frame.as_ref().unwrap();
+        assert_eq!(shown[(0, 0)].a(), 0);
+        assert_eq!(shown[(1, 0)].b(), 255);
+        assert!(player.clock.is_none() && player.playing);
         player.seek(0.32);
         player.step_frame(true);
         assert!((player.position() - 0.46).abs() < 1e-8);

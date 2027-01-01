@@ -8,6 +8,7 @@ use anyhow::{Context as _, Result, ensure};
 use serde_json::{Value as V, json};
 pub const TYPE: &str = "COMFY_DYNAMICCOMBO_V3";
 pub(crate) mod talk;
+mod ultratex;
 pub fn enabled(meta: &V) -> bool {
     prompt::fields(meta).any(|(_, s)| s[0] == TYPE)
 }
@@ -234,6 +235,11 @@ pub fn rebuild(node: &mut V, meta: &V, old: &[String]) -> Result<Vec<Option<usiz
     let list_mode = loop_start && out.iter().any(|f| f.name == "mode" && f.value == "List");
     let resize = node["type"] == "ResizeImageMaskNode" && resize_schema(meta);
     let talk = node["type"] == talk::CLASS && talk::schema(meta);
+    let ultra = node["type"] == ultratex::CLASS && ultratex::schema(meta);
+    let extra = ultra
+        && out
+            .iter()
+            .any(|f| f.name == "extra_views" && f.value == "on");
     let duet = talk
         && out
             .iter()
@@ -251,6 +257,7 @@ pub fn rebuild(node: &mut V, meta: &V, old: &[String]) -> Result<Vec<Option<usiz
         let unused = (old.iter().any(|k| k == name) && !out.iter().any(|f| f.name == name))
             || (loop_start && name == "mode.list" && !list_mode)
             || (resize && name == "resize_type.match" && !reference)
+            || (ultra && !extra && ultratex::index(name).is_some())
             || (talk && !duet && talk::port(name));
         ensure!(
             p["link"].is_null() || !unused,
@@ -279,6 +286,9 @@ pub fn rebuild(node: &mut V, meta: &V, old: &[String]) -> Result<Vec<Option<usiz
     }
     if duet {
         talk::arrange_ports(&mut inputs, &mut mapping);
+    }
+    if extra {
+        ultratex::arrange_ports(&mut inputs, &mut mapping);
     }
     node["inputs"] = V::Array(inputs);
     Ok(mapping)

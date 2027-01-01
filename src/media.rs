@@ -9,6 +9,7 @@ mod avc;
 pub(crate) use avc::scan_avc;
 mod decode;
 pub(crate) use decode::mux;
+mod scrub;
 mod stretch;
 use stretch::Speed;
 mod timeline;
@@ -324,7 +325,7 @@ pub struct Player {
     origin: f64,
     clock: Option<Instant>,
     waiting: bool,
-    scrubbing: bool,
+    scrub: Option<scrub::Preview>,
     edge: usize,
     pub error: String,
     frames: usize,
@@ -374,7 +375,7 @@ impl Player {
             origin: 0.,
             clock: None,
             waiting: true,
-            scrubbing: false,
+            scrub: None,
             edge,
             error: String::new(),
             frames: 0,
@@ -519,7 +520,13 @@ impl Player {
     /// 没有逐帧时间表的兼容管道按固定帧率输出。只将视频请求限制到末帧，
     /// 声音和播放器位置仍使用实际时间，防止拖进尾音后 FFmpeg 读到空画面。
     fn video_position(&self) -> f64 {
-        if self.source.frame_starts.is_empty() && self.has_audio_tail() {
+        if self.at >= self.info.seconds && self.info.video {
+            // 滑轨可以停在 duration，解码器仍须从末帧的有效区间读取。
+            self.source.frame_starts.last().copied().unwrap_or_else(|| {
+                (self.source.media.unwrap().seconds.min(self.info.seconds) - 1. / self.info.fps)
+                    .max(0.)
+            })
+        } else if self.source.frame_starts.is_empty() && self.has_audio_tail() {
             self.at
                 .min((self.source.media.unwrap().seconds - 1. / self.info.fps).max(0.))
         } else {
@@ -528,7 +535,7 @@ impl Player {
     }
 
     pub fn seek(&mut self, t: f64) {
-        self.scrubbing = false;
+        self.scrub = None;
         self.decoder = None;
         self.replace_audio();
         let last = if self.has_audio_tail() {
@@ -559,7 +566,7 @@ impl Player {
             return None;
         }
         let count = if !self.waiting
-            && !self.scrubbing
+            && self.scrub.is_none()
             && let Some(video) = &self.decoder
         {
             let end = video.displayed_end();
@@ -615,6 +622,7 @@ impl Player {
         #[cfg(windows)]
         if self.playing
             && !self.muted
+            && self.scrub.is_none()
             && let Some(sink) = &self.audio
         {
             sink.replacing();
@@ -668,7 +676,7 @@ impl Player {
     /// 仅在播放时钟创建前打开设备，避免较短音轨结束后又从头播放。
     fn prepare_audio(&mut self) {
         if self.playing
-            && !self.scrubbing
+            && self.scrub.is_none()
             && self.clock.is_none()
             && self.audio.is_none()
             && !self.muted
@@ -688,7 +696,11 @@ impl Player {
         }
     }
     fn advance(&mut self, ctx: &Context) -> Result<()> {
-        if self.scrubbing || (!self.playing && !self.waiting) {
+        if self.scrub.is_some() {
+            self.preview_scrub(ctx);
+            return Ok(());
+        }
+        if !self.playing && !self.waiting {
             return Ok(());
         }
         #[cfg(windows)]
@@ -884,14 +896,12 @@ impl Player {
                     .show_value(false)
                     .smart_aim(false),
             );
-            // 连续拖动只更新位置指示，松开后再重启解码器，避免每个鼠标事件启动进程。
+            // 拖动期间只预览单帧。失去捕获也要按最终位置提交一次，避免永久静音。
             if bar.dragged() {
-                self.decoder = None;
-                self.scrubbing = true;
-                self.at = value;
-                self.clock = None;
-                self.audio = None;
-            } else if bar.changed() || bar.drag_stopped() || self.scrubbing {
+                self.scrub_to(value, ui.ctx());
+            } else if bar.drag_stopped() || self.scrub.is_some() {
+                self.finish_scrub(value);
+            } else if bar.changed() {
                 self.seek(value);
             }
             if !compact {

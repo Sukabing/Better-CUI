@@ -28,6 +28,7 @@ pub(super) struct Audit {
     change_default: AtomicBool,
     alternate_output: AtomicBool,
     calls: AtomicU64,
+    silent_holds: AtomicU64,
     nonzero: AtomicBool,
     pub(super) failed: AtomicBool,
     lead_us: AtomicU64,
@@ -103,6 +104,15 @@ impl Audit {
             thread::sleep(Duration::from_millis(2));
         }
         self.verify()
+    }
+
+    /// 取消后的静音不属于任何一条音轨，独立记录，避免改变末帧消费序号。
+    pub(super) fn cancelled_write<T: SizedSample>(&self, buf: &mut [T]) {
+        if buf.iter().any(|&v| v != T::EQUILIBRIUM) {
+            self.nonzero.store(true, Ordering::Release);
+        }
+        buf.fill(T::EQUILIBRIUM);
+        self.silent_holds.fetch_add(1, Ordering::Release);
     }
 
     /// 在 CPAL 回调中不分配内存、不加锁、不打印。即使软件增益出现回归也必须静音交付。
@@ -580,6 +590,50 @@ fn silent_device_mux() -> Result<()> {
     );
     ensure!(skipped == 0 && p.frames == FRAMES, "连续播放发生跳帧");
     ensure!(flashes == FLASH.len(), "有闪烁标记未交付");
+
+    // 同一成片倒序跳至白闪及它前一帧。检查真正交付的像素，避免误用帧号标签，
+    // 也不能让保留的片尾图或尚未完成的旧定位请求冒充新预览。
+    let mut probe = Meter::new()?;
+    let mut delays = vec![];
+    for &mark in FLASH.iter().rev() {
+        for index in [mark - 1, mark] {
+            let last = p.frame.clone().context("缺少上一张画面")?;
+            let at = if index == FRAMES - 1 {
+                SECONDS
+            } else {
+                (index as f64 + 0.1) / 24.
+            };
+            let begin = Instant::now();
+            p.scrub_to(at, &ctx);
+            while p.frame.as_ref().is_some_and(|f| Arc::ptr_eq(f, &last)) {
+                ensure!(
+                    begin.elapsed() < Duration::from_secs(6),
+                    "第 {index} 帧拖动预览超时"
+                );
+                p.update(&ctx);
+                probe.sample()?;
+                thread::sleep(Duration::from_millis(2));
+            }
+            let frame = p.frame.as_ref().context("预览为空")?;
+            ensure!(frame.resolution() == preview && p.frame_index() == Some(index));
+            ensure!(
+                (frame[(preview[0] / 2, preview[1] / 2)].r() > 128) == (index == mark),
+                "拖动帧 {index} 错位"
+            );
+            ensure!(!uhd || p.backend == "in_process_mf_cpu");
+            ensure!(p.audio.is_none() && p.clock.is_none() && p.frames == FRAMES && !p.playing);
+            delays.push(begin.elapsed().as_secs_f64() * 1000.);
+        }
+    }
+    delays.sort_by(f64::total_cmp);
+    probe.report()?;
+    println!(
+        "mux_scrub positions={} flashes={} median_ms={:.2} max_ms={:.2} clock=idle",
+        delays.len(),
+        FLASH.len(),
+        (delays[13] + delays[14]) / 2.,
+        delays[27]
+    );
     Ok(())
 }
 
@@ -817,5 +871,111 @@ fn silent_handoff() -> Result<()> {
         );
     }
     ensure!(audit.reused.load(Ordering::Relaxed) >= 19);
+    Ok(())
+}
+
+/// 在实际 slider 上发送按下、移动和松手。全程真实零增益 WASAPI 输出，
+/// 旧轨不再计时，复用时仅新轨允许在首张定位画面交付后推进。
+#[test]
+#[ignore = "需要双轨样片、Windows 默认设备和显式授权"]
+fn silent_scrub() -> Result<()> {
+    ensure!(
+        std::env::var("BETTER_CUI_DEVICE_CLOCK").as_deref() == Ok("1") && media::internal_only()
+    );
+    let path = PathBuf::from(std::env::var_os("BETTER_CUI_DEVICE_DUAL").context("缺少测试片")?);
+    ensure!(path.ends_with("second-default.mp4"));
+    let (_, source) = media::local(&path)?;
+    ensure!(
+        source.frame_starts.len() == 48
+            && source
+                .media
+                .is_some_and(|i| i.tracks.count == 2 && i.seconds == 2.)
+    );
+    let (audit, _reset) = observe();
+    let mut meter = Meter::new()?;
+    let mut p = Player::new(Arc::new(source), 640);
+    p.set_volume(0);
+    p.looping = false;
+    let mouse = media::scrub::Pointer::new(&mut p);
+    p.set_muted(false);
+    let resume = |player: &mut Player| -> Result<f64> {
+        let start = Instant::now();
+        let origin = player.position();
+        while player.position() <= origin {
+            ensure!(start.elapsed() < Duration::from_secs(8), "松手后音频未推进");
+            player.update(&mouse.ctx);
+            audit.verify()?;
+            ensure!(
+                player.playing && !player.muted && player.volume == 0 && player.error.is_empty(),
+                "{}",
+                player.error
+            );
+            if player.waiting {
+                ensure!(player.audio.as_ref().unwrap().elapsed().0 == 0.);
+            }
+            thread::sleep(Duration::from_millis(1));
+        }
+        ensure!(!player.waiting && player.audio.as_ref().unwrap().elapsed().0 > 0.);
+        Ok(start.elapsed().as_secs_f64() * 1000.)
+    };
+    resume(&mut p)?;
+    let mut timings = vec![];
+    for target in [0.7, 0.25, 0.55] {
+        let old = p.audio.as_ref().unwrap().state.clone();
+        let silent = audit.silent_holds.load(Ordering::Acquire);
+        let reused = audit.reused.load(Ordering::Acquire);
+        mouse.send(&mut p, 0.4, Some(true));
+        ensure!(p.scrub.is_some() && old.cancelled.load(Ordering::Acquire));
+        mouse.send(&mut p, target, None);
+        let frozen = p.position();
+        let started = Instant::now();
+        let mut paused_clock = None;
+        while started.elapsed() < Duration::from_millis(260) {
+            mouse.send(&mut p, target, None);
+            ensure!(p.clock.is_none() && p.position() == frozen);
+            if audit.silent_holds.load(Ordering::Acquire) > silent {
+                let clock = old.clock.load(Ordering::Acquire);
+                ensure!(*paused_clock.get_or_insert(clock) == clock);
+            }
+            meter.sample()?;
+            thread::sleep(Duration::from_millis(5));
+        }
+        ensure!(paused_clock.is_some() && audit.opened.load(Ordering::Acquire) == 1);
+        let release = Instant::now();
+        mouse.send(&mut p, target, Some(false));
+        let next = &p.audio.as_ref().context("松手未启动声音")?.state;
+        ensure!(
+            p.scrub.is_none()
+                && !Arc::ptr_eq(&old, next)
+                && !next.started.load(Ordering::Acquire)
+                && next.clock.load(Ordering::Acquire) == 0
+        );
+        resume(&mut p)?;
+        timings.push(release.elapsed().as_secs_f64() * 1000.);
+        ensure!(audit.reused.load(Ordering::Acquire) == reused + 1);
+        ensure!(old.clock.load(Ordering::Acquire) == paused_clock.unwrap());
+    }
+    // 按住并停止重绘。设备必须自行退出，不能靠下次指针或重绘事件释放。
+    let begin = Instant::now();
+    mouse.send(&mut p, 0.3, Some(true));
+    ensure!(p.scrub.is_some());
+    audit.released()?;
+    let elapsed = begin.elapsed();
+    ensure!(elapsed >= SCRUB_HOLD && elapsed < SCRUB_HOLD + Duration::from_secs(2));
+    mouse.send(&mut p, 0.3, Some(false));
+    let reopen = resume(&mut p)?;
+    ensure!(audit.opened.load(Ordering::Acquire) == 2);
+    mouse.send(&mut p, 0.4, Some(true));
+    p.toggle();
+    audit.released()?;
+    ensure!(p.audio.is_none() && !p.playing);
+    meter.report()?;
+    timings.sort_by(f64::total_cmp);
+    println!(
+        "scrub_drag reused=3 holds={} median_ms={:.2} timeout_ms={} reopen_ms={reopen:.2} pause=ok",
+        audit.silent_holds.load(Ordering::Acquire),
+        timings[1],
+        elapsed.as_millis()
+    );
     Ok(())
 }

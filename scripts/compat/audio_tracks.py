@@ -45,7 +45,7 @@ def main():
     parser.add_argument("--second-output", action="store_true",
                         help="在 --device-clock 中改用第二个真实播放端点，两个端点均只发送静音")
     parser.add_argument("--startup", action="store_true",
-                        help="配合 --device-clock 分解五次首帧启动并交替比较重开设备和复用流")
+                        help="配合 --device-clock 检查首帧启动、流复用、拖动静音和超时释放")
     args = parser.parse_args()
     if args.startup and not args.device_clock:
         parser.error("--startup 需要 --device-clock")
@@ -101,6 +101,11 @@ def main():
                         != ["track", "speed", "seek"]
                         or "handoff_burst speed_changes=3 extra_opens=0" not in pairs):
                     raise RuntimeError("设备复用对照或连续变速验收不完整")
+                scrub = device_test("silent_scrub")
+                if (not re.search(r"scrub_drag reused=3 holds=[1-9]\d* median_ms=\S+ timeout_ms=\d+ "
+                                  r"reopen_ms=\S+ pause=ok", scrub)
+                        or not re.search(r"samples=[1-9]\d* peak_local_bytes=0 peak_nonlocal_bytes=0", scrub)):
+                    raise RuntimeError("拖动定位、超时释放或回调静音验收不完整")
 
 
 if __name__ == "__main__":

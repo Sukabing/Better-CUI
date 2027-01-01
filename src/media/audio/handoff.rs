@@ -52,10 +52,14 @@ impl Output {
     /// 不同端点或格式、驱动故障一律退回先释放再重开，不让两个流同时输出。
     pub fn follow(self, mut request: Request, incoming: &Receiver<Request>) -> Option<Request> {
         loop {
-            if request.wait_for_output(&self) {
-                drop(self);
-                request.state.reroute.store(true, Ordering::Release);
-                return None;
+            match request.wait_for_output(&self) {
+                OutputEnd::Changed => {
+                    drop(self);
+                    request.state.reroute.store(true, Ordering::Release);
+                    return None;
+                }
+                OutputEnd::Expired => return None,
+                OutputEnd::Released => {}
             }
             if !request.state.replace.load(Ordering::Acquire)
                 || request.state.failed.load(Ordering::Acquire)
