@@ -1,5 +1,6 @@
 """真实 CPU 后端回归测试。默认只读两份公开合成示例，仅提交已核对全图的文本副本。
 
+--test-exe 可追加 Rust 窗口快捷键、取消和单次提交验收。
 本地测试环境需要已准备好的 better_cui_fixture 和 better_board_fixture。
 临时后端只加载三种相关类，不装 LoRA、图库路由或浏览器脚本，不访问外部图库。
 """
@@ -51,6 +52,19 @@ def stage(folder, module):
         parts.append(ast.get_source_segment(source, node))
     pairs = ", ".join(f"{key!r}: {cls}" for key, (_, cls) in classes.items())
     parts.append("NODE_CLASS_MAPPINGS = {" + pairs + "}")
+    # 后端在校验节点前分发 on_prompt。每次只记一个字节，既能发现校验失败而
+    # 未进入历史的重复提交，又不在磁盘上保存请求中的文本和工作流。
+    parts.append("""
+from pathlib import Path
+from server import PromptServer
+
+def count_submission(payload):
+    with (Path(__file__).resolve().parents[2] / "submitted.bin").open("ab") as stream:
+        stream.write(b"+")
+    return payload
+
+PromptServer.instance.add_on_prompt_handler(count_submission)
+""")
     (plugin / "__init__.py").write_text("\n\n".join(parts), "utf8")
 
 
@@ -236,11 +250,44 @@ def verify(exe, catalog):
     print("recovery_live executed=3 blocked=3 external_gallery=0")
 
 
+def verify_ui(test_exe, catalog):
+    """用同一隔离后端验证窗口。只计新增的任务，避免前三个 CLI 任务污染结果。"""
+    before = request("/history")
+    counter = catalog.parent / "submitted.bin"
+    assert counter.stat().st_size == len(before)
+    module = json.loads(catalog.read_bytes())[SWITCH]["python_module"]
+    assert request("/object_info")[SWITCH]["python_module"] == module
+    case = "app::recovery_live::cancel_then_run_copy"
+    proc = subprocess.run(
+        [test_exe, "--ignored", "--exact", case, "--nocapture", "--test-threads=1"],
+        env={**os.environ, "BETTER_CUI_RECOVERY_MODULE": module},
+        cwd=catalog.parent, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=120,
+    )
+    # 旧测试程序遇到未知过滤词仍会返回成功，必须检查完整断言之后的标记。
+    print(proc.stdout.decode("utf8", errors="replace"), flush=True)
+    proc.check_returncode()
+    assert b"recovery_ui canceled=1 submitted=1 source_unchanged=1 text=exact" in proc.stdout
+    after = request("/history")
+    assert counter.stat().st_size == len(before) + 1
+    assert before.keys() < after.keys()
+    ticket, = after.keys() - before.keys()
+    item = after[ticket]
+    # 原件第二项应与本轮 CLI 创建的 2 号选择完全一致，含两个文本框、开关和预览接线。
+    expected = json.loads((catalog.parent / "switch-2.api.json").read_bytes())
+    graph = item["prompt"][2]
+    assert graph.keys() == expected.keys()
+    for key, node in expected.items():
+        assert graph[key]["class_type"] == node["class_type"]
+        assert graph[key]["inputs"] == node["inputs"]
+    assert item["outputs"]["4"]["text"] == [expected["2"]["inputs"]["value"]]
+
+
 if __name__ == "__main__":
     if not __debug__:
         raise RuntimeError("本脚本依赖断言，不能用 -O 运行")
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--exe", type=Path, default=ROOT / "target/release/Better-CUI.exe")
+    parser.add_argument("--test-exe", type=Path, help="追加真实窗口快捷键和副本提交测试，传入 Rust 测试程序")
     parser.add_argument("--empty-switch", type=Path, help="额外核对两个输入均为空字符串的本地文本开关副本")
     parser.add_argument("--no-wmi", action="store_true", help="仅在测试后端进程内禁用 WMI 查询")
     args = parser.parse_args()
@@ -250,3 +297,5 @@ if __name__ == "__main__":
             verify(exe, catalog)
             if args.empty_switch:
                 verify_empty(exe, catalog, args.empty_switch.resolve(strict=True))
+            if args.test_exe:
+                verify_ui(args.test_exe.resolve(strict=True), catalog)

@@ -27,6 +27,8 @@ pub enum Event {
     OfferPreviews(u64, u64, Option<usize>, Option<String>),
     /// 首次运行刚读到固定版图库声明，尚未向 /prompt 提交。只允许 UI 提供选择。
     OfferGallery(u64, u64),
+    /// 只携带本地编译通过的候选方案。接收者仍须检查原标签和提交快照。
+    OfferRecovery(u64, u64, Box<crate::app::recovery::CopyPlan>),
     Replacements(V),
     // 同一子图可以有多条实例路径，文档和标签页归属必须一起校验。
     Triggers(u64, Option<usize>, Option<String>, V, V, bool),

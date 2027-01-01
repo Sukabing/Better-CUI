@@ -297,6 +297,12 @@ impl App {
             prep.indices.len(),
             &prep.batch.targets,
         )?;
+        // 不能把多图库、选定输出或批次请求变成一次完整执行。只提供核对入口，
+        // 不会在用户取消抽取、搜索失败或站点无响应时自动使用旧文本。
+        dialog.picker.prompt_copy = prep.indices.len() == 1
+            && prep.batch.remaining == 0
+            && prep.batch.targets.is_empty()
+            && recovery::has_saved_prompt(&self.doc, idx, &self.catalog);
         dialog.run = Some(prep);
         self.status = "等待核对临时图库候选，尚未提交".into();
         self.board_dialog = Some(dialog);
@@ -342,6 +348,13 @@ impl App {
             Outcome::Cancel => {
                 if d.run.is_some() {
                     self.status = "已取消图库抽取，未提交".into();
+                }
+            }
+            Outcome::ReviewPrompt => {
+                if let Some(prep) = d.run
+                    && d.picker.prompt_copy
+                {
+                    self.review_copy(prep.batch.front);
                 }
             }
             Outcome::RunPage => match self.stage_board_page(&d) {

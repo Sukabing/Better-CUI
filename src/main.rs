@@ -154,7 +154,19 @@ fn main() -> Result<()> {
         app.offer_recovery();
         let mut cpu = native::Cpu::new();
         if let Some(action) = action {
-            ensure!(action == "--render", "仅支持 --render 或 --write-copy");
+            if action == "--probe" {
+                ensure!(
+                    args.next().as_deref() == Some("--hidden") && args.next().is_none(),
+                    "兼容副本测量仅支持 --probe --hidden"
+                );
+                // 复用正式窗口的绘制和采样路径。没有有效方案时不能把报错页算为验收。
+                app.check_recovery_preview()?;
+                return native::stress_probe(cpu, app, true);
+            }
+            ensure!(
+                action == "--render",
+                "仅支持 --render、--write-copy 或 --probe --hidden"
+            );
             let out = PathBuf::from(args.next().context("请指定新的 PNG 路径")?);
             ensure!(
                 !out.exists()

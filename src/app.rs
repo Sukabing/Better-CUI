@@ -69,6 +69,8 @@ mod primitive_tests;
 #[cfg(test)]
 mod proxy_tests;
 pub(crate) mod recovery;
+#[cfg(test)]
+mod recovery_live;
 mod relink_probe;
 pub(crate) mod reuse;
 mod reuse_probe;
@@ -1014,6 +1016,7 @@ impl App {
                     self.status = e.to_string();
                 }
             }
+            Event::OfferRecovery(seq, tab, plan) => self.receive_recovery(seq, tab, *plan),
             Event::OfferPreviews(seq, tab, scope, prefix) => {
                 if self.tabs.id() == tab
                     && self.serial == seq
@@ -1366,6 +1369,15 @@ impl App {
     /// 临时图库候选只应用于即将编译的副本。工作流元数据随同一副本进入历史，
     /// 原件只在排队成功且未发生并发修改时推进种子。
     fn submit_batch(&mut self, batch: jobs::Batch, first: bool) {
+        self.submit_checked(batch, first, None);
+    }
+
+    fn submit_checked(
+        &mut self,
+        batch: jobs::Batch,
+        first: bool,
+        approval: Option<recovery::Approval>,
+    ) {
         // 后端按收到 clear 的时刻清空全部历史。避免本窗口新提交的短任务
         // 在请求到达之前完成，导致刚生成的记录也被移除。
         if self.jobs.history_clearing() {
@@ -1398,6 +1410,9 @@ impl App {
         let count = batch.remaining + 1;
         let front = batch.front;
         let targets = batch.targets.clone();
+        // 临时候选、局部执行和批次各有自己的确认方式，不能替换成一次整图运行。
+        let recoverable =
+            count == 1 && batch.pages.is_empty() && targets.is_empty() && approval.is_none();
         self.submitting = Some(batch);
         self.status = format!("正在提交 · 还剩 {count} 项");
         let (base, tx) = (self.base.clone(), self.tx.clone());
@@ -1422,22 +1437,36 @@ impl App {
                     Some(p) => p?,
                     None => {
                         let catalog = backend::catalog(&base)?;
-                        let p = compile(&doc, &catalog, &targets);
+                        let p = compile(&doc, &catalog, &targets).and_then(|api| {
+                            if let Some(approved) = &approval {
+                                approved.verify(&doc, &api, &catalog)?;
+                            }
+                            Ok(api)
+                        });
                         // 首次直接按运行时，固定版声明可能刚刚到达。只在编译
                         // 失败、未发出 POST 的分支提供恢复入口，绝不自动重试。
-                        let offer = p.is_err()
+                        let offer = approval.is_none()
+                            && p.is_err()
                             && scope.is_none()
                             && list(&doc["nodes"]).iter().any(|n| {
                                 crate::board::mismatch(n, &catalog[crate::board::CLASS])
                                     && !crate::board::draw::requested(n)
                             });
+                        // 在工作线程上尝试恢复，避免大图阻塞画布。图库继续优先使用
+                        // 原有的临时选图器，未识别的无输出草稿仍可手动选择预览端口。
+                        let candidate = if p.is_err() && recoverable && !offer && scope.is_none() {
+                            recovery::prepare(&doc, &catalog).ok()
+                        } else {
+                            None
+                        };
                         let _ = tx.send(Event::Catalog(catalog));
                         if offer {
                             let _ = tx.send(Event::OfferGallery(seq, tab));
-                        }
-                        // 诊断只读取目录和编译本地副本。错误仍走正常的终止路径，
-                        // 释放本次批次锁，不会提交空图或自动执行新建的预览。
-                        if p.as_ref().is_err_and(|e| e.is::<prompt::NoOutput>()) {
+                        } else if let Some(plan) = candidate {
+                            let _ = tx.send(Event::OfferRecovery(seq, tab, Box::new(plan)));
+                        } else if approval.is_none()
+                            && p.as_ref().is_err_and(|e| e.is::<prompt::NoOutput>())
+                        {
                             let _ = tx.send(Event::OfferPreviews(seq, tab, scope, prefix));
                         }
                         p?

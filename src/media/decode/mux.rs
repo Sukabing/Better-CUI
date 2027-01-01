@@ -243,11 +243,11 @@ pub(crate) fn write_with_cancel(
         );
         cmd.args(["-bsf:a:1", &duration]);
     }
-    if valid.is_some() || retained.is_some() {
-        // MP4 的默认毫秒时间轴会再引入最多数十个采样点的舍入误差。
-        cmd.args(["-movie_timescale", "1000000"]);
-    }
-    cmd.args(["-f", "mp4"]).arg(&tmp);
+    // 新音轨总是 AAC。即便输入是 WAV，MP4 编辑列表的默认毫秒时基也会
+    // 舍入有效尾端（24 fps 的 37 帧在 48 kHz 下会少 32 点）。统一使用微秒
+    // 时基，让导出片段再次作为剪辑素材时不会因容器舍入而积累接缝误差。
+    cmd.args(["-movie_timescale", "1000000", "-f", "mp4"])
+        .arg(&tmp);
     mode.capture(cmd, "ffmpeg", 1024)
         .context("合成失败，请核对原始码流是否能封装为 MP4")?;
     let (written, video_secs) = timing(&inspect(&tmp, "V:0", mode)?)?;

@@ -61,6 +61,8 @@ pub struct Picker {
     saved: Option<Result<Settings>>,
     loaded: bool,
     pub(crate) page_draw: bool,
+    /// 仅单次整图且有唯一的历史文本时显示。按钮本身不能触发查询或提交。
+    pub(crate) prompt_copy: bool,
     hints: super::suggest::Hints,
     query: Query,
     active: Option<Query>,
@@ -82,6 +84,7 @@ pub enum Outcome {
     SaveQuery,
     DrawPage,
     RunPage,
+    ReviewPrompt,
     Apply(bool),
     UseSaved,
 }
@@ -97,6 +100,7 @@ impl Picker {
             saved: (slot == super::conversion::SELECTION).then(|| Settings::read(node)),
             loaded: false,
             page_draw: false,
+            prompt_copy: false,
             base: base.to_owned(),
             original_filter: filter.clone(),
             hints: Default::default(),
@@ -780,6 +784,10 @@ impl Picker {
                     let action=if plan.number==plan.total {"确认抽取并运行"}else{"确认本页，继续下一节点"};
                     if ui.add_enabled(picks.is_some(),egui::Button::new(action).fill(C::from_rgb(40,90,178))).clicked(){
                         result=Outcome::RunPage;
+                    }
+                    if self.prompt_copy && ui.button("核对上次文字…")
+                        .on_hover_text("放弃本次抽取，查看使用上次显示文字的固定副本").clicked(){
+                        result=Outcome::ReviewPrompt;
                     }
                     if ui.button("取消运行").clicked(){result=Outcome::Cancel;}
                     ui.weak(note);

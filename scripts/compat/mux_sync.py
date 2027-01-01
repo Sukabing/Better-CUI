@@ -100,8 +100,39 @@ def short_aac(root, exe):
     print("mux_aac frames=39 rate=32000 samples=52000,52000 fit=both packets=match", flush=True)
 
 
+def short_wav(root, exe):
+    """PCM 源没有 AAC 尾包信息。核对编辑列表后的有效时长，避免只看解码样本总数。"""
+    for fps, frames, rate in [(Fraction(24), 37, 48000), (Fraction(30000, 1001), 47, 48000)]:
+        source = root / f"silent-{frames}.mp4"
+        run("ffmpeg", "-nostdin", "-v", "error", "-n", "-f", "lavfi", "-i",
+            f"color=black:s=64x64:r={fps}", "-frames:v", str(frames), "-c:v", "libx264",
+            "-threads", "1", source)
+        target = round(frames * rate / fps)
+        digest = packets(source, "0:v:0")
+        # 等长输入走直接编码，另两种输入分别要求补静音和裁尾。
+        for delta in (0, -rate, rate):
+            wav = root / f"pcm-{frames}-{delta}.wav"
+            dest = wav.with_suffix(".mp4")
+            with wave.open(str(wav), "wb") as sound:
+                sound.setparams((1, 2, rate, 0, "NONE", ""))
+                sound.writeframes(bytes(2 * (target + delta)))
+            run(exe, "--mux", source, wav, dest, *(["--fit-audio"] if delta else []))
+            data = json.loads(run("ffprobe", "-v", "error", "-select_streams", "a",
+                                  "-show_entries", "stream=sample_rate,time_base,start_pts,duration_ts",
+                                  "-of", "json", dest))
+            track, = data["streams"]
+            samples = Fraction(track["time_base"]) * track["duration_ts"] * rate
+            if track["start_pts"] != 0 or int(track["sample_rate"]) != rate or samples != target:
+                raise RuntimeError(f"{frames} 帧输入差 {delta} 点，成片有效采样为 {samples}，应为 {target}")
+            if packets(dest, "0:v:0") != digest:
+                raise RuntimeError("WAV 混流改变了原始视频包")
+        print(f"mux_wav frames={frames} fps={fps} rate={rate} samples={target} "
+              "exact=ok pad=ok trim=ok packets=match", flush=True)
+
+
 def exercise(root, exe, play, device_test=None, *, uhd=False):
     short_aac(root, exe)
+    short_wav(root, exe)
     source, result = root / "source.mp4", root / "result.mp4"
     first, original = root / "new.wav", root / "ref.wav"
     pulses(first, FLASH)

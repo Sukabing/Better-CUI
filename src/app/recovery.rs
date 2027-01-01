@@ -1,12 +1,19 @@
 //! 在隔离副本上尝试已知、可解释的恢复方案。严格编译仍走原有入口，
-//! 不替用户选择模型、执行工作流、伪造节点声明或改动已打开的原件。
+//! 只有用户核对方案后明确选择运行，才允许从新标签提交一次。原标签不参与种子推进。
 use super::timeline_recovery::{self, Choice};
 use super::*;
 use crate::{board, h3, loop_video, multiline, saved_widgets};
 
 const CATEGORY: &str = "Better-CUI/compat";
 
+#[derive(PartialEq)]
 pub(crate) struct CopyPlan {
+    api: V,
+    // 相同 class_type 和参数也可能来自不同插件。只绑定实际执行的类，
+    // 避免模型列表或无关节点的刷新导致误报。
+    modules: BTreeMap<String, String>,
+    outputs: Vec<String>,
+    blocked: Option<String>,
     pub(crate) doc: V,
     changes: Vec<String>,
     prompt: Option<String>,
@@ -16,6 +23,26 @@ pub(super) struct Dialog {
     tab: u64,
     source: V,
     plan: Result<CopyPlan>,
+    front: bool,
+}
+
+/// 预览和排队之间后端可能重启或切换插件。重新用原图推导方案，同时核对新
+/// 标签实际编译的执行图，避免用过时的确认提交一份有不同副作用的任务。
+pub(super) struct Approval {
+    source: V,
+    plan: CopyPlan,
+}
+
+impl Approval {
+    pub(super) fn verify(&self, doc: &V, api: &V, catalog: &V) -> Result<()> {
+        ensure!(
+            doc == &self.plan.doc
+                && api == &self.plan.api
+                && prepare(&self.source, catalog)? == self.plan,
+            "副本或后端节点声明发生变化，请核对后重新运行"
+        );
+        Ok(())
+    }
 }
 
 /// 旧图库没有候选图片。仅当唯一的 ShowText 直接接在 prompts 上，且图像
@@ -60,6 +87,12 @@ fn saved_prompt(doc: &V, gallery: &V) -> Result<String> {
         saved = Some(body.to_owned());
     }
     saved.context("没有直接相连的上次显示文本，请使用图库选择器")
+}
+
+/// 图库弹窗只预判文字是否可用。实际方案仍须在点击核对后通过整图编译。
+pub(super) fn has_saved_prompt(doc: &V, idx: usize, catalog: &V) -> bool {
+    board::conversion::plan(doc, idx, &catalog[board::CLASS]).is_ok_and(|plan| plan.saved == 0)
+        && saved_prompt(doc, &doc["nodes"][idx]).is_ok()
 }
 
 /// 不按节点编号猜接线。只处理两个独立文本框加一个空开关的特定草稿。
@@ -236,8 +269,26 @@ pub(crate) fn prepare(source: &V, catalog: &V) -> Result<CopyPlan> {
     }
     crate::switches::after_edit(&mut doc, None);
     verify_links(&doc)?;
-    prompt::compile(&doc, catalog).context("兼容副本仍未通过编译")?;
+    let api = prompt::compile(&doc, catalog).context("兼容副本仍未通过编译")?;
+    let mut modules = BTreeMap::new();
+    let mut outputs = Vec::new();
+    for (id, node) in api.as_object().context("无效执行图")? {
+        let class = text(&node["class_type"]);
+        let meta = &catalog[class];
+        modules.insert(class.to_owned(), text(&meta["python_module"]).to_owned());
+        if meta["output_node"] == true {
+            outputs.push(format!("#{id} {class}"));
+        }
+    }
+    // 清单等提交限制不妨碍离线创建或继续编辑副本。
+    let blocked = segments::before_submit(&api, catalog)
+        .err()
+        .map(|e| format!("{e:#}"));
     Ok(CopyPlan {
+        api,
+        modules,
+        outputs,
+        blocked,
         doc,
         changes,
         prompt,
@@ -246,10 +297,65 @@ pub(crate) fn prepare(source: &V, catalog: &V) -> Result<CopyPlan> {
 
 impl App {
     pub(crate) fn offer_recovery(&mut self) {
+        self.review_copy(false);
+    }
+
+    pub(crate) fn check_recovery_preview(&self) -> Result<()> {
+        let dialog = self.recovery.as_ref().context("没有兼容副本预览")?;
+        ensure!(dialog.plan.is_ok(), "无法生成有效兼容方案，跳过测量");
+        Ok(())
+    }
+
+    pub(super) fn review_copy(&mut self, front: bool) {
         self.recovery = Some(Dialog {
             tab: self.tabs.id(),
             source: self.doc.clone(),
             plan: prepare(&self.doc, &self.catalog),
+            front,
+        });
+    }
+
+    /// 目录请求返回前用户可能已经切换标签、改变批次或打开了别的编辑器。
+    /// 只接收仍归属于当前根图的那一次请求，忽略过时的建议。
+    pub(super) fn receive_recovery(&mut self, seq: u64, tab: u64, plan: CopyPlan) {
+        let Some(batch) = &self.submitting else {
+            return;
+        };
+        if self.tabs.id() != tab
+            || self.serial != seq
+            || self.sub.is_some()
+            || batch.doc != self.doc
+            || self.repeats != 1
+            || batch.remaining != 0
+            || !batch.pages.is_empty()
+            || !batch.targets.is_empty()
+            || self.board_dialog.is_some()
+            || self.upgrade_rules.is_some()
+            || self.preview_choices.is_some()
+            || self.recovery.is_some()
+            || self.mask.is_some()
+            || self.director.is_some()
+            || self.story.is_some()
+            || self.boxes.is_some()
+            || self.video_editor.is_some()
+            || self.server_edit.is_some()
+            || self.gallery.opened
+            || self.jobs.viewer.is_some()
+            || self.timing.is_some()
+            || self.mux.is_some()
+            || self.segments.is_some()
+            || self.api_dialog.is_some()
+            || self.widget.is_some()
+            || self.inline.is_some()
+            || self.search.is_some()
+        {
+            return;
+        }
+        self.recovery = Some(Dialog {
+            tab,
+            source: self.doc.clone(),
+            plan: Ok(plan),
+            front: batch.front,
         });
     }
 
@@ -262,16 +368,29 @@ impl App {
             return;
         }
         let mut create = false;
+        let mut run = false;
         let mut close = false;
         let modal = egui::Modal::new(egui::Id::unique("compat-copy")).show(ctx, |ui| {
             ui.set_width((ctx.content_rect().width() - 54.).clamp(285., 550.));
             ui.heading("创建兼容副本");
-            ui.weak("保留原标签。不会排队或写入磁盘。");
+            ui.weak("保留原标签，副本不会自动保存。");
+            if d.plan.is_ok() {
+                if self.reconnect.is_some() {
+                    ui.weak("当前使用离线目录。连接后端后可运行副本。");
+                } else if d.front {
+                    ui.weak("选择运行时将把副本插到队首，仅提交一次。");
+                } else {
+                    ui.weak("仅在选择运行时向当前后端提交一次完整副本。");
+                }
+            }
             ui.separator();
             egui::ScrollArea::vertical()
                 .max_height((ctx.content_rect().height() - 215.).clamp(90., 410.))
                 .show(ui, |ui| match &d.plan {
                     Ok(copy) => {
+                        if !copy.outputs.is_empty() {
+                            ui.label(format!("整图输出 · {}", copy.outputs.join("、")));
+                        }
                         for msg in &copy.changes {
                             ui.add_space(5.);
                             ui.label(msg);
@@ -285,7 +404,9 @@ impl App {
                         ui.add_space(10.);
                         ui.colored_label(
                             C::LIGHT_YELLOW,
-                            "副本已通过本地编译。实际运行还需核对素材、模型与插件。",
+                            copy.blocked.as_deref().unwrap_or(
+                                "副本已通过本地编译。实际运行还需核对素材、模型与插件。",
+                            ),
                         );
                     }
                     Err(e) => {
@@ -294,19 +415,44 @@ impl App {
                 });
             ui.separator();
             ui.horizontal_wrapped(|ui| {
-                if d.plan.is_ok() {
+                if let Ok(copy) = &d.plan {
                     create = ui
                         .add_enabled(!self.working(), Button::new("在新标签创建副本"))
                         .clicked();
+                    if self.reconnect.is_none() && copy.blocked.is_none() {
+                        run = ui
+                            .add_enabled(!self.working(), Button::new("在新标签运行一次"))
+                            .clicked();
+                    }
                 }
                 close = ui.button("关闭").clicked();
             });
         });
-        if create && let Ok(copy) = d.plan {
-            self.add_document(copy.doc, None);
+        if (create || run)
+            && let Ok(copy) = d.plan
+        {
+            self.add_document(copy.doc.clone(), None);
             self.saved = V::Null;
             self.dirty = Some(true);
             self.status = "已创建兼容副本，请核对后另存或运行".into();
+            if run {
+                // 新标签始终是单次整图。原标签的重复次数、输出选择和撤销记录均不继承。
+                let batch = jobs::Batch {
+                    doc: self.doc.clone(),
+                    remaining: 0,
+                    front: d.front,
+                    targets: vec![],
+                    pages: vec![],
+                };
+                self.submit_checked(
+                    batch,
+                    true,
+                    Some(Approval {
+                        source: d.source,
+                        plan: copy,
+                    }),
+                );
+            }
         } else if !close && !modal.should_close() {
             self.recovery = Some(d);
         }
@@ -371,6 +517,98 @@ mod tests {
     }
 
     #[test]
+    fn approval_rechecks_source_and_actual_api() -> Result<()> {
+        let (source, cat) = sample()?;
+        let mut approval = Approval {
+            plan: prepare(&source, &cat)?,
+            source,
+        };
+        let doc = approval.plan.doc.clone();
+        let api = approval.plan.api.clone();
+        approval.verify(&doc, &api, &cat)?;
+        let mut swapped = cat.clone();
+        swapped["PreviewAny"]["python_module"] = json!("custom_nodes.other");
+        assert!(approval.verify(&doc, &api, &swapped).is_err());
+        let mut changed = api.clone();
+        changed["3"]["inputs"]["Input"] = json!(1);
+        assert!(approval.verify(&doc, &changed, &cat).is_err());
+        assert!(approval.verify(&doc, &api, &json!({})).is_err());
+        approval.source["nodes"][2]["widgets_values"][0] = json!(1);
+        assert!(approval.verify(&doc, &api, &cat).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn stale_recovery_does_not_replace_active_work() -> Result<()> {
+        let (source, cat) = sample()?;
+        let mut app = App::new(source.clone(), None, String::new());
+        app.submitting = Some(jobs::Batch {
+            doc: source.clone(),
+            remaining: 0,
+            front: true,
+            targets: vec![],
+            pages: vec![],
+        });
+        let tab = app.tabs.id();
+        let offer = || prepare(&source, &cat);
+        app.receive_recovery(1, tab, offer()?);
+        app.receive_recovery(0, tab + 1, offer()?);
+        app.repeats = 2;
+        app.receive_recovery(0, tab, offer()?);
+        app.repeats = 1;
+        app.doc["extra"] = json!({"edited":true});
+        app.receive_recovery(0, tab, offer()?);
+        assert!(app.recovery.is_none());
+        app.doc = source.clone();
+        app.receive_recovery(0, tab, offer()?);
+        assert!(app.recovery.unwrap().front);
+        assert!(app.runs.is_empty());
+        Ok(())
+    }
+
+    /// 用户工作流只做本地回放。切换到新标签后重新编译，覆盖代理控件迁移、
+    /// 清单提交前检查及副本与原图双向核对，不把文件名、正文或图送给后端。
+    #[test]
+    #[ignore = "需要本地工作流目录与 object_info 快照"]
+    fn offline_copy_preflight() -> Result<()> {
+        let folder = std::env::var("BETTER_CUI_COPY_DIR")?;
+        let path = PathBuf::from(std::env::var("BETTER_CUI_COPY_CATALOG")?);
+        let mut app = App::new(empty_workflow(), None, String::new());
+        app.use_snapshot(crate::compat::read_catalog(&path)?)?;
+        let mut total = 0;
+        let mut direct = 0;
+        let mut copies = 0;
+        for entry in std::fs::read_dir(folder)? {
+            let path = entry?.path();
+            if !path.is_file()
+                || path
+                    .extension()
+                    .is_none_or(|e| !e.eq_ignore_ascii_case("json"))
+            {
+                continue;
+            }
+            let source = load(&path)?;
+            total += 1;
+            let compiled = prompt::compile(&source, &app.catalog).is_ok();
+            direct += usize::from(compiled);
+            let Ok(plan) = prepare(&source, &app.catalog) else {
+                ensure!(compiled, "存在无法创建副本且不能直接编译的工作流");
+                continue;
+            };
+            app.add_document(plan.doc.clone(), None);
+            let api = prompt::compile(&app.doc, &app.catalog)?;
+            segments::before_submit(&api, &app.catalog)?;
+            Approval { source, plan }.verify(&app.doc, &api, &app.catalog)?;
+            copies += 1;
+        }
+        ensure!(copies > 0 && app.serial == 0 && app.reconnect.is_some());
+        println!(
+            "offline_copy_preflight total={total} direct={direct} copies={copies} submitted=0"
+        );
+        Ok(())
+    }
+
+    #[test]
     fn compatibility_text_copy_ui_cancel_then_open() -> Result<()> {
         let (source, cat) = sample()?;
         let mut app = App::new(source.clone(), None, String::new());
@@ -421,6 +659,22 @@ mod tests {
             json!({"selections":[{"prompt":"line one\nline two"}]})
         );
         assert_eq!(original, doc);
+        let mut app = App::new(doc.clone(), None, String::new());
+        app.catalog = cat.clone();
+        assert!(app.offer_board_run(true, &[])?);
+        let ctx = egui::Context::default();
+        assert!(app.board_dialog.as_ref().unwrap().picker.prompt_copy);
+        // 图库比普通副本弹窗更宽，按钮可位于左侧画布区域。
+        for _ in 0..4 {
+            tick(&ctx, &mut app, vec![]);
+        }
+        let pos = text_control(&ctx, &mut app, "核对上次文字…", 0.);
+        gesture(&ctx, &mut app, pos, pos);
+        assert!(app.board_dialog.is_none());
+        let preview = app.recovery.as_ref().unwrap();
+        assert!(preview.front && preview.plan.as_ref().is_ok_and(|p| p == &plan));
+        assert_eq!(app.doc, original);
+        assert_eq!(app.serial, 0);
         doc["nodes"][1]["widgets_values_named"]["text_0"] = json!("stale");
         assert!(prepare(&doc, &cat).is_err());
         doc["nodes"][1]["widgets_values_named"] = V::Null;
