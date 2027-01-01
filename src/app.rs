@@ -847,7 +847,7 @@ impl App {
     /// 多选、拖放共用加载逻辑。单个损坏文件不会挡住其余可读取的工作流。
     fn open_files(&mut self, paths: Vec<PathBuf>) {
         let mut errors = vec![];
-        // 图片和视频既可能含工作流也可能是纯媒体，拖放时优先尝试图元数据。
+        // 图片、音频和视频既可能含工作流也可能是纯媒体，拖放时优先尝试图元数据。
         // 先打开工作流，媒体异步解码的 busy 状态不会挡住同批其他工作流。
         let mut media = vec![];
         for p in paths {
@@ -874,7 +874,11 @@ impl App {
     /// 新页不得绑定会随预览清理而消失的临时路径。失败时留在原图。
     fn open_preview_graph(&mut self, source: &crate::gallery::Original) -> Result<()> {
         ensure!(!self.busy, "请等待当前操作完成");
-        let data = read_data(&source.path)?;
+        self.open_embedded_graph(read_data(&source.path)?, source.extension)
+    }
+
+    /// 素材拖放可在工作线程预读元数据，确认仍处于同一画布后才新增标签。
+    fn open_embedded_graph(&mut self, data: V, extension: &str) -> Result<()> {
         let doc = if crate::api_import::is_api(&data) {
             crate::api_import::restore(&data, &self.catalog)?
         } else {
@@ -883,7 +887,9 @@ impl App {
         self.add_document(doc, None);
         self.saved = V::Null;
         self.dirty = Some(true);
-        self.status = if video_metadata(source.extension) {
+        self.status = if audio_metadata(extension) {
+            "已从音频打开工作流 · 请另存画布".into()
+        } else if video_metadata(extension) {
             "已从视频打开工作流 · 请另存画布".into()
         } else {
             "已从原图打开工作流 · 请另存画布".into()
@@ -905,7 +911,10 @@ impl App {
         if let Some(paths) = rfd::FileDialog::new()
             .add_filter(
                 "ComfyUI",
-                &["json", "png", "webp", "mp4", "mov", "m4v", "webm", "mkv"],
+                &[
+                    "json", "png", "webp", "mp4", "mov", "m4v", "webm", "mkv", "flac", "mp3",
+                    "ogg", "opus",
+                ],
             )
             .pick_files()
         {
@@ -2711,6 +2720,9 @@ impl App {
             self.history(true);
         }
         if mods.command && key(Key::A) {
+            if self.asset_select_all(ctx) {
+                return;
+            }
             self.canvas
                 .select_groups(0..list(&self.g()["groups"]).len());
             self.canvas.points = crate::routes::Routes::read(self.g())
@@ -3045,13 +3057,14 @@ impl App {
                     self.choose();
                     ui.close();
                 }
-                // 打开工作流只读元数据。只有用户明确要求查看来源时才解码视频或图片。
+                // 打开工作流只读元数据。只有用户明确要求查看来源时才解码媒体。
                 if let Some(path)=self.path.as_ref().filter(|p|embedded_source(p)).cloned() {
-                    let video=path.extension().and_then(|e|e.to_str()).is_some_and(video_metadata);
-                    let label=if video {"查看工作流原视频"}else{"查看工作流原图"};
+                    let ext=path.extension().and_then(|e|e.to_str()).unwrap_or_default();
+                    let source=if audio_metadata(ext){"工作流原音频"}else if video_metadata(ext){"工作流原视频"}else{"工作流原图"};
+                    let label=format!("查看{source}");
                     if ui.add_enabled(!self.busy,Button::new(label))
                         .on_hover_text("查看当前工作流来源文件，不运行或上传。").clicked(){
-                        let name=format!("{} · {}",if video{"工作流原视频"}else{"工作流原图"},path.file_name().unwrap_or_default().to_string_lossy());
+                        let name=format!("{source} · {}",path.file_name().unwrap_or_default().to_string_lossy());
                         if let Err(e)=self.open_media(name,Some(path.clone())){self.status=e.to_string();}
                         ui.close();
                     }
@@ -3427,6 +3440,14 @@ impl App {
         let filterable = !extensions::lora_list(&class) && class != extensions::SHOW;
         let reset_scroll = self.param_filter.header(ui, owner, filterable);
         ui.separator();
+        // 静态声明只让离线编辑器理解控件，不能据此推断设备上已安装插件或权重。
+        let declaration = &self.catalog[&class];
+        if self.reconnect.is_some() && declaration["better_cui_static_only"] == true {
+            ui.colored_label(egui::Color32::YELLOW, "静态声明 · 插件和模型未核实");
+            if declaration["better_cui_source_conflict"].is_string() {
+                ui.label("保存的插件来源与版本冲突，启用前请连接后端核对端口。");
+            }
+        }
         if let Some((kind, loader)) = models::target(&n)
             && ui
                 .add_enabled(self.reconnect.is_none(), Button::new("在模型库中选择…"))

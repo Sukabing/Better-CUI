@@ -1,7 +1,8 @@
 """用合成 PNG 测试默认文件列表和 --indexed 独立资产索引中的 Rust 预览。
 
 使用 target/test-venv 的 Python。--prepare-only 只核对隔离服务，--test-exe 指向
-已编译的 Rust 单元测试程序。两种模式都在退出时停止本轮后端并清理临时素材。
+已编译的 Rust 单元测试程序。--reuse 在普通模式之后追加原件复用测试，需 ffmpeg。
+退出时停止本轮后端并清理临时素材。
 """
 import argparse
 from io import BytesIO
@@ -177,10 +178,132 @@ def check_placement(export, verify, original_job):
     print(f"assets_nested from_rust={export is not None} same_name=2 pixels=exact", flush=True)
 
 
-def run_test(exe, folder, indexed, account):
+def reuse_outputs(folder, verify, original_job, account, exe):
+    """只处理本轮服务真实写出的三个新文件。原色卡及两个输入在测试前后须逐字节一致。"""
+    def node(kind, **fields):
+        return {"class_type": kind, "inputs": fields}
+
+    output = folder / "stage/output/gallery"
+    inputs = folder / "stage/input"
+    originals = {path.name: path.read_bytes() for path in inputs.iterdir() if path.is_file()}
+    assert set(originals) == {row[0] for row in INPUTS}
+    original = output / OUTPUT["filename"]
+    with Image.open(original) as im:
+        assert "prompt" in im.info
+    jobs = {original_job}
+    files = [
+        ("plain_00001_.png", {
+            "1": node("EmptyImage", width=96, height=64, batch_size=1, color=0x7080F0),
+            "2": node("SaveImage", images=["1", 0], filename_prefix="gallery/plain")}),
+        ("silent_00001.flac", {
+            "1": node("EmptyAudio", duration=1.0, sample_rate=44100, channels=2),
+            "2": node("SaveAudio", audio=["1", 0], filename_prefix="gallery/silent")}),
+        ("clip_00001_.mp4", {
+            "1": node("EmptyImage", width=128, height=80, batch_size=4, color=0x3090D0),
+            "2": node("CreateVideo", images=["1", 0], fps=4.0),
+            "3": node("SaveVideo", video=["2", 0], filename_prefix="gallery/clip",
+                      **{"format": "mp4", "format.codec": "auto"})}),
+    ]
+    for name, graph in files:
+        verify()
+        target = output / name
+        assert not target.exists()
+        job = api("/prompt", {"prompt": graph})["prompt_id"]
+        jobs.add(job)
+        deadline = time.monotonic() + 45
+        while True:
+            detail = api("/api/jobs/" + job)
+            if detail["status"] == "completed":
+                break
+            if detail["status"] not in ("pending", "in_progress") or time.monotonic() >= deadline:
+                raise RuntimeError(f"{name} 任务失败，状态为 {detail['status']}")
+            time.sleep(.15)
+        assert target.is_file() and not target.is_symlink()
+        # 仅在独立目录里移除额外样本内嵌的图。保留原色卡的提示词以测试节点替换优先级。
+        clean = folder / name
+        if name.endswith(".png"):
+            with Image.open(target) as im:
+                Image.frombytes("RGB", im.size, im.convert("RGB").tobytes()).save(clean)
+        else:
+            stream = "0:a:0" if name.endswith(".flac") else "0:v:0"
+            subprocess.run(["ffmpeg", "-v", "error", "-nostdin", "-n", "-protocol_whitelist", "file",
+                            "-i", target, "-map", stream, "-map_metadata", "-1", "-map_metadata:s", "-1",
+                            "-c", "copy", clean], check=True, timeout=20)
+        clean.replace(target)
+    expected = [output / files[0][0], original, output / files[1][0], output / files[2][0]]
+    content = [path.read_bytes() for path in expected]
+    assert len(jobs) == 4 and set(api("/history")) == jobs
+    page = api("/api/jobs?status=completed")
+    assert {job["preview_output"]["filename"] for job in page["jobs"]} == {p.name for p in expected}
+    for path, data in zip(expected, content):
+        with urlopen(URL + "/view?" + urlencode({**OUTPUT, "filename": path.name}), timeout=10) as response:
+            assert response.read() == data
+    print("assets_reuse_fixture png=2 flac=1 mp4=1 submitted=4", flush=True)
+    if exe is None:
+        return
+    verify()
+    # 提供一份带提示词的输入，和生成结果分别验证引用、复制及空白处读图。
+    originals["embedded-card.png"] = original.read_bytes()
+    with (inputs / "embedded-card.png").open("xb") as f:
+        f.write(originals["embedded-card.png"])
+    export = run_test(exe.resolve(), folder, False, account, reuse=True)
+    verify()
+    # 按加载器真正返回的名字逐一读取目录。撤销只回退节点，三份上传应还在，两个注解不得增加文件。
+    attached = json.loads(export.read_bytes())
+    assert len(attached) == len(set(attached)) == 5
+    video_path = attached.pop()
+    image_path = attached.pop(1)
+    assert video_path == "gallery/clip_00001_.mp4 [output]"
+    assert image_path == "gallery/card_00001_.png [output]"
+    assert all(Path(name).name == name for name in attached)
+    after = {path.name: path.read_bytes() for path in inputs.iterdir() if path.is_file()}
+    assert set(after) == set(originals).union(attached)
+    assert not set(originals).intersection(attached)
+    assert all(after[name] == data for name, data in originals.items())
+    assert [after[name] for name in attached] == [content[i] for i in (0, 2, 3)]
+    assert [path.read_bytes() for path in expected] == content
+    assert set(api("/history")) == jobs
+    print("assets_reuse_verified files=3 references=2 bytes=exact originals=unchanged resubmitted=0", flush=True)
+    # 先证明拖放本身没有提交，再单独验证已核对的两个注解被原版加载器正确识别。
+    verify()
+    graph = {
+        "1": node("LoadImage", image=image_path),
+        "2": node("LoadVideo", file=video_path),
+        "3": node("GetVideoComponents", video=["2", 0]),
+        "4": node("PreviewImage", images=["1", 0]),
+        "5": node("PreviewImage", images=["3", 0]),
+    }
+    job = api("/prompt", {"prompt": graph})["prompt_id"]
+    deadline = time.monotonic() + 45
+    while True:
+        detail = api("/api/jobs/" + job)
+        if detail["status"] == "completed":
+            break
+        if detail["status"] not in ("pending", "in_progress") or time.monotonic() >= deadline:
+            raise RuntimeError("后端未能加载带目录注解的原件")
+        time.sleep(.15)
+    image, = detail["outputs"]["4"]["images"]
+    check_png(image, SIZE, COLOR)
+    frames = detail["outputs"]["5"]["images"]
+    assert len(frames) == 4
+    for frame in frames:
+        with urlopen(URL + "/view?" + urlencode(frame), timeout=10) as response:
+            with Image.open(BytesIO(response.read())) as im:
+                assert im.size == (128, 80)
+                # 源是有损 H.264 色卡。限定每个通道的误差，不要求 YUV 转换可逆。
+                for (lo, hi), target in zip(im.convert("RGB").getextrema(), (48, 144, 208), strict=True):
+                    assert target - 8 <= lo <= hi <= target + 8
+    assert set(api("/history")) == jobs | {job}
+    print("assets_annotated png=exact video_frames=4 submitted=1", flush=True)
+
+
+def run_test(exe, folder, indexed, account, *, reuse=False):
     case = "app::assets::tests::indexed_asset_browser" if indexed else CASE
     marker = "assets_indexed inputs=102 pages=2 outputs=2 groups=1 pixels=ok owner_reset=ok" if indexed else MARKER
-    export = folder / "placement.api.json"
+    if reuse:
+        case = "app::assets::tests::reuse_asset_outputs"
+        marker = "assets_reuse copied=3 references=2 rejected=1 input_graph=ok undo=ok"
+    export = folder / ("reuse.json" if reuse else "placement.api.json")
     assert not export.exists()
     result = subprocess.run(
         [exe, "--exact", case, "--ignored", "--nocapture", "--test-threads=1"],
@@ -201,7 +324,9 @@ def main():
     modes = parser.add_mutually_exclusive_group(required=True)
     modes.add_argument("--test-exe", type=Path)
     modes.add_argument("--prepare-only", action="store_true")
-    parser.add_argument("--indexed", action="store_true", help="开启独立素材索引，额外检查分页和多输出")
+    scenario = parser.add_mutually_exclusive_group()
+    scenario.add_argument("--indexed", action="store_true", help="开启独立素材索引，额外检查分页和多输出")
+    scenario.add_argument("--reuse", action="store_true", help="普通模式后检查生成的图片、音视频拖放与撤销")
     parser.add_argument("--temp-root", type=Path, default=isolated.ROOT / "target")
     parser.add_argument("--no-wmi", action="store_true", help="Windows 上使用备用系统信息查询")
     args = parser.parse_args()
@@ -256,6 +381,8 @@ def main():
                 check_placement(export, verify, job)
             print(f"assets_fixture inputs={102 if args.indexed else 2} outputs={2 if args.indexed else 1} "
                   f"png=exact submitted={2 if args.indexed else 1}", flush=True)
+            if args.reuse:
+                reuse_outputs(folder, verify, job, account, args.test_exe)
 
 
 if __name__ == "__main__":

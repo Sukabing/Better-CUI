@@ -58,13 +58,35 @@ impl Job<'_> {
     }
 }
 
-fn probe(path: &Path, stream: &str, mode: Job<'_>) -> Result<(String, f64)> {
+/// 只信任以采样点为时基、零起点的 AAC-LC 声轨。浮点秒数或容器时长无法说明
+/// 末帧有多少有效采样。其它时间轴沿用原封装器行为，不猜测偏移或帧长。
+fn aac_samples(track: &Value) -> Option<u64> {
+    let rate = track["sample_rate"].as_str()?.parse::<u32>().ok()?;
+    let count = track["duration_ts"].as_u64()?;
+    // 只在扣掉首包延迟后，解码数量与声明相差不足一包时裁尾。多段编辑列表、
+    // HE-AAC 和时钟有断点的录音不能用同一个包长推算，避免截掉真实声音。
+    let packets = track["nb_frames"].as_str()?.parse::<u64>().ok()?;
+    let padding = packets
+        .checked_sub(1)?
+        .checked_mul(1024)?
+        .checked_sub(count)?;
+    (track["codec_name"] == "aac"
+        && track["profile"] == "LC"
+        && (1..1024).contains(&padding)
+        && track["start_pts"] == 0
+        && (8000..=192000).contains(&rate)
+        && track["time_base"].as_str()? == format!("1/{rate}")
+        && (1..=86400 * u64::from(rate)).contains(&count))
+    .then_some(count)
+}
+
+fn inspect(path: &Path, stream: &str, mode: Job<'_>) -> Result<Value> {
     let mut cmd = tool("ffprobe");
     cmd.args([
         "-select_streams",
         stream,
         "-show_entries",
-        "stream=codec_name,duration:format=duration",
+        "stream=codec_name,profile,nb_frames,duration,start_pts,time_base,duration_ts,sample_rate:format=duration",
         "-of",
         "json",
         "-i",
@@ -73,7 +95,9 @@ fn probe(path: &Path, stream: &str, mode: Job<'_>) -> Result<(String, f64)> {
     let bytes = mode
         .capture(cmd, "ffprobe", 65536)
         .context("无法探测文件，请检查 FFmpeg 和 FFprobe")?;
-    let data: Value = serde_json::from_slice(&bytes)?;
+    Ok(serde_json::from_slice(&bytes)?)
+}
+fn timing(data: &Value) -> Result<(String, f64)> {
     let selected = &data["streams"][0];
     let codec = selected["codec_name"]
         .as_str()
@@ -134,8 +158,16 @@ pub(crate) fn write_with_cancel(
     let video = &std::path::absolute(video)?;
     let audio = &std::path::absolute(audio)?;
     let out = &std::path::absolute(out)?;
-    let (codec, duration) = probe(video, "V:0", mode)?;
-    let (_, sound) = probe(audio, "a:0", mode)?;
+    let picture = inspect(video, "V:0", mode)?;
+    let (codec, duration) = timing(&picture)?;
+    let input = inspect(audio, "a:0", mode)?;
+    let (_, sound) = timing(&input)?;
+    let valid = aac_samples(&input["streams"][0]);
+    let retained = if options.keep_original && picture["streams"][0]["start_pts"] == 0 {
+        aac_samples(&inspect(video, "a:0", mode)?["streams"][0])
+    } else {
+        None
+    };
     ensure!(
         options.fit_audio || (duration - sound).abs() <= 0.100,
         "画面 {duration:.3} 秒，声音 {sound:.3} 秒。可选择按视频时长裁切或补静音"
@@ -189,17 +221,37 @@ pub(crate) fn write_with_cancel(
             "-disposition:a:0",
             "default",
         ]);
+    // AAC 末包解码后可能带填充。必须先去除尾端填充，再按用户要求补静音。
+    // 例：32 kHz、39 帧、24 fps 有效 52000 点，完整 AAC 包解码会得到 52224 点。
+    let mut filters = Vec::new();
+    if let Some(samples) = valid {
+        filters.push(format!("atrim=end_sample={samples}"));
+    }
     if options.fit_audio {
-        cmd.args(["-filter:a:0", &format!("apad,atrim=duration={duration:.9}")]);
+        filters.push(format!("apad,atrim=duration={duration:.9}"));
+    }
+    if !filters.is_empty() {
+        cmd.args(["-filter:a:0", &filters.join(",")]);
     }
     if options.keep_original {
         cmd.args(["-map", "0:a:0?", "-c:a:1", "copy", "-disposition:a:1", "0"]);
     }
+    if let Some(samples) = retained {
+        // 流拷贝不能用 atrim。只缩短横跨有效尾端的包，不改 PTS、DTS 或压缩字节。
+        let duration = format!(
+            r"setts=duration=if(lt(PTS\,{samples})\,min(DURATION\,{samples}-PTS)\,DURATION)"
+        );
+        cmd.args(["-bsf:a:1", &duration]);
+    }
+    if valid.is_some() || retained.is_some() {
+        // MP4 的默认毫秒时间轴会再引入最多数十个采样点的舍入误差。
+        cmd.args(["-movie_timescale", "1000000"]);
+    }
     cmd.args(["-f", "mp4"]).arg(&tmp);
     mode.capture(cmd, "ffmpeg", 1024)
         .context("合成失败，请核对原始码流是否能封装为 MP4")?;
-    let (written, video_secs) = probe(&tmp, "V:0", mode)?;
-    let (aac, audio_secs) = probe(&tmp, "a:0", mode)?;
+    let (written, video_secs) = timing(&inspect(&tmp, "V:0", mode)?)?;
+    let (aac, audio_secs) = timing(&inspect(&tmp, "a:0", mode)?)?;
     ensure!(
         written == codec
             && aac == "aac"
@@ -217,6 +269,26 @@ pub(crate) fn write_with_cancel(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn aac_trim_requires_unambiguous_stream_clock() {
+        let track = serde_json::json!({"codec_name":"aac","profile":"LC","nb_frames":"52","start_pts":0,"sample_rate":"32000","time_base":"1/32000","duration_ts":52000});
+        assert_eq!(aac_samples(&track), Some(52000));
+        for (field, value) in [
+            ("start_pts", Value::from(1024)),
+            ("codec_name", Value::from("mp3")),
+            ("profile", Value::from("HE-AAC")),
+            ("nb_frames", Value::from("53")),
+            ("nb_frames", Value::from("51")),
+            ("nb_frames", Value::Null),
+            ("time_base", Value::from("1/1000")),
+            ("duration_ts", Value::from(0)),
+            ("duration_ts", Value::Null),
+        ] {
+            let mut other = track.clone();
+            other[field] = value;
+            assert_eq!(aac_samples(&other), None);
+        }
+    }
     #[test]
     fn mux_deadline_reaps_process_with_open_pipe() -> Result<()> {
         // 让子进程保持标准输出打开。如果错误地先 join 读线程，调用就会等待

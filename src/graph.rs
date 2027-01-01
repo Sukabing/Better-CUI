@@ -4,6 +4,7 @@ use anyhow::{Context, Result, ensure};
 use serde_json::{Value as V, json};
 use std::{collections::HashSet, fs, io::Read, path::Path};
 
+mod audio;
 mod ebml;
 mod isobmff;
 pub mod legacy;
@@ -137,14 +138,21 @@ pub(crate) fn video_metadata(ext: &str) -> bool {
         .iter()
         .any(|s| ext.eq_ignore_ascii_case(s))
 }
+pub(crate) fn audio_metadata(ext: &str) -> bool {
+    ["flac", "mp3", "ogg", "opus"]
+        .iter()
+        .any(|s| ext.eq_ignore_ascii_case(s))
+}
+pub(crate) fn metadata_format(ext: &str) -> bool {
+    video_metadata(ext)
+        || audio_metadata(ext)
+        || ext.eq_ignore_ascii_case("png")
+        || ext.eq_ignore_ascii_case("webp")
+}
 pub(crate) fn embedded_source(path: &Path) -> bool {
     path.extension()
         .and_then(|e| e.to_str())
-        .is_some_and(|ext| {
-            video_metadata(ext)
-                || ext.eq_ignore_ascii_case("png")
-                || ext.eq_ignore_ascii_case("webp")
-        })
+        .is_some_and(metadata_format)
 }
 
 /// 明确区分「纯媒体」与「存在图但恢复失败」。拖放只对前者进入播放器，
@@ -242,6 +250,14 @@ pub(crate) fn read_data(path: &Path) -> Result<V> {
     if size >= 8 {
         let mut head = [0u8; 8];
         file.read_exact(&mut head)?;
+        // MPEG 裸流没有 ID3 头。普通音频应回到播放器，损坏的图则要明确报错。
+        if head.starts_with(b"fLaC")
+            || head.starts_with(b"ID3")
+            || head.starts_with(b"OggS")
+            || (head[0] == 255 && head[1] & 0xe0 == 0xe0)
+        {
+            return audio::read(file, size, &head)?.parse();
+        }
         if head.starts_with(b"\x1a\x45\xdf\xa3") {
             return ebml::read(file, size)?.parse();
         }

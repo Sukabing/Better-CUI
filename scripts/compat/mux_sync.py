@@ -61,7 +61,47 @@ def check_sound(path, track, frames):
     return max(offsets)
 
 
+def short_aac(root, exe):
+    """复现 24 fps 下 H3 的 39 帧片段。编解码器可能解出末包全部 1024 点，
+    但交给播放器的有效时长及保留轨道的原始包必须与输入相符。仅生成静音色卡。
+    """
+    source = root / "short-aac.mp4"
+    run("ffmpeg", "-nostdin", "-v", "error", "-n", "-f", "lavfi", "-i",
+        "color=black:s=64x64:r=24:d=1.625", "-f", "lavfi", "-i",
+        "anullsrc=r=32000:cl=stereo:d=1.625", "-map", "0:v", "-map", "1:a",
+        "-c:v", "libx264", "-threads", "1", "-c:a", "aac", source)
+
+    def clocks(path):
+        data = json.loads(run("ffprobe", "-v", "error", "-show_entries",
+                              "stream=codec_name,time_base,duration_ts,start_pts,nb_frames",
+                              "-of", "json", path))
+        audio = []
+        for s in data["streams"]:
+            duration = Fraction(s["time_base"]) * s["duration_ts"]
+            if s["start_pts"] != 0:
+                raise RuntimeError("短片起点偏移")
+            if s["codec_name"] == "aac":
+                audio.append(duration * 32000)
+            elif duration != Fraction(39, 24) or int(s["nb_frames"]) != 39:
+                raise RuntimeError("短片帧数或时长变化")
+        return audio
+
+    if clocks(source) != [52000]:
+        raise RuntimeError("输入 AAC 没有标记有效尾端")
+    for fit in (False, True):
+        dest = root / f"retained-{int(fit)}.mp4"
+        run(exe, "--mux", source, source, dest, "--keep-original-audio",
+            *(["--fit-audio"] if fit else []))
+        if clocks(dest) != [52000, 52000]:
+            raise RuntimeError("重新编码或保留原声时带入 AAC 末包填充")
+        if (packets(source, "0:a:0") != packets(dest, "0:a:1")
+                or packets(source, "0:v:0") != packets(dest, "0:v:0")):
+            raise RuntimeError("原声包或视频包发生变化")
+    print("mux_aac frames=39 rate=32000 samples=52000,52000 fit=both packets=match", flush=True)
+
+
 def exercise(root, exe, play, device_test=None, *, uhd=False):
+    short_aac(root, exe)
     source, result = root / "source.mp4", root / "result.mp4"
     first, original = root / "new.wav", root / "ref.wav"
     pulses(first, FLASH)

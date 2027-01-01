@@ -1,10 +1,13 @@
 //! 素材侧栏。按后端功能声明切换独立索引和传统任务列表，翻页过程中固定协议。
-//! 只读浏览时绝不恢复工作流或提交任务。点击时再由现有 CPU 查看器打开原件。
+//! 只读浏览时绝不恢复工作流或提交任务。双击或点击「查看」时再由 CPU 查看器打开原件。
 use super::*;
 use crate::gallery::history::{Asset, History};
 
 mod index;
 mod placement;
+mod search;
+mod selection;
+use search::{Order, Period};
 
 const PAGE: usize = 200;
 #[derive(Clone)]
@@ -17,20 +20,21 @@ struct Item {
     id: String,
     asset: Asset,
     count: u64,
-    search: String,
+    meta: search::Meta,
     loader: Option<String>,
+    output_path: Option<placement::OutputPath>,
     // 索引模式按任务归为一张卡，保留每个文件，点击时无需再读取历史。
     indexed: Vec<index::Member>,
 }
 impl Item {
     fn new(id: String, asset: Asset, count: u64) -> Self {
-        let search = asset.name.to_lowercase();
         Self {
             id,
             asset,
             count,
-            search,
+            meta: search::Meta::default(),
             loader: None,
+            output_path: None,
             indexed: Vec::new(),
         }
     }
@@ -58,6 +62,8 @@ impl Item {
             Asset::read(base, "导入", &desc)?,
             1,
         );
+        // 传统目录没有文件时间，与原版一样把读取列表的时间用作创建时间。
+        item.meta.created = jiff::Timestamp::now().as_millisecond();
         item.loader = placement::safe_input(name).then(|| name.into());
         Some(item)
     }
@@ -72,11 +78,14 @@ impl Item {
             .as_u64()
             .or_else(|| job["outputs_count"].as_u64())
             .unwrap_or(1);
-        Some(Self::new(
+        let mut item = Self::new(
             id.to_owned(),
             Asset::read(base, &key(&desc["nodeId"]), desc)?,
             count,
-        ))
+        );
+        item.meta = search::Meta::job(job);
+        item.output_path = placement::OutputPath::read(desc);
+        Some(item)
     }
 }
 
@@ -140,9 +149,12 @@ pub(super) struct Shelf {
     groups: BTreeMap<String, usize>,
     cursors: BTreeSet<String>,
     view: Vec<usize>,
+    selection: selection::Selection,
     query: String,
-    kind: usize,
-    oldest: bool,
+    kind: u8,
+    period: Period,
+    order: Order,
+    search_due: Option<std::time::Instant>,
     next: Option<Cursor>,
     pending: Option<Receiver<Result<Page>>>,
     drag: Option<placement::Drag>,
@@ -158,6 +170,7 @@ impl Shelf {
             self.placement = None;
             self.items.clear();
             self.view.clear();
+            self.selection = Default::default();
             self.ids.clear();
             self.groups.clear();
             self.cursors.clear();
@@ -175,30 +188,6 @@ impl Shelf {
         std::thread::spawn(move || {
             let _ = tx.send(read(&base, &profile, inputs, cursor));
         });
-    }
-
-    fn filter(&mut self) {
-        let query = self.query.trim().to_lowercase();
-        self.view = self
-            .items
-            .iter()
-            .enumerate()
-            .filter(|(_, i)| {
-                let category = if i.asset.textual() {
-                    3
-                } else if i.asset.still() {
-                    1
-                } else {
-                    2
-                };
-                (self.kind == 0 || self.kind == category)
-                    && query.split_whitespace().all(|part| i.search.contains(part))
-            })
-            .map(|(idx, _)| idx)
-            .collect();
-        if self.oldest {
-            self.view.reverse();
-        }
     }
 
     fn poll(&mut self, ctx: &egui::Context) {
@@ -246,40 +235,29 @@ impl Shelf {
                 if ui.selectable_label(self.inputs == flag, label).clicked() && self.inputs != flag
                 {
                     self.inputs = flag;
+                    self.query.clear();
+                    self.search_due = None;
+                    if flag && matches!(self.order, Order::Longest | Order::Fastest) {
+                        self.order = Order::Newest;
+                    }
                     self.request(base, profile, None);
                 }
             }
-            if ui
-                .button(if self.oldest {
-                    "最早优先"
-                } else {
-                    "最新优先"
-                })
-                .on_hover_text("对已加载的素材排序")
-                .clicked()
-            {
-                self.oldest = !self.oldest;
-                self.filter();
-            }
         });
-        if ui
-            .add(egui::TextEdit::singleline(&mut self.query).hint_text("搜索已加载的文件名"))
-            .changed()
-        {
-            self.filter();
-        }
-        ui.horizontal_wrapped(|ui| {
-            for (n, label) in ["全部", "图片", "音视频", "文本"].into_iter().enumerate() {
-                if ui.selectable_value(&mut self.kind, n, label).changed() {
-                    self.filter();
-                }
-            }
-        });
+        self.search_controls(ui);
         if !self.error.is_empty() {
             ui.colored_label(C::LIGHT_RED, &self.error);
         }
         ui.horizontal(|ui| {
-            ui.label(format!("{} / {} 项", self.view.len(), self.items.len()));
+            if self.selection.selected.is_empty() {
+                ui.label(format!("{} / {} 项", self.view.len(), self.items.len()));
+            } else {
+                ui.label(format!(
+                    "已选 {} / {}",
+                    self.selection.selected.len(),
+                    self.view.len()
+                ));
+            }
             if self.pending.is_some() {
                 ui.spinner();
             } else if let Some(cursor) = &self.next
@@ -293,8 +271,18 @@ impl Shelf {
         let width =
             (ui.available_width() - ui.spacing().item_spacing.x * (columns - 1) as f32 - 10.)
                 / columns as f32;
+        // 只记录可见卡片，框选不触发屏幕外素材的请求。右侧留给滚动条。
+        let mut area = ui.available_rect_before_wrap();
+        area.max.x = (area.max.x - 10.).max(area.min.x);
+        let mut cards = Vec::new();
         egui::ScrollArea::vertical()
-            .id_salt(("asset-list", self.inputs, self.kind, self.oldest))
+            .id_salt((
+                "asset-list",
+                self.inputs,
+                self.kind,
+                self.period,
+                self.order,
+            ))
             .show_rows(ui, 116., self.view.len().div_ceil(columns), |ui, rows| {
                 let visible = &self.view[(rows.start * columns).min(self.view.len())
                     ..(rows.end * columns).min(self.view.len())];
@@ -316,7 +304,9 @@ impl Shelf {
                                 vec2(width, 116.),
                                 egui::Sense::click_and_drag(),
                             );
-                            if response.drag_started_by(egui::PointerButton::Primary)
+                            cards.push((index,rect));
+                            if self.placement.is_none() && self.selection.can_drag(ui)
+                                && response.drag_started_by(egui::PointerButton::Primary)
                                 && !asset.textual()
                             {
                                 self.drag = Some(placement::Drag::new(item, self.inputs));
@@ -371,7 +361,7 @@ impl Shelf {
                                     C::WHITE,
                                 );
                             }
-                            let name: String = asset.name.chars().take(50).collect();
+                            let name: String = item.label().chars().take(50).collect();
                             painter.with_clip_rect(rect.shrink(3.)).text(
                                 rect.left_bottom() + vec2(5., -12.),
                                 egui::Align2::LEFT_CENTER,
@@ -379,7 +369,19 @@ impl Shelf {
                                 egui::FontId::proportional(12.),
                                 C::WHITE,
                             );
-                            if response.on_hover_text(&asset.name).clicked() {
+                            let response = response.on_hover_ui(|ui| {
+                                ui.label(item.label());
+                                ui.label("单击选择，双击查看。Ctrl 切换选择，Shift 连选。");
+                                if !asset.textual() {
+                                    if self.inputs {
+                                        ui.label("拖到空白处优先打开内嵌工作流，否则使用已有输入。拖到同类加载器可替换文件。");
+                                    } else {
+                                        ui.label("拖到空白处优先打开内嵌工作流，已有图片和视频加载器优先引用已确认的输出路径。其他情况复制原件到 input。");
+                                        ui.label("取消或撤销不会删除已上传的文件。");
+                                    }
+                                }
+                            });
+                            if self.selection.card(ui,&response,&self.view,index) {
                                 *viewer = Some(Box::new(if item.indexed.is_empty() {
                                     History::request(base, &item.id, asset.clone(), item.count > 1)
                                 } else {
@@ -395,6 +397,7 @@ impl Shelf {
                     });
                 }
             });
+        self.selection.region(ui, area, &cards, &self.view);
         keep
     }
 }
@@ -432,6 +435,7 @@ impl App {
                 shelf.show(ui, &self.base, &self.library.profile, &mut self.jobs.viewer)
             });
         if response.inner {
+            shelf.selection.panel = Some(response.response.rect);
             self.assets = Some(shelf);
         }
     }
@@ -477,7 +481,7 @@ mod tests {
         let query: BTreeMap<_, _> = url.query_pairs().collect();
         assert_eq!(query["type"], "input");
         assert_eq!(query["filename"], "猫 #1.png");
-        let mut job = json!({"id":"job1","preview_output":{"filename":"last.png","type":"temp",
+        let mut job = json!({"id":"job1","create_time":1,"preview_output":{"filename":"last.png","type":"temp",
             "nodeId":"9","url":"https://invalid.example"},"status":"failed","outputs_count":4});
         assert!(Item::output(base, &job).is_none());
         job["status"] = json!("completed");
@@ -485,12 +489,12 @@ mod tests {
         assert!(output.asset.url.starts_with("http://localhost:8188/view?") && output.count == 4);
         let mut shelf = Shelf {
             items: vec![input, output],
-            oldest: true,
+            order: Order::Oldest,
             ..Default::default()
         };
         shelf.filter();
         assert_eq!(shelf.view, [1, 0]);
-        shelf.query = "猫 PNG".to_owned();
+        shelf.query = "猫 #1.PNG".to_owned();
         shelf.filter();
         assert_eq!(shelf.view, [0]);
         shelf.kind = 2;
@@ -578,6 +582,13 @@ mod tests {
             })?;
             let point = text_control(&ctx, &mut a, label, 0.);
             gesture(&ctx, &mut a, point, point);
+            ensure!(
+                a.jobs.viewer.is_none()
+                    && a.assets
+                        .as_ref()
+                        .is_some_and(|s| s.selection.selected.len() == 1)
+            );
+            gesture(&ctx, &mut a, point, point);
             wait(&ctx, &mut a, |app| {
                 app.jobs.viewer.as_ref().is_some_and(|v| {
                     v.gallery
@@ -652,6 +663,141 @@ mod tests {
         Ok(())
     }
 
+    /// 脚本先验证原来的读操作和样本完整性，再为本用例单独生成无嵌入图的输出。
+    /// 用真实指针按名称拖动卡片，不能直接调用节点创建函数绕过上传路径。
+    #[test]
+    #[ignore = "由 scripts/compat/assets_live.py --reuse 启动隔离后端，拖放会复制输出到 input"]
+    fn reuse_asset_outputs() -> Result<()> {
+        let base = std::env::var("BETTER_CUI_ASSETS_TEST")?;
+        ensure!(base == "http://127.0.0.1:18236");
+        let export = std::env::var("BETTER_CUI_ASSETS_EXPORT")?;
+        let mut a = App::new(
+            json!({"nodes":[], "links":[], "version":0.4}),
+            None,
+            base.clone(),
+        );
+        let ctx = Context::default();
+        let doc = a.doc.clone();
+        let original_tab = a.tabs.id();
+        for _ in 0..3 {
+            tick(&ctx, &mut a, vec![]);
+        }
+        keypress(&ctx, &mut a, Key::A);
+        wait(&ctx, &mut a, |app| {
+            app.assets
+                .as_ref()
+                .is_some_and(|s| s.items.len() == 4 && s.pending.is_none())
+        })?;
+        let target = a.canvas.viewport.left_top() + vec2(125., 135.);
+        let drag = |a: &mut App, label: &str, point: Pos2| -> Result<()> {
+            let mut p = text_control(&ctx, a, label, 0.);
+            if a.assets.as_ref().is_some_and(|s| s.inputs) {
+                // UUID 的文本中心可能越过首张卡片右边界，使用实际裁剪区内的起点。
+                p.x = 68.;
+            }
+            gesture(&ctx, a, p, point);
+            wait(&ctx, a, |app| {
+                app.assets.as_ref().is_some_and(|s| s.placement.is_none())
+            })?;
+            tick(&ctx, a, vec![]);
+            println!("assets_reuse drag={label} status={}", a.status);
+            Ok(())
+        };
+        let mut records = Vec::new();
+        let placed = |a: &App, class: &str| -> Result<String> {
+            let nodes = list(&a.doc["nodes"]);
+            ensure!(
+                a.tabs.id() == original_tab && nodes.len() == 1 && nodes[0]["type"] == class,
+                "未放入 {class} · {}",
+                a.status
+            );
+            let file = crate::upload::input_name(&nodes[0]);
+            ensure!(!file.is_empty());
+            let api = prompt::export_graph(&a.doc, &a.catalog)?;
+            let loader = api
+                .as_object()
+                .and_then(|obj| obj.values().next())
+                .context("空执行图")?;
+            let field = crate::upload::media_field(class).unwrap_or("image");
+            ensure!(
+                loader["class_type"] == class && loader["inputs"][field] == file,
+                "执行图与当前控件不符"
+            );
+            Ok(file.to_owned())
+        };
+        drag(&mut a, "plain_00001_", target)?;
+        records.push(placed(&a, "LoadImage")?);
+        let before = a.doc.clone();
+        let on_node = target + vec2(12., 12.);
+        // 音频放到图片节点须在上传前被拒绝。稍后会正确拖入同一文件，因此必须
+        // 此时立即检查目录，防止后端的同内容去重掩盖过早的上传。
+        let inputs = || -> Result<V> {
+            Ok(backend::http()
+                .get(format!("{base}/internal/files/input"))
+                .call()?
+                .body_mut()
+                .read_json()?)
+        };
+        let files = inputs()?;
+        drag(&mut a, "silent_00001", on_node)?;
+        ensure!(
+            a.doc == before && inputs()? == files && a.tabs.id() == original_tab,
+            "错节点不应写入"
+        );
+        // 第一轮保留提示词的原始色卡拖到同类节点上，须替换文件而不打开新标签。
+        drag(&mut a, "card_00001_", on_node)?;
+        records.push(placed(&a, "LoadImage")?);
+        ensure!(
+            records[1] == "gallery/card_00001_.png [output]" && inputs()? == files,
+            "应直接引用原图"
+        );
+        let input_card = "embedded-card.png";
+        a.history(false);
+        ensure!(a.doc == before);
+        a.history(false);
+        ensure!(a.doc == doc && a.undo.is_empty());
+        for (label, class) in [("silent_00001", "LoadAudio"), ("clip_00001_", "LoadVideo")] {
+            drag(&mut a, label, target)?;
+            records.push(placed(&a, class)?);
+            if class == "LoadVideo" {
+                let prior = inputs()?;
+                drag(&mut a, label, on_node)?;
+                records.push(placed(&a, class)?);
+                ensure!(records[4] == "gallery/clip_00001_.mp4 [output]" && inputs()? == prior);
+                a.history(false);
+                ensure!(placed(&a, class)? == records[3]);
+            }
+            a.history(false);
+            ensure!(a.doc == doc && a.undo.is_empty());
+        }
+        // 隔离服务在 input 提供的原始 PNG 自带提示词。拖到空白时应在新标签打开图，
+        // 不重复上传，即使加载器目录还没刷新也与生成页的文件名无关。
+        let inputs_before = inputs()?;
+        let p = text_control(&ctx, &mut a, "导入", 0.);
+        gesture(&ctx, &mut a, p, p);
+        wait(&ctx, &mut a, |app| {
+            app.assets
+                .as_ref()
+                .is_some_and(|s| s.inputs && s.items.len() == 6)
+        })?;
+        let shelf = a.assets.as_mut().unwrap();
+        // 搜索框也绘制查询词。用不含扩展名的查询，使完整标签只命中实际卡片。
+        shelf.query = "embedded-card".into();
+        shelf.filter();
+        ensure!(shelf.view.len() == 1 && shelf.items[shelf.view[0]].asset.name == input_card);
+        drag(&mut a, input_card, target)?;
+        ensure!(
+            a.tabs.id() != original_tab
+                && list(&a.doc["nodes"]).len() == 2
+                && inputs()? == inputs_before,
+            "未打开导入的工作流 · {}",
+            a.status
+        );
+        serde_json::to_writer(std::fs::File::create_new(export)?, &records)?;
+        println!("assets_reuse copied=3 references=2 rejected=1 input_graph=ok undo=ok");
+        Ok(())
+    }
+
     // 检查独立索引创建的查看器。缩略图始终是占位对象，只有收到原件后才取像素。
     fn preview(ctx: &Context, a: &mut App, size: [usize; 2], rgb: [u8; 3]) -> Result<()> {
         println!("assets_viewer expected={size:?}");
@@ -692,11 +838,17 @@ mod tests {
             let p = text_control(&ctx, a, label, 0.);
             gesture(&ctx, a, p, p);
         };
+        let open = |a: &mut App, label: &str| {
+            let p = text_control(&ctx, a, label, 0.);
+            gesture(&ctx, a, p, p);
+            assert!(a.jobs.viewer.is_none());
+            gesture(&ctx, a, p, p);
+        };
         // 输出节点的执行顺序由服务决定。按服务实际封面检查首项和下一项。
         let output = &a.assets.as_ref().unwrap().items[0];
         ensure!(output.indexed.len() == 2);
         let first = output.asset.name.clone();
-        click(&mut a, &first);
+        open(&mut a, &first);
         let mut expected = [([128, 80], [32, 192, 128]), ([80, 64], [160, 48, 112])];
         if first == "extra_00001_.png" {
             expected.reverse();
@@ -711,21 +863,34 @@ mod tests {
                 .as_ref()
                 .is_some_and(|s| s.inputs && s.items.len() == 100 && s.next.is_some())
         })?;
+        // 前 100 条里没有 fixture-000，但名称足够接近的 97 张也会命中。
+        let shelf = a.assets.as_mut().unwrap();
+        shelf.query = "fixture-000".into();
+        shelf.order = Order::Az;
+        shelf.filter();
+        ensure!(shelf.view.len() == 97);
         click(&mut a, "加载更多");
         wait(&ctx, &mut a, |app| {
             app.assets
                 .as_ref()
                 .is_some_and(|s| s.items.len() == 102 && s.next.is_none())
         })?;
-        click(&mut a, "样片 A.png");
+        let shelf = a.assets.as_mut().unwrap();
+        ensure!(
+            shelf.view.len() == 99 && shelf.items[shelf.view[0]].asset.name == "fixture-000.png"
+        );
+        shelf.query = "样片 A".into();
+        shelf.filter();
+        ensure!(shelf.view.len() == 1);
+        open(&mut a, "样片 A.png");
         preview(&ctx, &mut a, [96, 64], [226, 76, 54])?;
         keypress(&ctx, &mut a, Key::Escape);
         let shelf = a.assets.as_mut().unwrap();
         shelf.query = "fixture-000".into();
         shelf.filter();
-        ensure!(shelf.view.len() == 1);
+        ensure!(shelf.view.len() == 99);
         // 搜索框也会绘制查询词。用含扩展名的标签定位卡片，避免点回输入框。
-        click(&mut a, "fixture-000.png");
+        open(&mut a, "fixture-000.png");
         preview(&ctx, &mut a, [32, 32], [0, 31, 60])?;
         keypress(&ctx, &mut a, Key::Escape);
         // 同名异色文件要由真实指针拖到空图，再经正式导出路径交给后端取像素。

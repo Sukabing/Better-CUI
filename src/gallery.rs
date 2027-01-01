@@ -902,8 +902,7 @@ impl Gallery {
                 )
                 .clicked();
             if let Some(source) = &frame.original
-                && (matches!(source.extension, "png" | "webp")
-                    || crate::graph::video_metadata(source.extension))
+                && crate::graph::metadata_format(source.extension)
                 && ui
                     .button("打开工作流")
                     .on_hover_text("从当前媒体恢复到新标签，不执行任务")

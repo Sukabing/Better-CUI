@@ -140,6 +140,17 @@ fn read_impl(
     native_only: bool,
     startup: decode::Startup,
 ) -> Result<(ColorImage, Original)> {
+    cache(name, reader)?.decode(static_edge, native_only, startup)
+}
+
+/// 在可读工作流的素材上先查元数据。缓存对象独占临时文件；仅预览或拷贝到输入
+/// 时才消费它进行解码，避免因缺少播放组件而拒绝本来可离线恢复的图。
+pub(crate) struct Cached {
+    pub(crate) path: tempfile::TempPath,
+    pub(crate) extension: &'static str,
+}
+
+pub(crate) fn cache(name: &str, reader: impl Read) -> Result<Cached> {
     let extension = extension(name).ok_or_else(|| anyhow::anyhow!("不支持的媒体后缀"))?;
     // 不把整个视频放入内存，先完整落盘再开放选帧和原文件导出。
     let mut tmp = tempfile::Builder::new()
@@ -153,59 +164,78 @@ fn read_impl(
     let n = std::io::copy(&mut reader.take(limit + 1), &mut tmp)?;
     ensure!(n > 0 && n <= limit, "媒体为空或超过当前格式大小上限");
     tmp.flush()?;
-    let path = tmp.into_temp_path();
-    if extension == "webp" && !animation::webp_is_animated(&path)? {
-        let (poster, size) = crate::backend::decode_scaled(&std::fs::read(&path)?, static_edge)?;
-        return Ok((
+    Ok(Cached {
+        path: tmp.into_temp_path(),
+        extension,
+    })
+}
+
+impl Cached {
+    pub(crate) fn preview(self, edge: u32) -> Result<(ColorImage, Original)> {
+        self.decode(edge, internal_only(), decode::Startup::Normal)
+    }
+
+    fn decode(
+        self,
+        static_edge: u32,
+        native_only: bool,
+        startup: decode::Startup,
+    ) -> Result<(ColorImage, Original)> {
+        let Cached { path, extension } = self;
+        if extension == "webp" && !animation::webp_is_animated(&path)? {
+            let (poster, size) =
+                crate::backend::decode_scaled(&std::fs::read(&path)?, static_edge)?;
+            return Ok((
+                poster,
+                Original {
+                    video_tag: None,
+                    path,
+                    size,
+                    extension,
+                    media: None,
+                    frame_starts: vec![],
+                },
+            ));
+        }
+        let mut frame_starts = vec![];
+        let native = match extension {
+            "gif" | "webp" => {
+                let (info, poster, times) = animation::poster(&path, extension == "webp")?;
+                frame_starts = times;
+                Some(Ok((info, poster)))
+            }
+            "mp4" | "m4v" | "mov" => Some(avc::poster(&path).map(|(info, poster, times)| {
+                frame_starts = times;
+                (info, poster)
+            })),
+            "flac" | "wav" | "mp3" | "m4a" | "ogg" | "aac" => Some(audio::poster(&path)),
+            _ => None,
+        };
+        let (info, poster) = if let Some(Ok(pair)) = native {
+            pair
+        } else {
+            if native_only {
+                let reason = native
+                    .and_then(Result::err)
+                    .map_or_else(|| format!("不支持 .{extension}"), |e| format!("{e:#}"));
+                anyhow::bail!("已禁用外部解码器 · {reason}");
+            }
+            let (info, times) = startup.probe(&path)?;
+            frame_starts = times;
+            (info, startup.poster(&path, info, !frame_starts.is_empty())?)
+        };
+        Ok((
             poster,
             Original {
                 video_tag: None,
                 path,
-                size,
+                size: info.size,
                 extension,
-                media: None,
-                frame_starts: vec![],
+                media: Some(info),
+                frame_starts,
             },
-        ));
+        ))
     }
-    let mut frame_starts = vec![];
-    let native = match extension {
-        "gif" | "webp" => {
-            let (info, poster, times) = animation::poster(&path, extension == "webp")?;
-            frame_starts = times;
-            Some(Ok((info, poster)))
-        }
-        "mp4" | "m4v" | "mov" => Some(avc::poster(&path).map(|(info, poster, times)| {
-            frame_starts = times;
-            (info, poster)
-        })),
-        "flac" | "wav" | "mp3" | "m4a" | "ogg" | "aac" => Some(audio::poster(&path)),
-        _ => None,
-    };
-    let (info, poster) = if let Some(Ok(pair)) = native {
-        pair
-    } else {
-        if native_only {
-            let reason = native
-                .and_then(Result::err)
-                .map_or_else(|| format!("不支持 .{extension}"), |e| format!("{e:#}"));
-            anyhow::bail!("已禁用外部解码器 · {reason}");
-        }
-        let (info, times) = startup.probe(&path)?;
-        frame_starts = times;
-        (info, startup.poster(&path, info, !frame_starts.is_empty())?)
-    };
-    Ok((
-        poster,
-        Original {
-            video_tag: None,
-            path,
-            size: info.size,
-            extension,
-            media: Some(info),
-            frame_starts,
-        },
-    ))
 }
 fn time(s: f64) -> String {
     let ticks = (s * 100.).round() as u64;

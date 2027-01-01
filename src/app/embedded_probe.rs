@@ -12,13 +12,19 @@ pub(super) struct Replay {
     images: usize,
     graphs: usize,
     scheduled: bool,
+    // 静音音频查看器仅生成一次波形，启动探测已分别强制采集 FFprobe 与 FFmpeg。
+    // 视频还会在连续播放时启动解码器，仍须在窗口循环中取得独立样本。
+    #[cfg(all(windows, feature = "metrics"))]
+    software_video: bool,
 }
 
 impl App {
     /// 隐藏回放在播放阶段使用子进程时，不能以未采到任何读数当作零显存。
     #[cfg(all(windows, feature = "metrics"))]
     pub(crate) fn embedded_software_probe(&self) -> bool {
-        self.embedded_probe.is_some() && !crate::media::internal_only()
+        self.embedded_probe
+            .as_ref()
+            .is_some_and(|r| r.software_video)
     }
 
     pub(crate) fn embedded_example(
@@ -34,6 +40,9 @@ impl App {
             (read_data(path)?, "打开工作流")
         };
         let (poster, original) = crate::media::local_for_replay(path)?;
+        #[cfg(all(windows, feature = "metrics"))]
+        let software_video = !crate::media::internal_only()
+            && (original.extension != "opus" || original.media.is_some_and(|m| m.video));
         let mut app = Self::new(empty_workflow(), None, String::new());
         app.event(ctx, Event::Catalog(catalog));
         app.event(ctx, Event::Output("6".into(), poster, original, false));
@@ -46,6 +55,8 @@ impl App {
             images: 0,
             graphs: 0,
             scheduled: false,
+            #[cfg(all(windows, feature = "metrics"))]
+            software_video,
         });
         Ok(app)
     }

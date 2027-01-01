@@ -1,6 +1,7 @@
 """默认独立验证 H3 清单拼接，--cpu 通过隔离后端验证插件注册与实际执行。"""
 import argparse
 from array import array
+from fractions import Fraction
 from importlib.util import module_from_spec, spec_from_file_location
 import json
 from pathlib import Path
@@ -34,6 +35,23 @@ def verify_join(path):
     assert len(rgb) == 16 * 3 and rgb[0] > 220 and rgb[2] < 25 and rgb[-1] > 220 and rgb[-3] < 25
     pcm = media("-i", path, "-map", "0:a:0", "-ac", "1", "-ar", "48000", "-f", "s16le", "-")
     assert len(pcm) >= 2 * 2 * 47000
+
+
+def timing_cases(module):
+    """真实 H3 片段对应 52000 点。仅在元数据足以识别尾部填充时启用限制。"""
+    video = dict(start_pts=0, duration="1.0")
+    audio = dict(codec_name="aac", profile="LC", start_pts=0, time_base="1/32000",
+                 sample_rate="32000", duration_ts=52000, nb_frames="52")
+    limit = module._aac_samples
+    assert limit(video, audio) == 52000  # 声音本身可以比视频长，绝不套用视频时长。
+    assert limit(video, dict(audio, time_base="1/90000", duration_ts=146250)) == 52000
+    assert limit(dict(video, start_pts=100), audio) is None
+    for key in ("time_base", "duration_ts", "sample_rate", "nb_frames", "start_pts"):
+        assert limit(video, {k: v for k, v in audio.items() if k != key}) is None
+    for bad in (dict(time_base="0/0"), dict(time_base="N/A"), dict(time_base="1/90000"),
+                dict(nb_frames=51), dict(nb_frames=53), dict(start_pts=1024), dict(start_pts=-1024),
+                dict(profile="HE-AAC"), dict(codec_name="opus"), dict(duration_ts=52224)):
+        assert limit(video, dict(audio, **bad)) is None
 
 
 def preview(path, root):
@@ -142,6 +160,7 @@ def check(root):
     spec = spec_from_file_location("compat_h3", ROOT / "integrations/better_cui_compat/h3.py")
     module = module_from_spec(spec)
     spec.loader.exec_module(module)
+    timing_cases(module)
     cls = module.NODE_CLASS_MAPPINGS["H3ConcatManifest"]
     fields = cls.INPUT_TYPES()
     saved = json.loads((ROOT / "src/saved_widgets.json").read_text("utf8"))["H3ConcatManifest"]
@@ -166,7 +185,27 @@ def check(root):
     assert "16" in report and Path(path) == root / "out/test.mp4"
     first = Path(path).read_bytes()
     verify_join(path)
+    # 两段各 48000 点。未修剪时 AAC 解码的尾包会多出 128 点/段。
+    track, = json.loads(subprocess.check_output([
+        "ffprobe", "-v", "error", "-select_streams", "a:0", "-show_entries",
+        "stream=sample_rate,duration_ts,time_base", "-of", "json", str(path)]))["streams"]
+    assert Fraction(track["time_base"]) * track["duration_ts"] == 2
 
+    # 两段各五帧，末点不在整毫秒上。排除仅把接缝修正但在最终封装再次舍入的情况。
+    fractional = root / "fractional"
+    fractional.mkdir()
+    for name in ("first.mp4", "second.mp4"):
+        media("-f", "lavfi", "-i", "color=s=64x48:r=24:d=0.20", "-f", "lavfi", "-i",
+              "anullsrc=r=48000:cl=mono", "-af", "atrim=end_sample=10000", "-c:v", "libx264",
+              "-threads", "1", "-c:a", "aac", "-movie_timescale", "1000000", fractional / name)
+    cfg = dict(request, segment_dir="fractional", output_dir="timing", filename="submillisecond",
+               manifest_json=json.dumps({"segments": ["first.mp4", "second.mp4"]}))
+    _, out = run(**cfg)["result"]
+    clocks = json.loads(subprocess.check_output(["ffprobe", "-v", "error", "-show_entries",
+                       "stream=duration_ts,time_base", "-of", "json", str(out)]))["streams"]
+    assert len(clocks) == 2 and all(Fraction(s["time_base"]) * s["duration_ts"] == Fraction(10, 24)
+                                    for s in clocks), clocks
+    print("h3_fractional frames=10 samples=20000 seconds=5/12")
     # 文件清单路径、无音轨、单个片段和上游 JSON 都应能独立使用。
     silent = json.dumps({"segments": ["silent.mp4"]})
     (root / "list.json").write_text(silent, "utf8")

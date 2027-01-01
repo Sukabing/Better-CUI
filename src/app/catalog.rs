@@ -89,6 +89,16 @@ impl App {
             self.reconnect = Some(std::mem::take(&mut self.base));
         }
         self.status = format!("离线目录 · {} 个节点类型", info.as_object().unwrap().len());
+        let offline = info
+            .as_object()
+            .unwrap()
+            .values()
+            .filter(|m| m["better_cui_static_only"] == true)
+            .count();
+        if offline > 0 {
+            self.status
+                .push_str(&format!("，含 {offline} 个静态声明 · 插件未核实"));
+        }
         self.catalog = info;
         Ok(())
     }

@@ -1,4 +1,4 @@
-//! 只在用户选择上传或应用遮罩后发送图片或音视频。后端负责同名冲突，使用响应中的实际文件名。
+//! 只在用户选择上传、应用遮罩或拖放复用素材时发送图片或音视频。后端负责同名冲突，使用响应中的实际文件名。
 //! 事件携带原节点快照，上传期间切换画布或改过输入时不写入错误节点。
 use crate::{
     backend::{self, Event},
@@ -92,6 +92,18 @@ pub(crate) fn post(
     mime: &str,
     reader: impl Read + 'static,
 ) -> Result<String> {
+    scoped_post(base, "", name, mime, reader)
+}
+
+/// 素材读取和复制必须使用同一账号。调用方仅传入已配置的后端地址，
+/// 不使用历史任务中提供的网址，也不设置 overwrite。
+pub(crate) fn scoped_post(
+    base: &str,
+    owner: &str,
+    name: &str,
+    mime: &str,
+    reader: impl Read + 'static,
+) -> Result<String> {
     ensure!(
         !name.contains(['"', '\r', '\n', '\\', '/']),
         "文件名包含不支持的字符"
@@ -102,16 +114,23 @@ pub(crate) fn post(
     );
     let end = format!("\r\n--{boundary}--\r\n");
     let body = Cursor::new(header).chain(reader).chain(Cursor::new(end));
-    let desc: V = backend::http()
-        .post(format!("{base}/upload/image"))
-        .header(
-            "Content-Type",
-            format!("multipart/form-data; boundary={boundary}"),
-        )
-        .send(ureq::SendBody::from_owned_reader(body))?
-        .body_mut()
-        .read_json()?;
+    let desc: V =
+        backend::media_request(backend::http().post(format!("{base}/upload/image")), owner)
+            .header(
+                "Content-Type",
+                format!("multipart/form-data; boundary={boundary}"),
+            )
+            .send(ureq::SendBody::from_owned_reader(body))?
+            .body_mut()
+            .read_json()?;
     let name = desc["name"].as_str().context("后端未返回文件名")?;
+    ensure!(
+        !name.trim().is_empty()
+            && !name.contains(['/', '\\', '\0'])
+            && (desc["type"].is_null() || desc["type"] == "input")
+            && (desc["subfolder"].is_null() || desc["subfolder"].is_string()),
+        "后端未返回有效输入文件"
+    );
     let folder = text(&desc["subfolder"]);
     let actual = if folder.is_empty() {
         name.into()
@@ -142,10 +161,15 @@ pub(crate) fn assign(node: &mut V, name: &str) {
 /// 从成功的上传回执或用户拖入的后端素材路径更新下拉选项。这样清预览或撤销重做后，
 /// 按需读取仍能找到新文件。不能把工作流里未经服务确认的任意路径加入白名单。
 pub(crate) fn remember_image(catalog: &mut V, name: &str) {
-    let Some(meta) = catalog.get_mut("LoadImage") else {
+    remember_file(catalog, "LoadImage", name);
+}
+
+pub(crate) fn remember_file(catalog: &mut V, class: &str, name: &str) {
+    let field = media_field(class).unwrap_or("image");
+    let Some(meta) = catalog.get_mut(class) else {
         return;
     };
-    let group = if meta["input"]["required"]["image"].is_null() {
+    let group = if meta["input"]["required"][field].is_null() {
         "optional"
     } else {
         "required"
@@ -153,7 +177,7 @@ pub(crate) fn remember_image(catalog: &mut V, name: &str) {
     let Some(spec) = meta
         .get_mut("input")
         .and_then(|v| v.get_mut(group))
-        .and_then(|v| v.get_mut("image"))
+        .and_then(|v| v.get_mut(field))
     else {
         return;
     };

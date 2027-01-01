@@ -4,7 +4,8 @@ use super::*;
 
 pub(super) struct Member {
     pub(super) asset: Asset,
-    created: String,
+    // 组的日期取最新一项，显示名、执行耗时和覆盖日期取代表文件。
+    meta: search::Meta,
     temporary: bool,
 }
 
@@ -60,6 +61,7 @@ fn parse(base: &str, owner: &str, inputs: bool, value: &V) -> Option<Item> {
         format!("asset-{id}")
     };
     let mut item = Item::new(group, asset.clone(), 1);
+    item.meta = search::Meta::indexed(value);
     // name 只是索引记录的标签，同一服务中不同子目录可以有同名文件。
     // 仅信任后端为加载器提供的 input 相对路径。缺失时仍可按 UUID 浏览原件。
     if inputs
@@ -70,14 +72,10 @@ fn parse(base: &str, owner: &str, inputs: bool, value: &V) -> Option<Item> {
             .filter(|p| placement::safe_input(p))
     {
         item.loader = Some(path.to_owned());
-        if path != name {
-            item.search.push(' ');
-            item.search.push_str(&path.to_lowercase());
-        }
     }
     item.indexed.push(Member {
         asset,
-        created: text(&value["created_at"]).to_owned(),
+        meta: item.meta.clone(),
         temporary,
     });
     Some(item)
@@ -121,7 +119,7 @@ pub(super) fn fetch(
 }
 
 impl Shelf {
-    /// 服务器按时间倒序分页，卡片在最新文件所在的位置固定。组内文件按时间正序，
+    /// 服务按时间倒序分页。组内文件按创建时间正序排列，即使各页时区偏移不同，
     /// 优先最新正式图像或音视频，其次临时预览。跨页发现正式文件时要替换卡片封面。
     pub(super) fn merge(&mut self, items: Vec<Item>) {
         let mut changed = BTreeSet::new();
@@ -145,7 +143,12 @@ impl Shelf {
         }
         for i in changed {
             let item = &mut self.items[i];
-            item.indexed.sort_by(|a, b| a.created.cmp(&b.created));
+            item.indexed.sort_by(|a, b| {
+                a.meta
+                    .created
+                    .cmp(&b.meta.created)
+                    .then_with(|| a.asset.name.cmp(&b.asset.name))
+            });
             let cover = item
                 .indexed
                 .iter()
@@ -155,7 +158,8 @@ impl Shelf {
                 .unwrap();
             item.asset = cover.asset.clone();
             item.count = item.indexed.len() as u64;
-            item.search = item.asset.name.to_lowercase();
+            item.meta = cover.meta.clone();
+            item.meta.created = item.indexed.last().unwrap().meta.created;
         }
     }
 }

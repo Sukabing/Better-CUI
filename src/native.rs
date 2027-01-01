@@ -927,18 +927,29 @@ pub fn dialog_probe(cpu: Cpu, app: App) -> Result<()> {
 }
 
 /// 和正式窗口一样提交像素。隐藏期间只注入回放自身的指针事件。
-/// 默认仍要求进程内解码。WebM / MKV 的首帧来自 FFmpeg 的软件解码路径，
+/// 默认仍要求进程内解码。WebM / MKV 的首帧和 Opus 波形来自 FFmpeg 软件解码，
 /// 仅在显式选择该模式时允许。探测、首帧、连续播放的进程和前端各自验收。
 pub fn embedded_probe(path: &Path, catalog: &Path, software: bool, execution: bool) -> Result<()> {
     if software {
         anyhow::ensure!(
             matches!(
                 path.to_str().and_then(crate::media::extension),
-                Some("webm" | "mkv")
+                Some("webm" | "mkv" | "opus")
             ) && !crate::media::internal_only(),
-            "仅 WebM 或 MKV 支持此回放模式，请先取消 BETTER_CUI_INTERNAL_ONLY=1"
+            "仅 WebM、MKV 或 Opus 支持此回放模式，请先取消 BETTER_CUI_INTERNAL_ONLY=1"
         );
-        println!("poster_decoder=ffmpeg_cpu gpu_scope=frontend_ffprobe_poster_playback_separate");
+        if path
+            .extension()
+            .is_some_and(|s| s.eq_ignore_ascii_case("opus"))
+        {
+            println!(
+                "poster_decoder=ffmpeg_cpu gpu_scope=frontend_ffprobe_waveform_separate muted=true"
+            );
+        } else {
+            println!(
+                "poster_decoder=ffmpeg_cpu gpu_scope=frontend_ffprobe_poster_playback_separate"
+            );
+        }
     } else {
         anyhow::ensure!(
             crate::media::internal_only(),

@@ -5,6 +5,7 @@
 """
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
+from fractions import Fraction
 import json
 import os
 from pathlib import Path, PureWindowsPath
@@ -199,10 +200,33 @@ def _input():
             "-max_streams", "2", "-max_pixels", str(_MAX_PIXELS), "-threads", "2"]
 
 
+def _aac_samples(video, audio):
+    """只处理从零开始、含单包编码延迟的常规 AAC-LC。缺少可靠时序时沿用原解码结果。"""
+    if (audio.get("codec_name") != "aac" or audio.get("profile") != "LC"
+            or audio.get("start_pts") != 0 or video.get("start_pts") != 0):
+        return None
+    try:
+        clock = Fraction(audio["time_base"])
+        ticks = int(audio["duration_ts"])
+        rate = int(audio["sample_rate"])
+        packets = int(audio["nb_frames"])
+    except (KeyError, ValueError, TypeError, ZeroDivisionError, OverflowError):
+        return None
+    # 只信音轨自身的有理数时长，不用视频长度、容器总时长或六位小数反推。
+    # 典型 MP4 首包的 1024 点由解码器按 edit list 跳过。仅当剩余整包长度
+    # 比声明多出不足一包时限制尾端。不能再次剪头、补齐短流或截去真实的长音轨。
+    samples = clock * ticks * rate
+    if (clock > 0 and ticks > 0 and 0 < rate <= 384000 and samples.denominator == 1
+            and samples <= _MAX_SECONDS * rate and 0 < (packets - 1) * 1024 - samples < 1024):
+        return int(samples)
+    return None
+
+
 def _probe(path, deadline):
     """只读流信息，先完成全清单预检，再允许耗时的逐帧计数。"""
     fields = ("codec_type,codec_name,width,height,pix_fmt,sample_aspect_ratio,"
-              "avg_frame_rate,sample_rate,channels,channel_layout,nb_frames,duration")
+              "avg_frame_rate,sample_rate,channels,channel_layout,nb_frames,duration,"
+              "time_base,start_pts,duration_ts,profile")
     data = json.loads(_run(["ffprobe", "-v", "error", "-max_alloc", str(_MAX_ALLOC), *_input(),
                             "-show_entries", f"stream={fields}:format=duration", "-of", "json",
                             "-i", str(path)], deadline))
@@ -222,9 +246,11 @@ def _probe(path, deadline):
     durations = [float(item["duration"]) for item in [*streams, data.get("format", {})]
                  if item.get("duration") not in (None, "N/A")]
     _require(durations and all(0 < x <= _MAX_SECONDS for x in durations), "媒体时长无效或超限")
-    signature = tuple({k: val for k, val in s.items() if k not in ("nb_frames", "duration")}
+    # 片段时长、时间基和编码延迟只用于各自的解码，不能加入跨片段的流签名。
+    timing = {"nb_frames", "duration", "time_base", "start_pts", "duration_ts", "profile"}
+    signature = tuple({k: val for k, val in s.items() if k not in timing}
                       for s in [v, *audio])
-    return signature, int(frames), max(durations), pixels
+    return signature, int(frames), max(durations), pixels, _aac_samples(v, audio[0]) if audio else None
 
 
 def _verify_frames(path, expected, deadline):
@@ -240,12 +266,13 @@ def _concat(clips, dst, verify, deadline):
     """逐个输入解码。路径永不写入滤镜表达式或 concat 列表，避免转义歧义。"""
     signature = None
     counts = []
+    sample_limits = []
     total_pixels = 0
     total_seconds = 0.
     args = ["ffmpeg", "-v", "error", "-max_alloc", str(_MAX_ALLOC),
             "-xerror", "-nostdin", "-n", "-filter_complex_threads", "1"]
     for path in clips:
-        current, count, duration, pixels = _probe(path, deadline)
+        current, count, duration, pixels, samples = _probe(path, deadline)
         if signature is None:
             signature = current
         _require(signature == current, "各片段的流参数不一致")
@@ -255,6 +282,7 @@ def _concat(clips, dst, verify, deadline):
         # concat 会同时打开所有输入。除逐帧上限外，限制多个解码器共同持有的画面规模。
         _require(total_pixels <= _MAX_INPUT_PIXELS, "同时打开的片段总像素超限，请分批拼接")
         counts.append(count)
+        sample_limits.append(samples)
         args.extend([*_input(), "-hwaccel", "none", "-i", str(path)])
     if verify:
         for path, count in zip(clips, counts):
@@ -266,7 +294,11 @@ def _concat(clips, dst, verify, deadline):
         filters.append(f"[{i}:v:0]setpts=PTS-STARTPTS[v{i}]")
         inputs.append(f"[v{i}]")
         if audio:
-            filters.append(f"[{i}:a:0]asetpts=PTS-STARTPTS[a{i}]")
+            # concat 按最长流推进到下一段。AAC 尾部填充必须在此之前去掉，
+            # 否则每段多出的几毫秒会累积，最后统一裁切也无法复原内部接缝。
+            limit = sample_limits[i]
+            trim = f"atrim=end_sample={limit}," if limit is not None else ""
+            filters.append(f"[{i}:a:0]{trim}asetpts=PTS-STARTPTS[a{i}]")
             inputs.append(f"[a{i}]")
     filters.append("".join(inputs) + f"concat=n={len(clips)}:v=1:a={int(audio)}[v]" +
                    ("[a]" if audio else ""))
@@ -274,8 +306,11 @@ def _concat(clips, dst, verify, deadline):
                  "-threads", "2", "-crf", "18", "-fps_mode", "passthrough"])
     if audio:
         args.extend(["-map", "[a]", "-c:a", "aac"])
-    _run([*args, "-map_metadata", "-1", "-movflags", "+faststart", str(dst)], deadline)
-    output, actual, _, _ = _probe(dst, deadline)
+    # 毫秒时间基会将 10 / 24 秒的时间线量化到 417 ms。微秒时间基的舍入误差
+    # 小于半个音频采样点，可把精确的段末时长保留到最终 MP4 的编辑列表。
+    _run([*args, "-map_metadata", "-1", "-movflags", "+faststart",
+          "-movie_timescale", "1000000", str(dst)], deadline)
+    output, actual, _, _, _ = _probe(dst, deadline)
     _require(actual == frames and len(output) == len(signature), "拼接结果的帧数或音轨不符")
     if verify:
         _verify_frames(dst, frames, deadline)

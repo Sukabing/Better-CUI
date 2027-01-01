@@ -561,3 +561,73 @@ fn preview_input_roundtrip() -> Result<()> {
     );
     Ok(())
 }
+
+/// 预期数据来自发给原版后端的请求，不能由待测读取器反推。还要经过缓存副本、
+/// 查看器入口和正式执行图导出，覆盖无扩展名临时文件和只存 prompt 的情况。
+#[test]
+#[ignore = "由 scripts/compat/audio_workflow.py 提供原版 ComfyUI 输出"]
+fn audio_metadata_live() -> Result<()> {
+    let root = std::path::PathBuf::from(
+        std::env::var_os("BETTER_CUI_AUDIO_CASES").context("缺少音频样本")?,
+    );
+    let read =
+        |name: &str| -> Result<V> { Ok(serde_json::from_slice(&std::fs::read(root.join(name))?)?) };
+    let cases = read("cases.json")?;
+    let catalog = read("catalog.json")?;
+    let mut seen = std::collections::BTreeSet::new();
+    for c in list(&cases) {
+        let file = text(&c["file"]);
+        let path = root.join(file);
+        let bytes = std::fs::read(&path)?;
+        let canvas = !c["workflow"].is_null();
+        let expected = if canvas { &c["workflow"] } else { &c["prompt"] };
+        assert_eq!(&read_data(&path)?, expected, "{file}");
+        let (_, source) = crate::media::local(&path)?;
+        assert!(source.media.is_some_and(|info| info.has_audio()));
+        assert_eq!(std::fs::read(&source.path)?, bytes);
+        assert!(seen.insert((source.extension, canvas)));
+        let mut app = App::new(empty_workflow(), None, String::new());
+        app.event(&Context::default(), Event::Catalog(catalog.clone()));
+        app.open_preview_graph(&source)?;
+        verify_links(&app.doc)?;
+        assert!(
+            app.tab_count() == 2 && app.path.is_none() && app.serial == 0 && app.saved.is_null()
+        );
+        if canvas {
+            assert_eq!(&app.doc, expected, "{file}");
+        }
+        assert_eq!(
+            prompt::export_graph(&app.doc, &catalog)?,
+            c["prompt"],
+            "{file}"
+        );
+        if file == "workflow.flac" {
+            let ctx = Context::default();
+            let mut editor = App::new(empty_workflow(), None, String::new());
+            for _ in 0..3 {
+                tick(&ctx, &mut editor, vec![]);
+            }
+            for _ in 0..2 {
+                drop_image(&ctx, &mut editor, &path);
+            }
+            assert_eq!(editor.tab_count(), 2);
+            for label in ["文件", "查看工作流原音频", "打开工作流"] {
+                let pos = text_control(&ctx, &mut editor, label, 0.);
+                gesture(&ctx, &mut editor, pos, pos);
+                wait_media(&ctx, &mut editor);
+                tick(&ctx, &mut editor, vec![]);
+            }
+            assert!(
+                editor.tab_count() == 3
+                    && editor.path.is_none()
+                    && editor.saved.is_null()
+                    && editor.serial == 0
+            );
+            assert_eq!(&editor.doc, expected);
+        }
+        assert_eq!(std::fs::read(path)?, bytes);
+    }
+    assert_eq!(seen.len(), 6);
+    println!("audio_metadata_live files=6 graphs=6 submitted=0");
+    Ok(())
+}
