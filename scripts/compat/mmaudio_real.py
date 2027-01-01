@@ -102,7 +102,7 @@ def stage(work, args):
             target.parent.mkdir(parents=True, exist_ok=True)
             target.write_bytes(bundle.read(entry))
     if args.workflow:
-        stage_vhs(plugins)
+        stage_vhs(plugins, args.vhs_exact)
     local = plugins / "better_cui_compat"
     local.mkdir()
     for name in ("__init__.py", "mmaudio.py", "h3.py", "story.py"):
@@ -157,7 +157,7 @@ VHS = "ComfyUI-VideoHelperSuite"
 VHS_HASH = "87f7e3e56ed25d761426969d6a9f50079606779decdaa9af4438c30f320e85b9"
 
 
-def stage_vhs(plugins):
+def stage_vhs(plugins, exact=False):
     """核对文件名和内容，防止从测试环境复制额外节点、缓存和本地改动。"""
     root = SERVICE.parent / "custom_nodes" / VHS
     files = {}
@@ -169,6 +169,10 @@ def stage_vhs(plugins):
     directory = b"".join(k.encode() + b"\0" + hashlib.sha256(files[k]).digest() for k in sorted(files))
     if hashlib.sha256(directory).hexdigest() != VHS_HASH:
         raise RuntimeError("请先用 scripts/compat/stage_vhs.py 准备未修改的 VHS 测试包")
+    if exact:
+        from vhs_exact import transform
+        files = transform(files)
+        print("vhs_exact enabled=1 isolated=1", flush=True)
     for name, data in files.items():
         path = plugins / VHS / name
         path.parent.mkdir(parents=True, exist_ok=True)
@@ -276,7 +280,7 @@ def decode_audio(path):
     return array("f", pcm)
 
 
-def minute_tracks(path, reference, video, sound, preview):
+def minute_tracks(path, reference, video, sound, preview, *, exact=False):
     """按原生轨道时间基计算尾差。单独核对两个有损音轨在九个时间窗的内容。"""
     import numpy as np
 
@@ -296,8 +300,8 @@ def minute_tracks(path, reference, video, sound, preview):
         raise ValueError("视频实际时长不等于 60 秒")
     ticks = int(sound["duration_ts"]) * Fraction(sound["time_base"]) * 44100
     delta = ticks - len(reference)
-    # VHS -shortest 以完整 AAC 帧终止，可能截掉不足一个编码帧。兼容混流严格对齐。
-    if delta.denominator != 1 or not (-1023 if preview else 0) <= delta <= 0:
+    # 仅原版 VHS 对照组允许 -shortest 截尾，修复后的预览和正式成片必须逐点等长。
+    if delta.denominator != 1 or not (-1023 if preview and not exact else 0) <= delta <= 0:
         raise ValueError(f"音轨长度误差超出允许范围，偏差 {delta} 个采样点")
     decoded = decode_audio(path)
     if not 0 <= len(decoded) - ticks < 1024 or not all(map(math.isfinite, decoded)):
@@ -336,7 +340,7 @@ def minute_tracks(path, reference, video, sound, preview):
         raise ValueError("AAC 与 FLAC 对应时窗的波形相关程度过低")
 
 
-def check_vhs(outputs, ids, work, account, movie, reference, seconds):
+def check_vhs(outputs, ids, work, account, movie, reference, seconds, *, exact=False):
     """VHS 用缩放后的帧重新编码，兼容混流则复用源视频。两条通路应分别在历史中出现。"""
     audio, combine, _, _, preview = ids
     if (outputs[preview]["text"] != [str(movie)] or not outputs[audio]["audio"]
@@ -360,7 +364,9 @@ def check_vhs(outputs, ids, work, account, movie, reference, seconds):
                 or abs(float(sound["duration"]) - seconds) > .1):
             raise ValueError("VHS 或混流输出的分辨率、帧数或音频格式不符")
         if seconds == 60:
-            minute_tracks(path, reference, video, sound, path == downloaded)
+            minute_tracks(path, reference, video, sound, path == downloaded, exact=exact)
+        elif exact and int(sound["duration_ts"]) * Fraction(sound["time_base"]) * 44100 != len(reference):
+            raise ValueError("短片音轨时长未保留完整样本")
     if seconds == 60:
         # 另一条 VHS 分支对图像做缩放和重编码，只对兼容混流分支核对压缩包。
         def digest(path):
@@ -456,7 +462,7 @@ def execute(work, account, server, precision, args):
     if ids:
         if set(ids) != set(outputs):
             raise ValueError("时间线历史的输出节点集合不符")
-        check_vhs(outputs, ids, work, account, work / "output" / path, samples, seconds)
+        check_vhs(outputs, ids, work, account, work / "output" / path, samples, seconds, exact=args.vhs_exact)
     if args.export_minute:
         # 只发布已核对的合成媒体。VHS 写入的执行参数来自脱敏后重新构建的请求。
         # 复测时严禁覆盖已有输出，目录不包含任何服务日志、配置或原工作流。
@@ -475,6 +481,7 @@ def main():
     parser.add_argument("--plugin-zip", type=Path, help="固定提交的官方 ZIP")
     parser.add_argument("--vocoder-config", type=Path, help="单独存放的官方 BigVGAN 配置，校验固定摘要")
     parser.add_argument("--workflow", type=Path, help="本地 MMAudio 时间线兼容副本，启用脱敏的 VHS 全图验证")
+    parser.add_argument("--vhs-exact", action="store_true", help="在本次隔离服务中应用 VHS 逐采样点混流，要求音轨等长")
     parser.add_argument("--minute", action="store_true", help="核对五段时间边界并测试一分钟合成片，需指定 --workflow")
     parser.add_argument("--temp-root", type=Path, default=ROOT / "target", help="本次独立服务使用的临时父目录")
     parser.add_argument("--exe", type=Path, help="用于导出副本 API 的 Better-CUI 可执行文件")
@@ -485,6 +492,8 @@ def main():
     args = parser.parse_args()
     if args.export_minute and (not args.minute or args.export_minute.exists()):
         parser.error("--export-minute 仅支持 --minute 且需要指定不存在的新目录")
+    if args.vhs_exact and not args.workflow:
+        parser.error("--vhs-exact 需要 --workflow")
     if args.minute and not args.workflow:
         parser.error("--minute 需同时提供 --workflow 和 --exe")
     if bool(args.workflow) != bool(args.exe):

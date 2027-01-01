@@ -15,7 +15,18 @@ pub(crate) fn targets(g: &V, id: u64) -> Result<Vec<Endpoint>> {
         .map(|(i, n)| (&n["id"], i))
         .collect();
     let ids = list(&point["linkIds"]);
-    ensure!(!ids.is_empty(), "分线点没有已连接的下游");
+    if ids.is_empty() {
+        // 悬空线不写入 linkIds。只在命中纯悬空点时解析 parentId 树，
+        // 不能把首条下游的类型当成所有其它输入的类型。
+        let mut targets = vec![];
+        for f in Routes::read(g)?.floating {
+            if !f.out() && f.path.contains(&id) {
+                targets.push(f.start(g)?.fixed(g)?[0]);
+            }
+        }
+        ensure!(!targets.is_empty(), "分线点没有已连接的下游");
+        return Ok(targets);
+    }
     ids.iter()
         .map(|key| {
             let edge = edges.get(key).context("分线点引用的连线已移除")?;
@@ -35,6 +46,14 @@ pub(crate) fn targets(g: &V, id: u64) -> Result<Vec<Endpoint>> {
 pub(crate) fn replace(g: &mut V, id: u64, source: Endpoint) -> Result<bool> {
     verify_links(g)?;
     let mut routes = Routes::read(g)?;
+    if routes
+        .floating
+        .iter()
+        .any(|f| !f.out() && f.path.contains(&id))
+    {
+        floating::connect_inputs(g, routes, id, source)?;
+        return Ok(true);
+    }
     let ends = targets(g, id)?;
     let src = endpoint_id(g, source, true).clone();
     let kind = endpoint_port(g, source, true)["type"].clone();

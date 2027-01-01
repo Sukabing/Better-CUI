@@ -111,9 +111,13 @@ impl<'a> Pending<'a> {
             return None;
         }
         let out = self.start.want_output();
+        // 一个普通输出落在纯悬空输入树上，按圆点而非某条线的 ID 取下游。
+        // 末端可能同时连接多个输入，共用根点也可能没有自己的悬空线头。
+        let reconnect = mark.branches == 0 && matches!(self.start, LinkStart::Output(_));
         // 两根悬空线接合必须保留各自的完整路径，不能退化为从普通节点新建。
         if let Some(tip @ LinkStart::Floating(id, (idx, slot), side)) = mark.resume
             && side == out
+            && !reconnect
         {
             let port = Port { idx, slot, out, at };
             self.rank(port)?;
@@ -124,13 +128,13 @@ impl<'a> Pending<'a> {
             };
             return Some((port, action));
         }
-        if mark.branches == 0 || matches!(self.start, LinkStart::Floating(..)) {
+        if (mark.branches == 0 && !reconnect) || matches!(self.start, LinkStart::Floating(..)) {
             return None;
         }
         let reverse = if out {
             LinkStart::Branch(mark.piece, true)
         } else {
-            if mark.root && crate::routes::origin(self.g, mark.piece).ok()? == end {
+            if !reconnect && mark.root && crate::routes::origin(self.g, mark.piece).ok()? == end {
                 return None;
             }
             LinkStart::Upstream(mark.id)

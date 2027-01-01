@@ -1728,6 +1728,7 @@ impl App {
             Action::Connect(..)
                 | Action::Relink(..)
                 | Action::Detach(..)
+                | Action::DisconnectPort(..)
                 | Action::DeleteWires
                 | Action::Delete
                 | Action::Join(..)
@@ -1738,6 +1739,7 @@ impl App {
             Action::Connect(..)
                 | Action::Relink(..)
                 | Action::Detach(..)
+                | Action::DisconnectPort(..)
                 | Action::DeleteWires
                 | Action::Delete
                 | Action::Join(..)
@@ -1972,6 +1974,20 @@ impl App {
                     *self.edit() = next;
                     self.canvas.points.clear();
                 }
+            }
+            Action::DisconnectPort(index, slot, out) => {
+                // 端口可同时包含普通线和分线点上的悬空线。先核对完整变更，
+                // 再记录一次撤销，保留未受影响的分线点选区。
+                let Some((next, count)) =
+                    crate::canvas::disconnect_port(&self.doc, self.sub, index, slot, out)?
+                else {
+                    return Ok(());
+                };
+                self.checkpoint();
+                let points = crate::routes::point_ids(&next);
+                self.canvas.points.retain(|id| points.contains(id));
+                *self.edit() = next;
+                self.status = format!("已断开 {count} 条连线 · Ctrl+Z 撤销");
             }
             Action::Detach(id) => {
                 self.checkpoint();

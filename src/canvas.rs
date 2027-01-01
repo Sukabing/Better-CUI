@@ -14,6 +14,8 @@ mod badges;
 mod camera;
 pub(crate) mod colors;
 pub(crate) mod dense;
+mod disconnect_port;
+pub(crate) use disconnect_port::disconnect_port;
 mod fold;
 mod hand;
 pub(crate) mod links;
@@ -395,6 +397,8 @@ pub enum Action {
     Connect(Endpoint, Endpoint),
     Relink(LinkStart, Endpoint),
     Detach(V),
+    // Ctrl+Alt 操作的是端口上的全部连接，包含未绘制的隐藏边和已有线头。
+    DisconnectPort(usize, usize, bool),
     Delete,
     Preview(String, crate::gallery::GridHit),
     Inspect,
@@ -1029,6 +1033,8 @@ pub struct Canvas {
     pub(crate) revealed: Option<(usize, usize, usize)>,
     // 鼠标按下时的 Ctrl 决定是否框选。起拖后再按 Ctrl 只暂停携带组内成员。
     group_press_ctrl: bool,
+    // 记录按下时的端口。断线后布局可能改变，松手不能再次触发下层控件。
+    break_press: Option<Port>,
     group_motion: Option<GroupMotion>,
     drag: Option<Drag>,
 }
@@ -1068,6 +1074,7 @@ impl Default for Canvas {
             empty_click: None,
             revealed: None,
             group_press_ctrl: false,
+            break_press: None,
             group_motion: None,
             drag: None,
         }
@@ -1176,6 +1183,7 @@ impl Canvas {
         self.drag = None;
         self.group_motion = None;
         self.group_press_ctrl = false;
+        self.break_press = None;
         self.editing = None;
         self.fields.clear();
         self.hover_media = None;
@@ -3090,18 +3098,41 @@ impl Canvas {
         // 原版在按下时就复制，不能等到 egui 达到拖动阈值再读取 Alt。
         // 保留空格平移、端口改线、曲线分线和 Ctrl+Alt 组合的既有优先级。
         let primary = egui::PointerButton::Primary;
-        if let Some(ctrl) = ui.input(|i| {
+        if let Some((origin, pressed)) = ui.input(|i| {
             i.events.iter().rev().find_map(|e| match e {
                 egui::Event::PointerButton {
+                    pos,
                     button,
                     pressed: true,
                     modifiers,
-                    ..
-                } if *button == primary => Some(modifiers.command || modifiers.ctrl),
+                } if *button == primary => Some((*pos, *modifiers)),
                 _ => None,
             })
         }) {
-            self.group_press_ctrl = ctrl;
+            self.group_press_ctrl = pressed.command || pressed.ctrl;
+            self.break_press = None;
+            // LiteGraph 在按下时断开，而非等到拖过阈值或松开。只响应裸露的
+            // 普通端口，子图边界、空格平移、手形工具和 Ctrl+Alt+Shift 保持原行为。
+            if self.drag.is_none()
+                && self.group_press_ctrl
+                && pressed.alt
+                && !pressed.shift
+                && (res.is_pointer_button_down_on() || res.clicked_by(primary))
+                && !ui.input(|i| i.key_down(egui::Key::Space))
+                && let Some(pt) = socket(origin)
+                && let Some(index) = pt.idx
+            {
+                self.empty_click = None;
+                self.break_press = Some(pt);
+                actions.push(Action::DisconnectPort(index, pt.slot, pt.out));
+            }
+        }
+        let breaking = self.break_press;
+        if !ui.input(|i| i.pointer.primary_down() && i.focused) {
+            self.break_press = None;
+        }
+        if breaking.is_some() && res.clicked_by(primary) {
+            return actions;
         }
         if self.drag.is_none()
             && (res.is_pointer_button_down_on() || res.clicked_by(primary))
@@ -3489,6 +3520,20 @@ impl Canvas {
                     || ui.input(|i| i.key_down(egui::Key::Space))
                 {
                     Drag::Pan
+                } else if let Some(src) = breaking
+                    && res.drag_started_by(primary)
+                {
+                    // 修饰键可以在按住鼠标时松开，仍从刚断开的端口发起新连线。
+                    keep_groups = true;
+                    let end = (src.idx, src.slot);
+                    Drag::Wire(
+                        if src.out {
+                            LinkStart::Output(end)
+                        } else {
+                            LinkStart::Input(end)
+                        },
+                        src.at,
+                    )
                 } else if marquee
                     && !mods.alt
                     && socket(at).is_none()

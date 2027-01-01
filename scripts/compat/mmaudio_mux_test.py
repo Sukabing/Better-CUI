@@ -234,6 +234,20 @@ class Mux(unittest.TestCase):
         self.assertEqual(hashlib.sha256(self.source.read_bytes()).digest(), self.original)
         self.assertFalse(list(self.outputs.glob(".mmaudio-*")))
 
+    def test_fractional_duration(self):
+        # 37 帧、24 fps 的 48 kHz 音轨有 74000 点。毫秒时基会截去 32 点。
+        src = self.inputs / "fractional.mp4"
+        ffmpeg("-f", "lavfi", "-i", "color=s=64x64:r=24", "-frames:v", "37",
+               "-c:v", "libx264", "-threads", "1", src)
+        audio = {"waveform": torch.zeros(1, 1, 74000), "sample_rate": 48000}
+        path = self.mux(source_video=src.name, audio=audio)
+        self.assertEqual(video_hash(src), video_hash(path))
+        sound, = json.loads(subprocess.check_output([
+            "ffprobe", "-v", "error", "-select_streams", "a", "-show_streams", "-of", "json", path
+        ], timeout=30))["streams"]
+        self.assertEqual((sound["time_base"], sound["start_pts"], sound["duration_ts"]),
+                         ("1/48000", 0, 74000))
+
     def test_tracks(self):
         before = video_hash(self.source)
         for keep in (False, True):

@@ -9,7 +9,7 @@ pub(super) const MAX_PATH_ITEMS: usize = 1_000_000;
 #[derive(Clone)]
 pub struct Floating {
     pub link: V,
-    /// 按照 parentId 的根到末端排列。固定端为输入时接通后按线的方向反转。
+    /// 按照 parentId 的根到末端排列。断开输出后可能有一组输入共用同一路径。
     pub path: Vec<u64>,
 }
 impl Floating {
@@ -75,7 +75,12 @@ pub(super) fn read(
             "悬空端标记错误"
         );
         let tip = positive(&l["parentId"])?;
-        ensure!(tips.insert(tip, out).is_none(), "多个悬空端共用同一末端");
+        // LLink.disconnect 保留原有路径。一个输出仍只能有一个悬空末端，
+        // 但从同一输出断开的多个下游输入可以指向同一枚末端圆点。
+        ensure!(
+            tips.insert(tip, out).is_none_or(|prior| !out && !prior),
+            "悬空末端方向冲突或重复"
+        );
         let source = (slot(l, i), slot(l, i + 1));
         let mut at = Some(tip);
         let mut path = vec![];
@@ -90,8 +95,9 @@ pub(super) fn read(
                 ensure!(out && *src == source, "悬空路径与普通连线来源冲突");
             }
             let owner = (out, source);
+            let previous = *fixed.entry(id).or_insert(owner);
             ensure!(
-                *fixed.entry(id).or_insert(owner) == owner,
+                previous == owner || (!out && !previous.0),
                 "悬空路径起点冲突"
             );
             path.push(id);
@@ -130,8 +136,8 @@ pub(super) fn index(
         }
         ensure!(
             tips.insert(prev.context("悬空连线没有位置")?, f.out())
-                .is_none(),
-            "悬空末端重复"
+                .is_none_or(|prior| !f.out() && !prior),
+            "悬空末端方向冲突或重复"
         );
     }
     Ok(tips)
@@ -224,6 +230,47 @@ pub fn park(doc: &V, sub: Option<usize>, start: LinkStart, at: Pos2) -> Result<(
     Ok((g, id))
 }
 
+/// 从普通输出拖到悬空输入所在的圆点时，接回经过命中点的所有下游。
+/// 命中祖先保留各分支；命中末端时只取该点及后缀，旧前缀可能仍被其它线头引用。
+pub(super) fn connect_inputs(
+    g: &mut V,
+    mut routes: Routes,
+    id: u64,
+    source: Endpoint,
+) -> Result<()> {
+    let mut paths: HashMap<_, _> = list(&g["links"])
+        .iter()
+        .zip(routes.paths)
+        .map(|(edge, path)| (key(slot(edge, 0)), path))
+        .collect();
+    let mut seen = HashSet::new();
+    // 与用户在画布依次接线一样，先分配新边号、清理被替换的边，再重建点的引用。
+    // 调用方始终在工作副本执行。遇到重复目标或不兼容的端口时整次回滚。
+    for f in std::mem::take(&mut routes.floating) {
+        if !f.out()
+            && let Some(at) = f.path.iter().position(|&p| p == id)
+        {
+            let target = f.start(g)?.fixed(g)?[0];
+            ensure!(seen.insert(target), "悬空分支重复指向同一输入");
+            wire(g, source, target)?;
+            paths.insert(key(input_link(g, target)), f.path[at..].to_vec());
+        } else {
+            routes.floating.push(f);
+        }
+    }
+    ensure!(!seen.is_empty(), "悬空输入已变化");
+    routes.paths = list(&g["links"])
+        .iter()
+        .map(|edge| {
+            paths
+                .remove(&key(slot(edge, 0)))
+                .context("重接后连线路径缺失")
+        })
+        .collect::<Result<_>>()?;
+    routes.write(g)?;
+    verify_links(g)
+}
+
 /// 接通时把路径交给新建的执行边。被替换输入原有的边可能和它共用父点，
 /// 必须按边号重建路径，不能沿用删除前的数组下标。
 pub fn finish(g: &mut V, id: u64, end: Endpoint, other: Option<u64>) -> Result<()> {
@@ -233,6 +280,18 @@ pub fn finish(g: &mut V, id: u64, end: Endpoint, other: Option<u64>) -> Result<(
         .iter()
         .position(|f| f.link["id"] == id)
         .context("悬空线已不存在")?;
+    if other.is_none() && !routes.floating[idx].out() {
+        let tip = *routes.floating[idx].path.last().context("找不到悬空端")?;
+        if routes
+            .floating
+            .iter()
+            .enumerate()
+            .any(|(i, f)| i != idx && f.path.first() == routes.floating[idx].path.first())
+        {
+            // 同一悬空树上拖动一个手柄时不能反转公共路径，否则其它分支会丢失父点。
+            return connect_inputs(g, routes, tip, end);
+        }
+    }
     let f = routes.floating.remove(idx);
     let fixed = f.start(g)?.fixed(g)?[0];
     let out = f.out();

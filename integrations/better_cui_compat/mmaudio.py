@@ -346,7 +346,8 @@ def _mux(audio, source_video, output_name, audio_bitrate, keep_original_audio, i
             "-ar", str(rate), "-ac", str(len(wave)), "-i", "pipe:0",
             "-map", "0:V:0", "-map", "1:a:0", "-c:v", "copy", "-c:a:0", "aac",
             "-b:a:0", audio_bitrate.lower(), "-disposition:a:0", "default",
-            "-map_metadata", "-1", "-map_chapters", "-1"]
+            # 非整毫秒的有效长度也要保留。与 Rust 本地混流使用同一 MP4 时基。
+            "-movie_timescale", "1000000", "-map_metadata", "-1", "-map_chapters", "-1"]
     if keep_original_audio:
         args.extend(["-map", "0:a:0?", "-c:a:1", "copy", "-disposition:a:1", "0"])
 

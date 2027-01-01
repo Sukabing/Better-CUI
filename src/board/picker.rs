@@ -1,5 +1,6 @@
 //! 固定图库选图器。窗口持有草稿和当前页缩略图，确认时才作为一次编辑
 //! 写回。取消、翻页与切换文档直接释放接收端，迟到的响应无法改动新页面。
+mod tags;
 use super::filter::Filter;
 use super::posts::{self, Format, Post, Query};
 use super::settings::Settings;
@@ -71,6 +72,7 @@ pub struct Picker {
     has_next: bool,
     request: Option<Request>,
     items: Vec<Post>,
+    edits: tags::Edits,
     textures: Vec<Option<TextureHandle>>,
     // 选图按页码和页内顺序输出，与原版读取网格顺序一致，跨页不保留图片。
     chosen: BTreeMap<(u32, usize, String), Post>,
@@ -114,6 +116,7 @@ impl Picker {
             has_next: false,
             request: None,
             items: vec![],
+            edits: Default::default(),
             textures: vec![],
             chosen: Default::default(),
             status: "输入标签，多个标签用逗号分隔。".into(),
@@ -247,6 +250,7 @@ impl Picker {
             self.active = None;
             self.items.clear();
             self.chosen.clear();
+            self.edits = Default::default();
             self.textures.clear();
             self.failed = 0;
             self.page = 1;
@@ -280,6 +284,7 @@ impl Picker {
         self.has_next = false;
         if self.active.as_ref() != Some(&self.query) {
             self.chosen.clear();
+            self.edits = Default::default();
             self.active = Some(self.query.clone());
         }
         let query = self.query.clone();
@@ -410,7 +415,12 @@ impl Picker {
     /// 或关闭窗口而丢失原有选择。相同媒体只追加一次。
     pub fn apply(&self, raw: &mut V, replace: bool) -> Result<usize> {
         ensure!(!self.chosen.is_empty(), "请先选图");
-        self.write_items(raw, replace, self.chosen.values())
+        // 逐图编辑只作用于手动列表。整页抽取与运行仍从未修改的 items 取数据。
+        self.write_items(
+            raw,
+            replace,
+            self.chosen.values().map(|p| self.edits.post(p)),
+        )
     }
 
     /// 整页替换只接受已结束且与当前搜索条件匹配的结果。不能把翻页前的多选
@@ -564,6 +574,9 @@ impl Picker {
 
     pub fn show(&mut self, ctx: &Context) -> Outcome {
         self.poll(ctx);
+        if self.edits.show(ctx) {
+            return Outcome::Pending;
+        }
         let running = self.run.is_some();
         let mut result = Outcome::Pending;
         let modal = egui::Modal::new(egui::Id::unique("board-picker")).show(ctx, |ui| {
@@ -745,12 +758,14 @@ impl Picker {
                                     egui::FontId::proportional(14.),
                                     C::WHITE,
                                 );
+                                let edit = !running && self.edits.button(ui, area, p, &self.format, &response);
                                 if response
                                     .on_hover_ui(|ui| {
                                         ui.set_max_width(370.);
-                                        ui.label(text(&p.selection(&self.format)["prompt"]));
+                                        let post = if running { p } else { self.edits.post(p) };
+                                        ui.label(text(&post.selection(&self.format)["prompt"]));
                                     })
-                                    .clicked() && !running
+                                    .clicked() && !running && !edit
                                 {
                                     if let Some(k) = selected {
                                         self.chosen.remove(&k);
@@ -800,7 +815,7 @@ impl Picker {
             let summary = if let Some(first) = self.chosen.values().next() {
                 format!(
                     "首张提示词   {}",
-                    text(&first.selection(&self.format)["prompt"])
+                    text(&self.edits.post(first).selection(&self.format)["prompt"])
                 )
             } else {
                 "点击图片可多选，按页码与画面顺序写入。".to_owned()

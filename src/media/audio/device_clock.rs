@@ -450,8 +450,8 @@ fn silent_device_mux() -> Result<()> {
     Ok(())
 }
 
-/// 以真实混流的音轨有效长度检查收尾。VHS 预览在最后一帧中途结束声音，
-/// 59.99 秒定位会直接落在静音尾部，此时不能重复打开音轨、卡住或提前循环。
+/// 原版 VHS 样例在最后一帧中途结束声音，修复版应交付到整分钟。
+/// 两个预期都独立于播放器的帧表。59.99 秒定位可区分静音尾部与真实音频。
 #[test]
 #[ignore = "显式指定验证目录、内部解码和默认设备的零增益测试"]
 fn silent_device_minute_tails() -> Result<()> {
@@ -501,7 +501,9 @@ fn silent_device_minute_tails() -> Result<()> {
             let clock = state.context("未请求设备")?;
             let rate = clock.rate.load(Ordering::Acquire);
             let delivered = clock.clock.load(Ordering::Relaxed);
-            let end = if name == "mux.mp4" {
+            let end = if name == "mux.mp4"
+                || std::env::var("BETTER_CUI_VHS_EXACT").as_deref() == Ok("1")
+            {
                 60.
             } else {
                 2644986. / 44100.

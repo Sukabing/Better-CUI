@@ -107,6 +107,17 @@ $cat = 'scripts\compat\board-branch-catalog.json'
 
 本轮对照使用[固定版本的图库前端](https://github.com/Aaalice233/ComfyUI-Danbooru-Gallery/blob/bd310af9b292da7a5b491c7b3c485d560a4857cf/js/danbooru_gallery/danbooru_gallery.js#L2312-L2394)中的标签及提示词函数。每页请求 40 项，缩略图响应上限 8 MiB，CPU 解码后最长边 180 像素。仅接受两个站点的媒体域及子域。Gelbooru 详情使用帖子 ID 核对，缺少可用原图时不使用缩略图代替。获取屏蔽规则失败时整页停止。搜索未读取后端账号、收藏或登录信息。登录管理、收藏、动画媒体、站点私有镜像与联网服务的实际响应速度尚未验收。
 
+## 逐图编辑和复制标签
+
+在手动选图网格中点击缩略图右上角的 **编辑标签**，或右键点击图片。无需先选中图片。可按画师、作品、角色、常规、元信息五类修改标签。多个标签用空格分隔，标签内部保留下划线，例如 `blue_sky tree_(leaf)`。按上述顺序去重，沿用该页的提示词过滤规则。
+
+- **复制标签** 使用编辑框里的当前内容和网格中的格式选项，勾选的分类只影响本次复制。全部取消勾选会包含五类。预览为空时复制按钮不可用。复制不会选中图片或修改列表。
+- **应用到本图** 保留本次选图窗口内的修改。已选图片的提示词同步更新，选中顺序和原图地址不变。回到网格后，最终写入的分类由网格顶部的「提示词」选项决定。
+- **重置标签** 从本次查询取得的原始标签还原编辑框。点击 **应用到本图** 确认，点 **放弃修改** 或按 Esc 保留上次应用的内容。编辑、复制和重置都不请求站点。
+- 同一查询翻页保留逐图修改。换条件重新搜索或关闭选图器会清空草稿。仍需选图并确认追加或替换才能写入工作流。「用本页替换抽取候选」和运行时按种子抽取始终使用原始候选。
+
+对照固定版本的[编辑入口](https://github.com/Aaalice233/ComfyUI-Danbooru-Gallery/blob/bd310af9b292da7a5b491c7b3c485d560a4857cf/js/danbooru_gallery/danbooru_gallery.js#L3470-L3481)、[复制和重置](https://github.com/Aaalice233/ComfyUI-Danbooru-Gallery/blob/bd310af9b292da7a5b491c7b3c485d560a4857cf/js/danbooru_gallery/danbooru_gallery.js#L2739-L2807)及[提示词格式](https://github.com/Aaalice233/ComfyUI-Danbooru-Gallery/blob/bd310af9b292da7a5b491c7b3c485d560a4857cf/js/danbooru_gallery/danbooru_gallery.js#L3086-L3102)。Rust 使用分类文本框并在应用时统一更新草稿，未实现编辑框内的联网补全。离线复测可运行 `cargo test --release --locked -- gallery_tags_`。测试仅捕获 egui 的复制命令，不改系统剪贴板。
+
 ## 中英文标签补全
 
 ![Rust 选图器显示两条测试标签和译名](board-hints.png)

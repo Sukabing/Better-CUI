@@ -5,6 +5,8 @@
 >
 > 当前公开的是开发版源码，并非稳定发行版。部分第三方节点和浏览器插件尚未完全兼容。现支持[创建兼容副本、本地 MP4 混流](docs/compat-copies.md)与[可选的后端时间线节点](docs/mmaudio-mux.md)。建议先用工作流副本测试，运行前核对节点参数和输出路径。
 
+支持 [Ctrl+Alt 断线和分支重接](docs/port-disconnect.md)、[逐图编辑图库标签](docs/board.md#逐图编辑和复制标签)与[可选的 VHS 尾音修复](docs/vhs-exact.md)。
+
 用 Rust 实现的 ComfyUI 桌面前端。节点画布、文字、控件、预览解码和光栅化走 CPU。模型加载、采样和出图由你已有的 ComfyUI 服务负责，继续使用原来的显卡配置。
 
 ![无模型示例在真实 ComfyUI 后端执行后显示的预览](docs/gradient.png)

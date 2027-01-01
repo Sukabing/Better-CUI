@@ -3,7 +3,7 @@
 use crate::{backend, graph::*};
 use anyhow::{Context, Result, ensure};
 use serde_json::{Value as V, json};
-use std::collections::HashSet;
+use std::{collections::HashSet, sync::Arc};
 use ureq::Agent;
 use url::Url;
 
@@ -122,6 +122,9 @@ pub struct Post {
     pub preview: String,
     pub(super) original: String,
     tags: [Vec<String>; 5],
+    // 选图器编辑标签时仍须遵守加载该页时的过滤规则。共享快照，不为每一张图
+    // 再请求一次接口，也不在工作流中保存过滤词。
+    filtered: Arc<HashSet<String>>,
 }
 #[derive(Clone)]
 pub struct Format {
@@ -155,6 +158,44 @@ impl Format {
 }
 
 impl Post {
+    /// 翻页可复用同一帖的草稿，但服务端若更换原图或过滤规则则重新核对。
+    pub(super) fn same_source(&self, other: &Self) -> bool {
+        self.id == other.id
+            && self.original == other.original
+            && (Arc::ptr_eq(&self.filtered, &other.filtered) || self.filtered == other.filtered)
+    }
+
+    /// 每类使用站点原始拼写，显示格式仅在生成提示词时应用。否则关闭「下划线转
+    /// 空格」再打开编辑器，已经格式化过的标签就无法无损还原。
+    pub(super) fn rows(&self) -> [String; 5] {
+        self.tags.each_ref().map(|group| group.join(" "))
+    }
+
+    /// 按上游分类顺序进行跨类去重。手动清空全部标签也是有效编辑，不能从
+    /// 原帖的 tag_string 回填。传输给后端的图片地址始终来自当前帖。
+    pub(super) fn retag(&self, rows: &[String; 5]) -> Self {
+        let mut edited = self.clone();
+        let mut seen = HashSet::new();
+        edited.tags = rows.each_ref().map(|row| {
+            row.split_whitespace()
+                .filter(|&t| seen.insert(t) && !self.filtered.contains(&normalized(t)))
+                .map(str::to_owned)
+                .collect()
+        });
+        edited
+    }
+
+    #[cfg(test)]
+    pub(super) fn tag_fixture() -> Self {
+        Rules {
+            blocked: HashSet::new(),
+            filtered: Arc::new(HashSet::from(["omit_me".into()])),
+        }
+        .parse(&json!({"id":12,"file_url":"https://cdn.donmai.us/sky.png",
+            "preview_file_url":"https://cdn.donmai.us/thumb.png","tag_string_general":"blue_sky"}))
+        .unwrap()
+    }
+
     /// 手动页每帧都要计算绿色序号。只检查分类和可见字符，避免为每张图反复组装长文本。
     pub(super) fn has_prompt(&self, fmt: &Format) -> bool {
         self.tags.iter().enumerate().any(|(i, tags)| {
@@ -235,7 +276,7 @@ fn categories(p: &V) -> [Vec<&str>; 5] {
 }
 struct Rules {
     blocked: HashSet<String>,
-    filtered: HashSet<String>,
+    filtered: Arc<HashSet<String>>,
 }
 impl Rules {
     /// 黑名单匹配整条记录，提示词过滤只影响单个标签。任何一次读取失败均停止本页，
@@ -255,14 +296,14 @@ impl Rules {
                 .iter()
                 .map(|s| s.trim().to_lowercase())
                 .collect(),
-            filtered: if f["filter_enabled"] == false {
+            filtered: Arc::new(if f["filter_enabled"] == false {
                 HashSet::new()
             } else {
                 strings(&f["filter_tags"])?
                     .iter()
                     .map(|s| normalized(s))
                     .collect()
-            },
+            }),
         })
     }
     /// 插件先对列表中的完整标签串和所有分类执行黑名单，再请求详情。
@@ -314,6 +355,7 @@ impl Rules {
             original: original.to_owned(),
             preview,
             tags,
+            filtered: Arc::clone(&self.filtered),
         })
     }
 }
@@ -494,6 +536,7 @@ mod tests {
             id: "12".into(),
             preview: "preview".into(),
             original: "original".into(),
+            filtered: Arc::default(),
             tags: [vec!["a".into()], vec![], vec![], vec!["___".into()], vec![]],
         };
         let mut fmt = Format::default();
@@ -508,7 +551,7 @@ mod tests {
     fn gallery_filters_media_and_tag_categories() {
         let rules = Rules {
             blocked: HashSet::from(["skip".to_owned()]),
-            filtered: HashSet::from(["omit_me".to_owned()]),
+            filtered: Arc::new(HashSet::from(["omit_me".to_owned()])),
         };
         let mut p = json!({"id":11,"file_url":"https://cdn.donmai.us/sky.png","preview_file_url":"https://cdn.donmai.us/preview.jpg","tag_string_artist":"a","tag_string_general":"a low_clouds sunset_(sky) OMIT_ME"});
         let post = rules.parse(&p).unwrap();
@@ -543,7 +586,7 @@ mod tests {
     fn gallery_gelbooru_filters_before_detail_and_prefers_full_size() -> Result<()> {
         let rules = Rules {
             blocked: HashSet::from(["skip".into()]),
-            filtered: HashSet::new(),
+            filtered: Arc::default(),
         };
         let query = Query {
             source: "gelbooru",

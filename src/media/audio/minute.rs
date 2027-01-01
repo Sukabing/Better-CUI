@@ -222,8 +222,9 @@ fn minute_mmaudio_tracks() -> Result<()> {
     for name in ["mux.mp4", "vhs.mp4"] {
         let path = dir.join(name);
         let end = audio_end(&path)?;
-        if name == "mux.mp4" {
-            ensure!(end == END, "复用视频的音轨必须持续整分钟");
+        // 对照组允许已知的 AAC 截尾。明确启用修复版时，不能再沿用该容差。
+        if name == "mux.mp4" || std::env::var("BETTER_CUI_VHS_EXACT").as_deref() == Ok("1") {
+            ensure!(end == END, "{name} 的音轨必须持续整分钟");
         } else {
             ensure!(end <= END && END - end < 1024, "VHS 的尾差不符");
         }
