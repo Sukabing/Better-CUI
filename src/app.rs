@@ -1268,6 +1268,7 @@ impl App {
             || !self.runs.is_empty()
             || self.mux.as_ref().is_some_and(mux::Dialog::busy)
             || self.jobs.history_writing()
+            || self.jobs.moving()
             || self.node_library.writing()
             || self.blueprint_writing()
     }
@@ -4314,6 +4315,9 @@ impl App {
             viewer.gallery.blit = None;
         }
         let ctx = ui.ctx().clone();
+        if let Some(receipt) = self.jobs.poll_move(&ctx) {
+            self.status = receipt;
+        }
         if let Some(receipt) = self.jobs.poll_history_write(&ctx) {
             self.status = receipt;
         }
@@ -4615,10 +4619,14 @@ impl App {
                 .min_size(275.)
                 .show(ui, |ui| {
                     let remaining = self.submitting.as_ref().map_or(0, |b| b.remaining);
-                    if let Some(action) = self
-                        .jobs
-                        .show(ui, &self.base, &self.runs, self.busy, remaining)
-                    {
+                    if let Some(action) = self.jobs.show(
+                        ui,
+                        &self.base,
+                        &self.runs,
+                        self.busy,
+                        remaining,
+                        text(&self.doc["id"]),
+                    ) {
                         self.job_action(action);
                     }
                 });

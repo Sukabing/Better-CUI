@@ -20,13 +20,37 @@ pub(crate) static OFFLINE: LazyLock<V> = LazyLock::new(|| {
 pub(super) struct Motion {
     last: f32,
     pixels: f32,
+    limits: [f32; 2],
 }
 
 impl Motion {
-    pub(super) fn new(x: f32) -> Self {
+    pub(super) fn new(x: f32, rule: Rule) -> Self {
+        // 原版逐次移动限幅。用相对步数保存拖动范围，预览和松手仍走同一个
+        // Rule::adjust。先在 i128 中做差，避免大种子临近 u64 上界时丢掉低位。
+        let (low, high) = match rule {
+            Rule::Integer {
+                value,
+                min,
+                max,
+                step,
+            } => (
+                ((min - value) as f64 / step as f64) as f32,
+                ((max - value) as f64 / step as f64) as f32,
+            ),
+            Rule::Float {
+                value,
+                min,
+                max,
+                step,
+                ..
+            } => (((min - value) / step) as f32, ((max - value) / step) as f32),
+        };
         Self {
             last: x,
             pixels: 0.,
+            // 保留抵达边界的最后一步。旧图中的值可能已超出新目录范围，
+            // 此时零位移也必须有效，不能仅因按下或松开而改写参数。
+            limits: [low.floor().min(0.), high.ceil().max(0.)],
         }
     }
 
@@ -44,7 +68,8 @@ impl Motion {
                 || x >= rect.right() + 3. * z
                 || (x >= rect.left() + 40. * z && x <= rect.right() - 40. * z)
             {
-                self.pixels += dx;
+                // 不积累越界距离。到达上下限后，反方向的下一步立即生效。
+                self.pixels = (self.pixels + dx).clamp(self.limits[0], self.limits[1]);
             }
         };
         ui.input(|i| {

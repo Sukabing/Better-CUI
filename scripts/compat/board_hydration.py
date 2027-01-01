@@ -1,4 +1,4 @@
-"""离线核对固定版图库的列表过滤和详情条件。只运行已校验的纯函数，不加载站点。"""
+"""离线核对固定版图库的列表过滤、详情条件和原图按钮。站点、浏览器均以本地函数替身隔离。"""
 import argparse
 from hashlib import sha256
 import json
@@ -9,6 +9,7 @@ import subprocess
 # 提取的行不含原版 fetch、初始化或 UI 事件，详情由固定内存数据提供。
 DIGEST = "15fbdc1ed959bcd4f1f087c46d234698dbf415a4f8d342daf724e7622c1f131f"
 RUST_CASE = "board::posts::tests::gallery_gelbooru_filters_before_detail_and_prefers_full_size"
+VIEW_CASE = "board::picker::viewer::tests::gallery_view_original_click_close_and_zoom"
 
 
 def reference(path):
@@ -16,7 +17,9 @@ def reference(path):
     if sha256(data).hexdigest() != DIGEST:
         raise ValueError("图库前端文件与固定版本不符")
     lines = data.decode("utf8").splitlines()
-    code = "\n".join(lines[2158:2221] + lines[2248:2288] + lines[2291:2297])
+    code = "\n".join(lines[2158:2221] + lines[2248:2288] + lines[2291:2304])
+    # 提取原版查看原图的 onclick。局部 window 只记录目标路径，既不开页面也不发请求。
+    code += "\nconst view = post => ({" + "\n".join(lines[3485:3493]) + "}).onclick;\n"
     # 只提取原版解析详情数组的分支，确保空数组确实会触发列表回退。
     code += "\nconst unpack = data => {\n" + "\n".join(lines[2237:2241]) + "\n};\n"
     # 与 Rust 单测使用同一组编号。第 4 项在补全后才含有屏蔽标签，单独记录此差异。
@@ -42,7 +45,13 @@ def reference(path):
         const visible = posts.filter(p => !isPostFiltered(p));
         const hydrated = await Promise.all(visible.map(hydrateGelbooruPost));
         const originals = hydrated.map(p => getBestImageUrl(p, false).split("/").pop());
-        console.log(JSON.stringify({visible:visible.map(p=>p.id), requests, originals,
+        const temporaryTagEdits = {}, opened = [], window = {open:url => opened.push(url)};
+        let stopped = 0;
+        const event = {stopPropagation:() => ++stopped};
+        const card = {id:12, preview_file_url:"https://cdn.donmai.us/thumb.png"};
+        await view({...card, file_url:"https://cdn.donmai.us/sky.png"})(event);
+        await view(card)(event);
+        console.log(JSON.stringify({visible:visible.map(p=>p.id), requests, originals, opened, stopped,
             after_check:hydrated.filter(p => !isPostFiltered(p)).map(p=>p.id)}));
     """
     result = subprocess.run(["node", "--input-type=module"], input=code + sample,
@@ -50,10 +59,11 @@ def reference(path):
     observed = json.loads(result.stdout)
     if observed != {"visible": [3, 4, 5, 7], "requests": [3, 4, 7],
                     "originals": ["full.png", "full.png", "known.png", "fallback.png"],
-                    "after_check": [3, 5, 7]}:
+                    "after_check": [3, 5, 7], "stopped": 2,
+                    "opened": ["/danbooru_gallery/image_proxy?url=https%3A%2F%2Fcdn.donmai.us%2Fsky.png"]}:
         raise RuntimeError("原版列表过滤、详情条件或文件选择不符")
     print("gallery_reference visible=3,4,5,7 details=3,4,7 original=full.png "
-          "empty_detail=fallback.png after_check=3,5,7")
+          "empty_detail=fallback.png after_check=3,5,7 view=original_only propagation=stopped")
 
 
 def main():
@@ -63,10 +73,11 @@ def main():
     args = parser.parse_args()
     reference(args.js)
     if args.test_exe:
-        result = subprocess.run([args.test_exe.resolve(strict=True), "--exact", RUST_CASE],
-                                check=True, capture_output=True, encoding="utf8", timeout=30)
-        if "test result: ok. 1 passed;" not in result.stdout:
-            raise RuntimeError("未运行相应的 Rust 回归用例")
+        for case in (RUST_CASE, VIEW_CASE):
+            result = subprocess.run([args.test_exe.resolve(strict=True), "--exact", case],
+                                    check=True, capture_output=True, encoding="utf8", timeout=30)
+            if "test result: ok. 1 passed;" not in result.stdout:
+                raise RuntimeError("未运行相应的 Rust 回归用例")
         print("gallery_rust matched=true")
 
 

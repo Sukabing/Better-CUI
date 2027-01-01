@@ -521,17 +521,28 @@ pub(super) fn candidates(
     Ok(json!({"selections": entries}))
 }
 
-pub fn thumbnail(client: &Agent, base: &str, p: &Post) -> Result<egui::ColorImage> {
+/// 缩略图和手动查看原图都只走同一 ComfyUI 的代理。地址由当前页解析时校验，
+/// 禁止从工作流的现有选图列表恢复查看请求。
+fn proxy(client: &Agent, base: &str, media: &str, limit: u64) -> Result<Vec<u8>> {
     let mut url = Url::parse(&format!("{base}/danbooru_gallery/image_proxy"))?;
-    url.query_pairs_mut().append_pair("url", &p.preview);
-    let bytes = client
+    url.query_pairs_mut().append_pair("url", media);
+    Ok(client
         .get(url.as_str())
         .call()?
         .body_mut()
         .with_config()
-        .limit(8 << 20)
-        .read_to_vec()?;
+        .limit(limit)
+        .read_to_vec()?)
+}
+
+pub fn thumbnail(client: &Agent, base: &str, p: &Post) -> Result<egui::ColorImage> {
+    let bytes = proxy(client, base, &p.preview, 8 << 20)?;
     Ok(backend::decode_scaled(&bytes, 180)?.0)
+}
+
+pub(super) fn view_original(base: &str, url: &str) -> Result<(egui::ColorImage, [usize; 2])> {
+    let bytes = proxy(&backend::http(), base, url, 32 << 20)?;
+    backend::decode_scaled(&bytes, 2048)
 }
 
 #[cfg(test)]

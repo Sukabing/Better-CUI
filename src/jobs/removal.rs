@@ -293,6 +293,7 @@ impl Drawer {
             .map(|(i, status)| Row {
                 id: format!("demo-{:03}", i + 1),
                 status: status.into(),
+                detail: Default::default(),
                 priority: 0.,
                 seconds: Some(1.5 + i as f64),
                 output: [
@@ -343,6 +344,7 @@ mod tests {
         Row {
             id: id.into(),
             status: status.into(),
+            detail: Default::default(),
             priority: 0.,
             seconds: None,
             output: String::new(),

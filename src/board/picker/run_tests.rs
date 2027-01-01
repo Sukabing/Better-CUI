@@ -55,7 +55,11 @@ fn pending(picker: &mut Picker) -> impl FnOnce() + use<> {
     }
 }
 
-fn frame(ctx: &Context, picker: &mut Picker, events: Vec<Event>) -> (Outcome, egui::FullOutput) {
+pub(super) fn frame(
+    ctx: &Context,
+    picker: &mut Picker,
+    events: Vec<Event>,
+) -> (Outcome, egui::FullOutput) {
     let mut outcome = Outcome::Pending;
     let raw = RawInput {
         screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1440., 900.))),
@@ -67,7 +71,12 @@ fn frame(ctx: &Context, picker: &mut Picker, events: Vec<Event>) -> (Outcome, eg
     (outcome, frame)
 }
 
-fn click(ctx: &Context, picker: &mut Picker, label: &str, on_press: impl FnOnce()) -> Outcome {
+pub(super) fn click(
+    ctx: &Context,
+    picker: &mut Picker,
+    label: &str,
+    on_press: impl FnOnce(),
+) -> Outcome {
     for _ in 0..4 {
         assert!(matches!(frame(ctx, picker, vec![]).0, Outcome::Pending));
     }

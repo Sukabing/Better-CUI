@@ -1,6 +1,58 @@
 //! 同一路径在一帧内合并送达或逐帧送达，都应与 LiteGraph 的逐次移动结果一致。
 use super::*;
 
+/// 单帧可能积压多次 move。即使最终位置仍在起点的越界侧，
+/// 反向移动也要立即生效，且不向撤销栈写入中途到达的上下限。
+#[test]
+fn number_reverse_at_limits() -> Result<()> {
+    let cases: V =
+        serde_json::from_str(include_str!("../../../scripts/compat/number_limits.json"))?;
+    assert_eq!(list(&cases).len(), 8);
+    for case in list(&cases) {
+        let idx = case[0].as_u64().unwrap() as usize - 1;
+        let mut doc = parse(include_str!("../../../examples/reroute-branches.json"))?;
+        doc["nodes"][idx]["widgets_values"][0] = case[1].clone();
+        for combined in [false, true] {
+            let ctx = Context::default();
+            let mut app = sample(&ctx, doc.clone());
+            let mut at = pos2(110., if idx == 0 { 36. } else { 470. }) + app.canvas.offset;
+            let button = |pos, pressed| Input::PointerButton {
+                button: PointerButton::Primary,
+                pos,
+                pressed,
+                modifiers: Modifiers::NONE,
+            };
+            tick(
+                &ctx,
+                &mut app,
+                vec![Input::PointerMoved(at), button(at, true)],
+            );
+            let mut events = Vec::new();
+            for dx in list(&case[2]) {
+                at.x += num(dx);
+                events.push(Input::PointerMoved(at));
+                if !combined {
+                    tick(&ctx, &mut app, std::mem::take(&mut events));
+                }
+            }
+            if combined {
+                tick(&ctx, &mut app, events);
+            }
+            assert_eq!(app.doc, doc);
+            tick(&ctx, &mut app, vec![button(at, false)]);
+            let expected = list(&case[3]).last().unwrap();
+            assert_eq!(
+                &app.doc["nodes"][idx]["widgets_values"][0], expected,
+                "case={case} combined={combined}"
+            );
+            assert_eq!(app.undo.len(), 1);
+            app.history(false);
+            assert_eq!(app.doc, doc);
+        }
+    }
+    Ok(())
+}
+
 #[test]
 fn number_drag_across_arrows_at_four_scales() -> Result<()> {
     let cases: V = serde_json::from_str(include_str!("../../../scripts/compat/number_zoom.json"))?;

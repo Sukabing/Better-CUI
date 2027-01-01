@@ -915,6 +915,7 @@ fn main() -> Result<()> {
         && !library_view;
     ensure!(
         !hidden_probe
+            || queue_probe
             || (stress.is_some() && stress_json.is_none() && output.is_none())
             || ((api_preview
                 || offline_inspect
@@ -930,7 +931,7 @@ fn main() -> Result<()> {
                 || library_view)
                 && probe
                 && output.is_none()),
-        "--hidden 可配合 --stress，或与 --probe 一起用于 --catalog 加 --inspect、--upgrades、--api-preview、--check-models、--check-branches、--director、--storyboard、--audio-timing、--audio-copy、--boxes、--models、--workflows 或 --viewer --actual-size"
+        "--hidden 可配合 --stress、--queue-probe，或与 --probe 一起用于 --catalog 加 --inspect、--upgrades、--api-preview、--check-models、--check-branches、--director、--storyboard、--audio-timing、--audio-copy、--boxes、--models、--workflows 或 --viewer --actual-size"
     );
     // 同时显式请求 --check 和 --export-api 时先通过运行检查，避免自动化任务
     // 把一份可导出但不能执行的草稿误认为已就绪。
@@ -1178,7 +1179,7 @@ fn main() -> Result<()> {
         );
         let mut app = app::App::new(graph::parse(BATCH)?, None, base);
         app.enable_queue_probe();
-        return native::run(cpu, app, true);
+        return native::stress_probe(cpu, app, hidden_probe);
     }
     ensure!(
         stress.is_some() || (!crossings && !long_crossings && stress_json.is_none()),

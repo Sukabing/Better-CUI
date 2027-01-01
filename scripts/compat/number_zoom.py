@@ -1,5 +1,6 @@
-"""在 LiteGraph 画布上实测跨过数字行两侧箭头时的步进。使用仓库样例和隔离 CPU 服务。"""
+"""在 LiteGraph 画布实测数字行越过箭头与上下限后折返。使用仓库样例和隔离 CPU 服务。"""
 import argparse
+from copy import deepcopy
 from importlib.metadata import version
 import json
 from pathlib import Path
@@ -44,10 +45,51 @@ def gesture(page, doc, zoom, mode, expected):
     print("number_zoom", mode, "scale", zoom, "width", expected, flush=True)
 
 
+def reverse(page, original, case):
+    """保留每个移动事件的观测值，避免只看松手值而漏掉越界期间的差异。"""
+    node, start, moves, expected = case
+    doc = deepcopy(original)
+    doc["nodes"][node - 1]["widgets_values"][0] = start
+    page.evaluate("""async doc => {
+        await app.loadGraphData(doc, true, true)
+        const c = app.canvas
+        c.ds.scale = 1
+        c.ds.offset[0] = 200
+        c.ds.offset[1] = 170
+        c.deselectAll()
+        c.setDirty(true,true)
+    }""", doc)
+    page.wait_for_timeout(200)
+    before = capture(page)
+    x, y = 310, 640 if node == 3 else 206
+    assert page.evaluate("([x,y]) => document.elementFromPoint(x,y) === app.canvas.canvas", [x, y])
+    page.mouse.move(x, y)
+    page.mouse.down()
+    got = []
+    for dx in moves:
+        x += dx
+        page.mouse.move(x, y, steps=1)
+        got.append(page.evaluate("id => app.graph.getNodeById(id).widgets[0].value", node))
+    page.mouse.up()
+    assert got == expected, (case, got)
+    after = capture(page)
+    assert signature(before) == signature(after)
+    old = {n["id"]: n for n in before["nodes"]}
+    assert old[node]["widgets_values"][0] == start
+    old[node]["widgets_values"][0] = expected[-1]
+    assert set(old) == {n["id"] for n in after["nodes"]}
+    for n in after["nodes"]:
+        for field in ("pos", "size", "widgets_values"):
+            assert n.get(field) == old[n["id"]].get(field), (case, field, n.get(field))
+    print("number_limits", node, start, moves, got, flush=True)
+
+
 def verify(base):
     cases = json.loads(Path(__file__).with_suffix(".json").read_bytes())
     doc = json.loads((ROOT / "examples/reroute-branches.json").read_bytes())
     assert len(cases) == 4
+    limits = json.loads(Path(__file__).with_name("number_limits.json").read_bytes())
+    assert len(limits) == 8
     with sync_playwright() as pw:
         browser = pw.chromium.launch(channel="msedge", headless=True,
                                      args=["--disable-gpu", "--disable-background-networking"])
@@ -65,9 +107,12 @@ def verify(base):
         for zoom, *values in cases:
             for mode, expected in zip(("right", "left", "arrow", "return"), values, strict=True):
                 gesture(page, doc, zoom, mode, expected)
+        for case in limits:
+            reverse(page, doc, case)
         browser.close()
     assert not get("/history", base)
     print("number_zoom browser=16 submitted=0")
+    print("number_limits browser=8 submitted=0")
 
 
 if __name__ == "__main__":

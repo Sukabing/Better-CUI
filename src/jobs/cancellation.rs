@@ -179,6 +179,7 @@ mod tests {
         Row {
             id: id.into(),
             status: status.into(),
+            detail: Default::default(),
             priority: 0.,
             seconds: None,
             output: String::new(),

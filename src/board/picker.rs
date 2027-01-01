@@ -3,6 +3,7 @@
 #[cfg(test)]
 mod run_tests;
 mod tags;
+mod viewer;
 use super::filter::Filter;
 use super::posts::{self, Format, Post, Query};
 use super::settings::Settings;
@@ -76,6 +77,7 @@ pub struct Picker {
     request: Option<Request>,
     items: Vec<Post>,
     edits: tags::Edits,
+    viewer: viewer::Viewer,
     textures: Vec<Option<TextureHandle>>,
     // 选图按页码和页内顺序输出，与原版读取网格顺序一致，跨页不保留图片。
     chosen: BTreeMap<(u32, usize, String), Post>,
@@ -120,6 +122,7 @@ impl Picker {
             request: None,
             items: vec![],
             edits: Default::default(),
+            viewer: Default::default(),
             textures: vec![],
             chosen: Default::default(),
             status: "输入标签，多个标签用逗号分隔。".into(),
@@ -592,7 +595,7 @@ impl Picker {
 
     pub fn show(&mut self, ctx: &Context) -> Outcome {
         self.poll(ctx);
-        if self.edits.show(ctx) {
+        if self.viewer.show(ctx) || self.edits.show(ctx) {
             return Outcome::Pending;
         }
         let running = self.run.is_some();
@@ -785,13 +788,15 @@ impl Picker {
                                     C::WHITE,
                                 );
                                 let edit = !running && self.edits.button(ui, area, p, &self.format, &response);
+                                // 只允许手动网格主动取原图；纯提示词运行预览仍然不下载原图。
+                                let view = !running && self.viewer.button(ui, area, &self.base, p);
                                 if response
                                     .on_hover_ui(|ui| {
                                         ui.set_max_width(370.);
                                         let post = if running { p } else { self.edits.post(p) };
                                         ui.label(text(&post.selection(&self.format)["prompt"]));
                                     })
-                                    .clicked() && !running && !edit
+                                    .clicked() && !running && !edit && !view
                                 {
                                     // 原版先记录本图是否选中，再清除其他图并反转本图。
                                     // 切换模式本身不丢弃跨页草稿，单选在下一次点图时生效。

@@ -14,6 +14,8 @@ use std::{
 };
 
 mod cancellation;
+mod detail;
+mod movement;
 mod removal;
 use crate::gallery::history::{Asset, History};
 
@@ -88,13 +90,15 @@ impl Sort {
         }
     }
 }
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
 struct Query {
     scope: Scope,
     sort: Sort,
+    // 原版按工作流顶层 ID 筛选。不能用文件名、实例节点 ID 或本地标签序号替代。
+    workflow: Option<String>,
 }
 impl Query {
-    fn path(self, offset: usize) -> String {
+    fn path(&self, offset: usize) -> String {
         if self.scope == Scope::Queue {
             // 此接口不提供按优先级的服务端排序。仅取所有在途记录的摘要，
             // 不含完整工作流，排序后再截取当前页。
@@ -111,6 +115,14 @@ impl Query {
             Sort::Longest => "&sort_by=execution_duration&sort_order=desc",
             Sort::Shortest => "&sort_by=execution_duration&sort_order=asc",
         });
+        if let Some(id) = &self.workflow {
+            path.push('&');
+            path.push_str(
+                &url::form_urlencoded::Serializer::new(String::new())
+                    .append_pair("workflow_id", id)
+                    .finish(),
+            );
+        }
         path
     }
 }
@@ -144,11 +156,13 @@ pub fn interrupt_owned(base: &str, ids: &[String]) -> Result<Event> {
 }
 #[derive(Default)]
 struct Page {
+    order: Vec<String>,
     rows: Vec<Row>,
     total: usize,
     legacy: bool,
 }
 struct Row {
+    detail: detail::Detail,
     id: String,
     status: String,
     priority: f64,
@@ -185,6 +199,7 @@ fn legacy(agent: &ureq::Agent, base: &str, query: Query) -> Result<Page> {
     ] {
         for task in list(&q[key]) {
             rows.push(Row {
+                detail: detail::Detail::default(),
                 id: text(&task[1]).into(),
                 status: state.into(),
                 priority: task[0].as_f64().unwrap_or(f64::INFINITY),
@@ -216,6 +231,7 @@ fn legacy(agent: &ureq::Agent, base: &str, query: Query) -> Result<Page> {
         let multiple = assets.len() > 1;
         let primary = assets.into_iter().next();
         rows.push(Row {
+            detail: detail::Detail::default(),
             id: id.clone(),
             status: status.into(),
             priority: f64::INFINITY,
@@ -236,6 +252,7 @@ fn legacy(agent: &ureq::Agent, base: &str, query: Query) -> Result<Page> {
     });
     Ok(Page {
         total: rows.len(),
+        order: vec![],
         rows,
         legacy: true,
     })
@@ -250,10 +267,21 @@ fn fetch(base: &str, offset: usize, query: Query) -> Result<Page> {
                 Some(ureq::Error::StatusCode(404))
             ) =>
         {
+            ensure!(query.workflow.is_none(), "旧版服务不支持当前工作流筛选");
             return legacy(&agent, base, query);
         }
         other => other?,
     };
+    // 有些旧服务忽略未知查询参数。列表若混入不属于当前图的任务，不展示、
+    // 不允许管理，也不能把当前页的本地过滤冒充服务端分页后的准确总数。
+    if let Some(workflow) = &query.workflow {
+        ensure!(
+            list(&v["jobs"])
+                .iter()
+                .all(|j| j["workflow_id"].as_str() == Some(workflow.as_str())),
+            "服务未按工作流 ID 筛选，请取消筛选后重试"
+        );
+    }
     let mut rows: Vec<Row> = v["jobs"]
         .as_array()
         .context("后端返回的任务列表格式无效")?
@@ -290,6 +318,7 @@ fn fetch(base: &str, offset: usize, query: Query) -> Result<Page> {
             let asset = Asset::read(base, &graph::key(&desc["nodeId"]), desc);
             let multiple = j["outputs_count"].as_u64().unwrap_or(count) > 1;
             backend::valid_id(id).then(|| Row {
+                detail: detail::Detail::read(j),
                 preview: asset.as_ref().filter(|a| a.still()).map(|a| a.url.clone()),
                 inspect: asset.map(|a| (a, multiple)),
                 id: id.into(),
@@ -300,6 +329,7 @@ fn fetch(base: &str, offset: usize, query: Query) -> Result<Page> {
             })
         })
         .collect();
+    let mut order = vec![];
     let total = if query.scope == Scope::Queue {
         rows.retain(Row::live);
         ensure!(
@@ -309,6 +339,7 @@ fn fetch(base: &str, offset: usize, query: Query) -> Result<Page> {
             "服务端未返回完整队列，无法确定执行顺序"
         );
         queue_order(&mut rows);
+        order = movement::snapshot(&rows);
         let total = rows.len();
         rows = rows.into_iter().skip(offset).take(PAGE).collect();
         total
@@ -318,6 +349,7 @@ fn fetch(base: &str, offset: usize, query: Query) -> Result<Page> {
             .unwrap_or(rows.len() as u64) as usize
     };
     Ok(Page {
+        order,
         rows,
         total,
         legacy: false,
@@ -427,11 +459,13 @@ pub struct Drawer {
     offset: usize,
     query: Query,
     page: Page,
+    expanded: Option<String>,
     thumbs: Thumbs,
     pub(crate) viewer: Option<Box<History>>,
     #[cfg(test)]
     pub(crate) preview_hit: Option<egui::Pos2>,
     cancel: cancellation::Selection,
+    movement: movement::Movement,
     removal: removal::Removal,
     pending: Option<Receiver<Result<Page>>>,
     updated: Option<Instant>,
@@ -444,6 +478,8 @@ impl Drawer {
         self.viewer = None;
         self.cancel.clear();
         self.removal.reset();
+        self.movement.clear();
+        self.expanded = None;
     }
 
     /// 丢弃缩略图和旧下载接收端，保留历史列表、页码与后端任务。
@@ -473,7 +509,7 @@ impl Drawer {
     }
     /// 仅在 CLI 离屏截图前同步预载。窗口内始终异步读取。
     pub fn preload(&mut self, ctx: &egui::Context, base: &str) -> Result<()> {
-        self.page = fetch(base, 0, self.query)?;
+        self.page = fetch(base, 0, self.query.clone())?;
         for url in self.page.rows.iter().filter_map(|r| r.preview.as_ref()) {
             if !self.thumbs.loaded.contains_key(url) {
                 self.thumbs
@@ -488,6 +524,8 @@ impl Drawer {
     fn select(&mut self, query: Query) {
         self.cancel.clear();
         self.removal.reset();
+        self.movement.clear();
+        self.expanded = None;
         self.query = query;
         self.offset = 0;
         self.pending = None;
@@ -537,7 +575,7 @@ impl Drawer {
             let (tx, rx) = mpsc::channel();
             let base = base.to_owned();
             let offset = self.offset;
-            let query = self.query;
+            let query = self.query.clone();
             self.pending = Some(rx);
             std::thread::spawn(move || {
                 let _ = tx.send(fetch(&base, offset, query));
@@ -556,7 +594,20 @@ impl Drawer {
         runs: &BTreeMap<u64, String>,
         pending: bool,
         remaining: usize,
+        workflow: &str,
     ) -> Option<Action> {
+        // 标签切换可能发生在抽屉关闭期间。接收网络回执之前先丢弃上一标签的
+        // 选择、写入确认及读请求。缺少有效 ID 的文档退回未筛选状态。
+        let current = (!workflow.trim().is_empty()
+            && workflow.len() <= 256
+            && !workflow.chars().any(char::is_control))
+        .then_some(workflow);
+        if self.query.workflow.is_some() && self.query.workflow.as_deref() != current {
+            self.select(Query {
+                workflow: current.map(str::to_owned),
+                ..self.query.clone()
+            });
+        }
         // 取消前已开始的查询可能仍包含已撤销的任务，废弃旧接收端。
         if self.cancel.received(ui.ctx()) {
             self.pending = None;
@@ -597,7 +648,7 @@ impl Drawer {
                 ui.weak("读取中…");
             }
         });
-        let mut query = self.query;
+        let mut query = self.query.clone();
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 5.;
             egui::ComboBox::from_id_salt("job-scope")
@@ -622,6 +673,21 @@ impl Drawer {
                     });
             }
         });
+        if query.scope == Scope::Queue {
+            // 只有完整队列可以显示真实位置，亦是原子调序的必要条件。
+            query.workflow = None;
+        } else if !self.page.legacy
+            && let Some(id) = current
+        {
+            let mut selected = query.workflow.is_some();
+            if ui
+                .checkbox(&mut selected, "仅当前工作流")
+                .on_hover_text(format!("按后端保存的工作流 ID 筛选 · {id}"))
+                .changed()
+            {
+                query.workflow = selected.then(|| id.to_owned());
+            }
+        }
         if query != self.query {
             self.select(query);
             ui.ctx().request_repaint();
@@ -632,8 +698,14 @@ impl Drawer {
             );
         }
         if self.query.scope == Scope::Queue && !self.page.legacy {
-            self.cancel
-                .controls(ui, base, &self.page.rows, runs, self.error.is_empty());
+            self.movement
+                .controls(ui, base, &self.page.order, runs, self.error.is_empty());
+            if self.movement.idle() {
+                self.cancel
+                    .controls(ui, base, &self.page.rows, runs, self.error.is_empty());
+            } else {
+                self.cancel.clear();
+            }
         } else {
             self.cancel.clear();
         }
@@ -667,6 +739,8 @@ impl Drawer {
                 {
                     self.cancel.clear();
                     self.removal.reset();
+                    self.movement.clear();
+                    self.expanded = None;
                     self.offset = self.offset.saturating_sub(PAGE);
                     self.page.rows.clear();
                     self.refresh();
@@ -680,6 +754,8 @@ impl Drawer {
                 {
                     self.cancel.clear();
                     self.removal.reset();
+                    self.movement.clear();
+                    self.expanded = None;
                     self.offset += PAGE;
                     self.page.rows.clear();
                     self.refresh();
@@ -690,7 +766,7 @@ impl Drawer {
         }
         ui.separator();
         egui::ScrollArea::vertical()
-            .id_salt(("jobs", self.offset, self.query))
+            .id_salt(("jobs", self.offset, &self.query))
             .auto_shrink([false, false])
             .show(ui, |ui| {
                 for (index, row) in self.page.rows.iter().enumerate() {
@@ -713,6 +789,7 @@ impl Drawer {
                             if self.query.scope == Scope::Queue
                                 && !self.page.legacy
                                 && row.live()
+                                && self.movement.idle()
                                 && owned
                             {
                                 self.cancel.checkbox(ui, row);
@@ -757,8 +834,17 @@ impl Drawer {
                             ui.vertical(|ui| {
                                 ui.horizontal(|ui| {
                                     ui.label(RichText::new(label).strong().color(color));
-                                    ui.monospace(&row.id[..row.id.len().min(8)])
-                                        .on_hover_text(&row.id);
+                                    if ui
+                                        .link(
+                                            RichText::new(&row.id[..row.id.len().min(8)])
+                                                .monospace(),
+                                        )
+                                        .on_hover_text(format!("{}\n点击查看任务详情", row.id))
+                                        .clicked()
+                                    {
+                                        self.expanded = (self.expanded.as_ref() != Some(&row.id))
+                                            .then(|| row.id.clone());
+                                    }
                                     if let Some(s) = row.seconds
                                         && ui.available_width() > 91.
                                     {
@@ -771,12 +857,26 @@ impl Drawer {
                                                 if owned
                                                     && ui
                                                         .add_enabled(
-                                                            self.cancel.idle(),
+                                                            self.cancel.idle()
+                                                                && self.movement.idle(),
                                                             Button::new("取消"),
                                                         )
                                                         .clicked()
                                                 {
                                                     action = Some(Action::Cancel(row.id.clone()));
+                                                }
+                                                if owned
+                                                    && row.status == "pending"
+                                                    && self.query.scope == Scope::Queue
+                                                    && self.error.is_empty()
+                                                    && self.cancel.idle()
+                                                {
+                                                    self.movement.button(
+                                                        ui,
+                                                        &self.page.order,
+                                                        &row.id,
+                                                        base,
+                                                    );
                                                 }
                                             } else if ui
                                                 .add_enabled(!pending, Button::new("打开"))
@@ -788,6 +888,9 @@ impl Drawer {
                                         },
                                     );
                                 });
+                                if self.expanded.as_ref() == Some(&row.id) {
+                                    row.detail.show(ui, &row.id);
+                                }
                                 if !row.output.is_empty() {
                                     ui.add(
                                         egui::Label::new(RichText::new(&row.output).small().weak())
@@ -823,6 +926,7 @@ pub fn test_sorted_history(base: &str, ids: &[String]) -> Result<()> {
             Query {
                 scope: Scope::Completed,
                 sort,
+                workflow: None,
             },
         )?;
         assert!(page.rows.iter().all(|r| r.status == "completed"));
@@ -878,11 +982,15 @@ mod tests {
         let query = Query {
             scope: Scope::Queue,
             sort: Sort::Longest,
+            workflow: None,
         };
-        let first = fetch(&base, 0, query).unwrap();
+        let first = fetch(&base, 0, query.clone()).unwrap();
         let next = fetch(&base, PAGE, query).unwrap();
         worker.join().unwrap();
         assert_eq!(first.total, 27);
+        assert_eq!(first.order.len(), 26);
+        assert_eq!(next.order, first.order);
+        assert_eq!(first.order[0], "urgent");
         assert_eq!(first.rows.len(), PAGE);
         assert_eq!(
             [&first.rows[0].id[..], &first.rows[1].id[..]],
@@ -901,6 +1009,7 @@ mod tests {
         drawer.select(Query {
             scope: Scope::Failed,
             sort: Sort::Oldest,
+            workflow: None,
         });
         assert!(tx.send(Ok(first)).is_err());
         assert_eq!(drawer.offset, 0);
@@ -910,6 +1019,48 @@ mod tests {
         );
         assert!(drawer.page.rows.is_empty());
     }
+    /// 标签切换时，即使 ID 带非 ASCII 字符或查询分隔符也只能形成一个参数。
+    /// 切换之前发出的 HTTP 回执不能覆盖新图，并且先丢弃旧历史的操作选择。
+    #[test]
+    fn workflow_filter_follows_active_document_and_drops_old_receipts() {
+        let ctx = egui::Context::default();
+        let (tx, rx) = mpsc::channel();
+        let mut d = Drawer {
+            open: true,
+            offset: PAGE,
+            pending: Some(rx),
+            query: Query {
+                workflow: Some("old".into()),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        d.history_sample();
+        let current = "图 &sort_order=desc+42";
+        let _ = ctx.run_ui(Default::default(), |ui| {
+            d.show(
+                ui,
+                "http://127.0.0.1:1",
+                &BTreeMap::new(),
+                false,
+                0,
+                current,
+            );
+        });
+        assert!(tx.send(Ok(Page::default())).is_err());
+        assert_eq!(d.offset, 0);
+        assert!(d.page.rows.is_empty());
+        let path = d.query.path(d.offset);
+        assert_eq!(
+            path,
+            "/api/jobs?limit=20&offset=0&workflow_id=%E5%9B%BE+%26sort_order%3Ddesc%2B42"
+        );
+        let _ = ctx.run_ui(Default::default(), |ui| {
+            d.show(ui, "http://127.0.0.1:1", &BTreeMap::new(), false, 0, "");
+        });
+        assert!(d.query.workflow.is_none());
+    }
+
     #[test]
     fn task_paths_are_single_segments() {
         assert!(backend::valid_id("aB3-54"));

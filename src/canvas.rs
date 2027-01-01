@@ -3662,7 +3662,7 @@ impl Canvas {
                         && !pressed.ctrl
                         && !pressed.alt
                     {
-                        let mut motion = numbers::Motion::new(at.x);
+                        let mut motion = numbers::Motion::new(at.x, rule);
                         motion.advance(ui, rects[index], z, pos);
                         Drag::Number {
                             index,
