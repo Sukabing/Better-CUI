@@ -13,7 +13,7 @@ use serde_json::{Value as V, json};
 use std::{
     collections::{BTreeMap, BTreeSet},
     path::PathBuf,
-    sync::mpsc::{self, Receiver, SyncSender},
+    sync::mpsc::{self, Receiver},
     time::Duration,
 };
 
@@ -33,6 +33,7 @@ mod color_tests;
 #[cfg(test)]
 mod completion_tests;
 mod delete_nodes;
+mod delivery;
 mod embedded_probe;
 mod execution;
 mod fit;
@@ -202,7 +203,7 @@ pub struct App {
     gallery: crate::gallery::Gallery,
     inputs: crate::upload::InputPreviews,
     pub mask: Option<Box<mask::Editor>>,
-    tx: SyncSender<Event>,
+    tx: delivery::Delivery,
     rx: Receiver<Event>,
     busy: bool,
 
@@ -273,7 +274,7 @@ impl App {
             gallery: Default::default(),
             inputs: Default::default(),
             mask: None,
-            tx,
+            tx: delivery::Delivery::new(tx),
             rx,
             busy: false,
             jobs: Default::default(),
@@ -1240,7 +1241,7 @@ impl App {
                 self.gallery.text.insert(id, value);
             }
             Event::Live(id, pixels, _) => {
-                if self.gallery.live(ctx, id, pixels) {
+                if self.gallery.live(ctx, id, pixels.image) {
                     self.geometry = None;
                 }
             }
@@ -4290,6 +4291,7 @@ impl App {
         self.poll_library(ctx);
         self.poll_node_stars(ctx);
         self.poll_blueprints(ctx);
+        self.tx.begin_drain();
         while let Ok(event) = self.rx.try_recv() {
             self.event(ctx, event);
         }

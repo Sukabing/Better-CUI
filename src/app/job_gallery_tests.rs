@@ -84,7 +84,7 @@ fn history_media_click() -> Result<()> {
             &ctx,
             Event::Live(
                 "6".into(),
-                egui::ColorImage::filled([32, 24], C::RED),
+                egui::ColorImage::filled([32, 24], C::RED).into(),
                 false,
             ),
         );

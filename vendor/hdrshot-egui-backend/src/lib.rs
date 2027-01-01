@@ -77,7 +77,7 @@ extern crate std;
 
 use core::ops::Range;
 
-use alloc::{borrow::Cow, vec, vec::Vec};
+use alloc::{vec, vec::Vec};
 
 use ahash::HashMap;
 use egui::{Color32, Mesh, Pos2, Vec2, vec2};
@@ -128,10 +128,15 @@ pub enum ColorFieldOrder {
     Bgra,
 }
 
+/// 保留旧版次到本帧脏瓦片计算结束。透明补丁可能令旧瓦片完全消失，
+/// 因此不能直接用新图元覆盖旧图元，或只检查更新帧是否处于瓦片模式。
+type PrimitiveKey = (u32, u64);
+
 /// Software render backend for egui.
 pub struct EguiSoftwareRender {
     textures: HashMap<egui::TextureId, EguiTexture>,
-    cached_primitives: HashMap<u32, CachedPrimitive>,
+    texture_revision: u64,
+    cached_primitives: HashMap<PrimitiveKey, CachedPrimitive>,
     tiles_dim: [usize; 2],
     dirty_tiles: Vec<u8>,
     target_size: Vec2,
@@ -153,6 +158,7 @@ impl EguiSoftwareRender {
     pub fn new(output_field_order: ColorFieldOrder) -> Self {
         EguiSoftwareRender {
             textures: Default::default(),
+            texture_revision: 0,
             cached_primitives: Default::default(),
             tiles_dim: Default::default(),
             dirty_tiles: Default::default(),
@@ -503,12 +509,12 @@ impl EguiSoftwareRender {
             min_x: usize,
             min_y: usize,
             rendered_this_frame: bool,
-            hash: u32,
+            hash: PrimitiveKey,
         }
 
         enum CacheUpdate {
             CacheReuse(CacheReuse),
-            New(u32, CachedPrimitive),
+            New(PrimitiveKey, CachedPrimitive),
             None,
         }
 
@@ -580,6 +586,11 @@ impl EguiSoftwareRender {
                 hasher.finalize()
             };
 
+            let revision = self
+                .textures
+                .get(&px_mesh.texture_id)
+                .map_or(0, |t| t.revision);
+            let hash = (hash, revision);
             if self.cached_primitives.contains_key(&hash) {
                 CacheUpdate::CacheReuse(CacheReuse {
                     hash,
@@ -746,40 +757,28 @@ impl EguiSoftwareRender {
     }
 
     fn set_textures(&mut self, textures_delta: &egui::TexturesDelta) {
-        // egui 0.37 batches several updates per texture; apply them in order.
+        if textures_delta.set.is_empty() {
+            return;
+        }
+        // 一个批次中同一纹理的所有补丁按 egui 原顺序应用，渲染只会看到最后的版本。
+        // 即使直绘期间发生替换，再切回瓦片缓存时也不能命中旧的过程图。
+        self.texture_revision = self.texture_revision.wrapping_add(1);
         for (id, deltas) in &textures_delta.set {
             for delta in deltas {
-                if delta.options.magnification != delta.options.minification {
-                    // Would need helper lanes to impl?
-                }
-                let pixels = match &delta.image {
-                    egui::ImageData::Color(image) => {
-                        assert_eq!(image.width() * image.height(), image.pixels().len());
-                        Cow::Borrowed(image.pixels())
-                    }
-                };
-                let size = delta.image.resolution();
+                let egui::ImageData::Color(image) = &delta.image;
                 if let Some(pos) = delta.pos {
                     if let Some(texture) = self.textures.get_mut(id) {
-                        for y in 0..size[1] {
-                            for x in 0..size[0] {
-                                let src_pos = x + y * size[0];
-                                let dest_pos = (x + pos[0]) + (y + pos[1]) * texture.width;
-                                texture.data[dest_pos] = match self.output_field_order {
-                                    ColorFieldOrder::Rgba => pixels[src_pos].to_array(),
-                                    ColorFieldOrder::Bgra => {
-                                        swizzle_rgba_bgra(pixels[src_pos].to_array())
-                                    }
-                                };
-                            }
-                        }
+                        texture.patch(pos, image);
                     }
                 } else {
-                    let new_texture =
-                        EguiTexture::new(self.output_field_order, delta.options, size, &pixels);
-
-                    self.textures.insert(*id, new_texture);
+                    self.textures.insert(
+                        *id,
+                        EguiTexture::from_image(self.output_field_order, delta.options, image),
+                    );
                 }
+            }
+            if let Some(texture) = self.textures.get_mut(id) {
+                texture.revision = self.texture_revision;
             }
         }
     }

@@ -66,10 +66,19 @@ fn exposed_two_instances_and_batch_click() -> Result<()> {
     insert(&mut doc, copy)?;
     let ctx = Context::default();
     let mut app = App::new(doc.clone(), None, String::new());
-    app.event(&ctx, Event::Live("10:6".into(), image(C::RED), false));
+    app.event(
+        &ctx,
+        Event::Live("10:6".into(), image(C::RED).into(), false),
+    );
     tick(&ctx, &mut app, vec![]);
-    app.event(&ctx, Event::Live("11:9".into(), image(C::BLUE), false));
-    app.event(&ctx, Event::Live("10:9".into(), image(C::GREEN), false));
+    app.event(
+        &ctx,
+        Event::Live("11:9".into(), image(C::BLUE).into(), false),
+    );
+    app.event(
+        &ctx,
+        Event::Live("10:9".into(), image(C::GREEN).into(), false),
+    );
     app.gallery
         .insert(&ctx, "10:9".into(), image(C::WHITE), None, true);
     for _ in 0..3 {
@@ -155,7 +164,7 @@ fn exposed_local_and_live() -> Result<()> {
                 count[1] += 1;
                 for path in &paths {
                     count[2] += 1;
-                    app.event(&ctx, Event::Live(path.clone(), image(C::BLUE), true));
+                    app.event(&ctx, Event::Live(path.clone(), image(C::BLUE).into(), true));
                 }
                 tick(&ctx, &mut app, vec![]);
                 if n["flags"]["collapsed"] != true {

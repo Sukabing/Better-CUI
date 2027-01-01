@@ -546,7 +546,7 @@ fn instance_branch_queue() -> Result<()> {
             &cpu.ctx,
             Event::Live(
                 id,
-                egui::ColorImage::from_rgb([768, 512], pixels.as_raw()),
+                egui::ColorImage::from_rgb([768, 512], pixels.as_raw()).into(),
                 false,
             ),
         );

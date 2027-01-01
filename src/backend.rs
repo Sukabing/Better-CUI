@@ -5,6 +5,7 @@ use anyhow::{Context, Result, bail, ensure};
 use serde_json::{Value as V, json};
 use std::{
     io::Cursor,
+    sync::Arc,
     thread,
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
@@ -14,6 +15,29 @@ use ureq::Agent;
 pub(crate) mod overall;
 pub(crate) mod steps;
 pub(crate) mod transport;
+
+/// 测量从收到本条 WebSocket 消息开始，不包含服务器编码和网络传输。
+/// 普通构建只传递共享像素，不给每个帧附加计时字段。
+pub struct LiveFrame {
+    pub image: Arc<egui::ColorImage>,
+    #[cfg(all(windows, feature = "metrics"))]
+    pub received: Instant,
+    #[cfg(all(windows, feature = "metrics"))]
+    pub decoded: Instant,
+}
+impl From<egui::ColorImage> for LiveFrame {
+    fn from(image: egui::ColorImage) -> Self {
+        #[cfg(all(windows, feature = "metrics"))]
+        let now = Instant::now();
+        Self {
+            image: Arc::new(image),
+            #[cfg(all(windows, feature = "metrics"))]
+            received: now,
+            #[cfg(all(windows, feature = "metrics"))]
+            decoded: now,
+        }
+    }
+}
 
 pub enum Event {
     BoxSource(String, Box<crate::boxes::sources::Delivery>),
@@ -60,10 +84,16 @@ pub enum Event {
     Overall(Option<overall::Snapshot>),
     Progress(String, f32, Option<steps::Counts>),
     // 最后一项记录实际收到的协议，便于区分新格式与旧服务器的回退路径。
-    Live(String, egui::ColorImage, bool),
+    // 解码结果在工作线程只分配一次，画布、查看器及可选的像素核对共享只读数据。
+    Live(String, LiveFrame, bool),
     Text(String, String),
     // 只有最终输出才进入批次，采样进度图始终覆盖。
-    Output(String, egui::ColorImage, crate::gallery::Original, bool),
+    Output(
+        String,
+        Arc<egui::ColorImage>,
+        crate::gallery::Original,
+        bool,
+    ),
     CompareReady(String, usize, usize),
     Finished(String),
     Error(String),
@@ -373,7 +403,12 @@ pub(crate) fn results(
                         source.video_tag = sources.videos.take(node);
                     }
                     let is_media = source.media.is_some();
-                    send(Event::Output(node.clone(), pixels, source, append));
+                    send(Event::Output(
+                        node.clone(),
+                        Arc::new(pixels),
+                        source,
+                        append,
+                    ));
                     counts[side] += 1;
                     append = true;
                     if is_media {
@@ -419,6 +454,8 @@ pub(crate) fn results(
 /// ComfyUI 用大端 u32 编码事件号。旧格式第二段是图片类型；新格式
 /// 则是 JSON 字节数，图片紧跟在 JSON 后面。损坏的预览不能中断最终输出。
 fn preview(bytes: &[u8], task: &str, active: &str) -> Option<Event> {
+    #[cfg(all(windows, feature = "metrics"))]
+    let received = Instant::now();
     let header = bytes.get(..8)?;
     let kind = u32::from_be_bytes(header[..4].try_into().ok()?);
     let field = u32::from_be_bytes(header[4..].try_into().ok()?);
@@ -443,7 +480,10 @@ fn preview(bytes: &[u8], task: &str, active: &str) -> Option<Event> {
         }
         _ => return None,
     };
-    Some(Event::Live(node, decode(image).ok()?, kind == 4))
+    let frame = LiveFrame::from(decode(image).ok()?);
+    #[cfg(all(windows, feature = "metrics"))]
+    let frame = LiveFrame { received, ..frame };
+    Some(Event::Live(node, frame, kind == 4))
 }
 
 /// POST 只执行一次。即使 WebSocket 掉线，也只轮询该任务的 history，避免重复排队。

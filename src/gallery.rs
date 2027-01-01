@@ -444,7 +444,13 @@ impl Gallery {
     }
     /// 采样帧只替换本节点的像素。复用缩略纹理，不能在查看器逐帧重置缩放、
     /// 平移或当前选择。只有第一帧和尺寸变化需要重新计算画布预览空间。
-    pub fn live(&mut self, ctx: &Context, id: String, pixels: egui::ColorImage) -> bool {
+    pub fn live(
+        &mut self,
+        ctx: &Context,
+        id: String,
+        pixels: impl Into<Arc<egui::ColorImage>>,
+    ) -> bool {
+        let pixels = pixels.into();
         if let Some(batch) = self.nodes.get_mut(&id)
             && let [frame] = batch.as_mut_slice()
             && frame.original.is_none()
@@ -452,7 +458,7 @@ impl Gallery {
             self.sequence += 1;
             frame.received = self.sequence;
             let resized = frame.thumb.resolution() != pixels.resolution();
-            frame.pixels = Arc::new(pixels);
+            frame.pixels = pixels;
             frame.thumb.set(
                 egui::ImageData::Color(frame.pixels.clone()),
                 egui::TextureOptions::LINEAR,
@@ -466,11 +472,11 @@ impl Gallery {
         &mut self,
         ctx: &Context,
         id: String,
-        pixels: egui::ColorImage,
+        pixels: impl Into<Arc<egui::ColorImage>>,
         original: Option<Original>,
         append: bool,
     ) {
-        self.insert_shared(ctx, id, Arc::new(pixels), original.map(Arc::new), append);
+        self.insert_shared(ctx, id, pixels.into(), original.map(Arc::new), append);
     }
 
     fn insert_shared(

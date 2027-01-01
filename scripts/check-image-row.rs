@@ -85,8 +85,50 @@ fn verify() {
     println!("scanlines={count} guarded=true exact=true");
 }
 
+/// 每个目标像素独占两列源像素，让唯一的半透明采样点落到指定向量通道。
+/// 它的权重为 0.75²，alpha 254 也足以改变混合结果。前后仍有不透明块及短尾。
+fn verify_mixed_alpha() {
+    const WIDTH: usize = 64;
+    const LEN: usize = 27;
+    let mut count = 0;
+    for index in 0..LEN {
+        for x in 0..2 {
+            for y in 0..2 {
+                for alpha in [0, 1, 127, 254, 255] {
+                    let mut pixels = [Color32::BLACK; WIDTH * 2];
+                    pixels[WIDTH * y + 2 * index + x] =
+                        Color32::from_rgba_premultiplied(0, 0, 0, alpha);
+                    let tex = EguiTexture::new(
+                        ColorFieldOrder::Rgba,
+                        TextureOptions::LINEAR,
+                        [WIDTH, 2],
+                        &pixels,
+                    );
+                    let start = vec2(
+                        (0.75 + x as f32 * 0.5) / WIDTH as f32,
+                        (0.75 + y as f32 * 0.5) / 2.,
+                    );
+                    let step = 2. / WIDTH as f32;
+                    let mut dst = [[198, 142, 39, 231]; LEN + 2];
+                    let mut expected = dst;
+                    let mut uv = start;
+                    for p in &mut expected[1..=LEN] {
+                        *p = GenericImpl.egui_blend_u8(tex.sample_bilinear(uv), *p);
+                        uv.x += step;
+                    }
+                    image_row::draw(&tex, &mut dst[1..=LEN], start, step);
+                    assert_eq!(dst, expected, "index={index} corner={x},{y} alpha={alpha}");
+                    count += 1;
+                }
+            }
+        }
+    }
+    println!("mixed_alpha={count} guarded=true exact=true");
+}
+
 fn main() {
     verify();
+    verify_mixed_alpha();
     for (w, n, alpha) in [
         (512, 1024, false),
         (1024, 541, false),

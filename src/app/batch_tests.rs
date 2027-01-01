@@ -55,7 +55,7 @@ fn batch_io_local_bindings() -> Result<()> {
 }
 
 struct Output {
-    images: BTreeMap<String, egui::ColorImage>,
+    images: BTreeMap<String, std::sync::Arc<egui::ColorImage>>,
     text: BTreeMap<String, String>,
 }
 

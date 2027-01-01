@@ -1,6 +1,8 @@
 //! 画布压力测试。stress 使用内存合成图，workflows 仅读取指定目录的本地文档。
 //! 以相邻两次窗口提交的时间差衡量交互流畅度，包含事件等待、UI、光栅化和显示提交。
 pub mod inference;
+#[cfg(all(windows, feature = "metrics"))]
+mod preview_latency;
 pub mod workflows;
 use anyhow::{Result, ensure};
 use serde_json::{Value as V, json};
@@ -95,12 +97,14 @@ pub mod text_time {
 /// 仅在显式巡检和测试中创建，普通交互不收集分段耗时。
 pub struct FrameTimer {
     last: Instant,
+    submit_at: Option<Instant>,
     us: [u64; STAGE_COUNT],
 }
 impl FrameTimer {
     pub fn start() -> Self {
         Self {
             last: Instant::now(),
+            submit_at: None,
             us: [0; STAGE_COUNT],
         }
     }
@@ -111,8 +115,9 @@ impl FrameTimer {
         timer
     }
     /// 只包围 softbuffer 的 present 调用，排除平台事件和显存查询。
-    pub fn submitted(&mut self, start: Instant) {
-        self.us[7] = start.elapsed().as_micros() as u64;
+    pub fn submitted(&mut self, start: Instant, end: Instant) {
+        self.us[7] = end.duration_since(start).as_micros() as u64;
+        self.submit_at = Some(end);
     }
     /// 只在实际执行进程显存查询的诊断版输出。子进程独立采样不在该区间。
     #[cfg(all(windows, feature = "metrics"))]
@@ -138,6 +143,10 @@ impl FrameTimer {
 #[derive(Default)]
 pub struct Timing {
     last: Option<Instant>,
+    // 旧的日志还包含提交后的回读、显存采样。额外保留真实 present 返回的
+    // 时刻，才能看清这些诊断开销落在前一帧末尾还是影响下一帧。
+    last_submit: Option<Instant>,
+    submit_gaps: Vec<u64>,
     stages: Vec<[u64; STAGE_COUNT]>,
     samples: Vec<u64>,
     kept: usize,
@@ -155,6 +164,12 @@ impl Timing {
     }
     /// 各阶段在同一帧内计时。另算相邻提交的间隔，保留事件循环和系统调度的影响。
     pub fn presented(&mut self, mut frame: FrameTimer) {
+        if let Some(current) = frame.submit_at
+            && let Some(previous) = self.last_submit.replace(current)
+        {
+            self.submit_gaps
+                .push(current.duration_since(previous).as_micros() as u64);
+        }
         frame.mark(4);
         self.stages.push(frame.us);
         let now = Instant::now();
@@ -237,6 +252,18 @@ impl Timing {
     }
     pub fn report(&mut self, seconds: f32, width: u32, height: u32) -> Result<()> {
         ensure!(!self.samples.is_empty(), "采样不足");
+        if !self.submit_gaps.is_empty() {
+            self.submit_gaps.sort_unstable();
+            let n = self.submit_gaps.len();
+            let pct = |p: usize| self.submit_gaps[(n * p).div_ceil(100) - 1] as f64 / 1000.;
+            println!(
+                "submit_intervals={n} over_16_67_ms={} p50_ms={:.3} p95_ms={:.3} max_ms={:.3}",
+                self.submit_gaps.iter().filter(|&&us| us > 16_670).count(),
+                pct(50),
+                pct(95),
+                pct(100)
+            );
+        }
         println!(
             "retained={} partial={} rows_drawn={} total_rows={}",
             self.kept, self.partial, self.refreshed, self.total_rows

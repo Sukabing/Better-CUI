@@ -206,3 +206,164 @@ fn texture_span_parallel_threshold_and_return() {
         }
     }
 }
+
+/// 图库和后端各持一份引用。对同一帧的重叠补丁应按顺序合成，
+/// 且图库复用这份原图时不能读到任何补丁。发布版同时对照全部输出像素。
+#[test]
+fn texture_shared_frames_detach_and_free() {
+    let mut c = Compare::new();
+    let src = Arc::new(ColorImage::filled([2048, 2048], Color32::RED));
+    let image = || egui::ImageData::Color(Arc::clone(&src));
+    let options = TextureOptions::LINEAR;
+    let mut texture = c.ctx.load_texture("shared", image(), options);
+    let id = texture.id();
+    let paint = |c: &mut Compare| {
+        c.frame([173, 113], 1., 0, |ui| {
+            ui.painter().image(
+                id,
+                ui.max_rect(),
+                Rect::from_min_max(Pos2::ZERO, pos2(1., 1.)),
+                Color32::WHITE,
+            );
+        });
+    };
+    paint(&mut c);
+    assert_eq!(Arc::strong_count(&src), 2);
+    texture.set_partial(
+        [512, 512],
+        ColorImage::filled([1024, 1024], Color32::GREEN),
+        options,
+    );
+    texture.set_partial(
+        [950, 950],
+        ColorImage::filled([200, 200], Color32::BLUE),
+        options,
+    );
+    paint(&mut c);
+    assert_eq!(Arc::strong_count(&src), 1);
+    assert!(src.pixels().iter().all(|&p| p == Color32::RED));
+    assert!(c.rhs.contains(&Color32::BLUE.to_array()));
+    assert!(c.rhs.contains(&Color32::GREEN.to_array()));
+    texture.set(image(), options);
+    paint(&mut c);
+    assert_eq!(Arc::strong_count(&src), 2);
+    drop(texture);
+    c.frame([173, 113], 1., 1, |_| {});
+    assert_eq!(Arc::strong_count(&src), 1);
+}
+
+/// 同一网格和编号下，瓦片缓存也必须跟随最新帧。刻意在直绘中间替换整图，
+/// 再回到瓦片路径，最后清空一整块内部瓦片，检查旧图像是否有残留。
+#[test]
+fn texture_tiled_refresh_after_direct_and_partial() {
+    use egui::epaint::{ImageDelta, Primitive};
+    let id = egui::TextureId::Managed(12);
+    let rect = Rect::from_min_size(Pos2::ZERO, vec2(192., 192.));
+    let mut mesh = egui::Mesh::with_texture(id);
+    mesh.add_rect_with_uv(
+        rect,
+        Rect::from_min_max(Pos2::ZERO, pos2(1., 1.)),
+        Color32::WHITE,
+    );
+    let jobs = [egui::ClippedPrimitive {
+        clip_rect: rect,
+        primitive: Primitive::Mesh(mesh),
+    }];
+    let options = TextureOptions::LINEAR;
+    let full = |color| {
+        Some(ImageDelta::full(
+            ColorImage::filled([192, 192], color),
+            options,
+        ))
+    };
+    for order in [ColorFieldOrder::Rgba, ColorFieldOrder::Bgra] {
+        let mut renderer = EguiSoftwareRender::new(order);
+        let channels = |color: Color32| {
+            let [r, g, b, a] = color.to_array();
+            match order {
+                ColorFieldOrder::Rgba => [r, g, b, a],
+                ColorFieldOrder::Bgra => [b, g, r, a],
+            }
+        };
+        let patch = ImageDelta::partial(
+            [48, 48],
+            ColorImage::filled([96, 96], Color32::TRANSPARENT),
+            options,
+        );
+        for (tiled, change, center) in [
+            (true, full(Color32::RED), Color32::RED),
+            (true, full(Color32::GREEN), Color32::GREEN),
+            (false, full(Color32::BLUE), Color32::BLUE),
+            (true, None, Color32::BLUE),
+            (true, Some(patch), Color32::TRANSPARENT),
+        ] {
+            let mut delta = egui::TexturesDelta::default();
+            if let Some(change) = change {
+                delta.push(id, change);
+            }
+            renderer = renderer.with_caching(tiled);
+            let mut buf = vec![[0; 4]; 192 * 192];
+            renderer.render(
+                &mut BufferMutRef::new(&mut buf, 192, 192),
+                &jobs,
+                &delta,
+                1.,
+            );
+            delta.clear();
+            assert_eq!(buf[96 * 192 + 96], channels(center));
+            if center == Color32::TRANSPARENT {
+                assert_eq!(buf[8 * 192 + 8], channels(Color32::BLUE));
+            }
+        }
+    }
+}
+
+/// 整图替换独立计时。预先分配两张交替提交，空绘制列表排除光栅和缩放耗时。
+/// 每轮交换发布版和本地版的先后，并确认旧的图库帧已释放，新的仍为共享引用。
+#[test]
+#[ignore = "连续预览纹理替换性能对照，应在独立进程运行"]
+fn texture_shared_upload_trace() {
+    for size in [[512, 384], [2048, 2048]] {
+        let frames = [Color32::RED, Color32::GREEN].map(|c| Arc::new(ColorImage::filled(size, c)));
+        let mut reference =
+            old::EguiSoftwareRender::new(old::ColorFieldOrder::Rgba).with_caching(false);
+        let mut renderer = EguiSoftwareRender::new(ColorFieldOrder::Rgba).with_caching(false);
+        let mut times = [Vec::new(), Vec::new()];
+        let mut dst = [[0; 4]];
+        for i in 0..28 {
+            let mut delta = egui::TexturesDelta::default();
+            let image = egui::ImageData::Color(Arc::clone(&frames[i % 2]));
+            delta.push(
+                egui::TextureId::Managed(12),
+                egui::epaint::ImageDelta::full(image, TextureOptions::LINEAR),
+            );
+            let first = (i / 2) % 2;
+            for k in [first, 1 - first] {
+                let start = Instant::now();
+                if k == 0 {
+                    reference.render(&mut old::BufferMutRef::new(&mut dst, 1, 1), &[], &delta, 1.);
+                } else {
+                    renderer.render(&mut BufferMutRef::new(&mut dst, 1, 1), &[], &delta, 1.);
+                }
+                let ns = start.elapsed().as_nanos();
+                if i >= 4 {
+                    times[k].push(ns);
+                }
+            }
+            delta.clear();
+            assert_eq!(Arc::strong_count(&frames[i % 2]), 2);
+            assert_eq!(Arc::strong_count(&frames[1 - i % 2]), 1);
+        }
+        for t in &mut times {
+            t.sort_unstable();
+        }
+        println!(
+            "texture_upload size={size:?} bytes={} measured=24 old_p50_ns={} old_p95_ns={} new_p50_ns={} new_p95_ns={}",
+            size[0] * size[1] * 4,
+            times[0][11],
+            times[0][22],
+            times[1][11],
+            times[1][22]
+        );
+    }
+}

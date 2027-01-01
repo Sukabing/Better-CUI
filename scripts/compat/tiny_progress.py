@@ -18,6 +18,9 @@ def run():
     parser.add_argument("--probe-exe", required=True, type=Path, help="启用 metrics 的原生程序")
     parser.add_argument("--test-exe", required=True, type=Path, help="对应的 Rust 测试程序")
     parser.add_argument("--no-wmi", action="store_true")
+    timing = parser.add_mutually_exclusive_group()
+    timing.add_argument("--latency-only", action="store_true", help="仅测按需延迟和像素，关闭 DXGI 显存查询")
+    timing.add_argument("--on-demand", action="store_true", help="按窗口唤醒绘制，固定镜头，核对交付到提交的时延")
     args = parser.parse_args()
     probe = args.probe_exe.resolve(strict=True)
     tests = args.test_exe.resolve(strict=True)
@@ -39,11 +42,24 @@ def run():
             return output
 
         # 冷启动无缓存。六个节点只有 PreviewImage 与 DeviceReport 回报 executed。
-        report = invoke([probe, "--inference-probe", "cpu", "--hidden"])
+        mode = "on_demand" if args.on_demand or args.latency_only else "stress"
+        flag = "--on-demand" if args.on_demand else "--hidden"
+        report = invoke([probe, "--inference-probe", "cpu", "--latency-only" if args.latency_only else flag])
+        # 只对该八步慢速小模型要求逐帧显示。正常运行时一帧内可能合并多条消息。
+        require(f"preview_latency mode={mode} shown=8 skipped=0 " in report
+                and "preview_audit frames=9 " in report
+                and re.search(r"preview_window_pixels exact_rgb=true live_frames=8 live_pixels=[1-9]\d* "
+                              r"final_frames=1 final_pixels=[1-9]\d*", report),
+                "预览延迟记录、逐帧像素校验或成图核对缺失")
         require("overall=2/6 overall_cleared=true" in report and "numbered_steps=8 " in report,
                 "未覆盖全图计数、复位及 8 个采样步")
-        require(re.search(r"(?m)^samples=[1-9]\d* peak_local_bytes=0 peak_nonlocal_bytes=0\r?$", report),
-                "缺少零显存采样结果")
+        if args.latency_only:
+            require("latency_only=true dxgi_sampling=false" in report
+                    and "peak_local_bytes=" not in report and "adapter=" not in report,
+                    "延迟对照组不应启用显存采样或报告显存结果")
+        else:
+            require(re.search(r"(?m)^samples=[1-9]\d* peak_local_bytes=0 peak_nonlocal_bytes=0\r?$", report),
+                    "缺少零显存采样结果")
 
         # 隔离写出，避免覆盖 target 下以前保存的手工检查截图。
         replay = invoke([tests, "--ignored", "tiny_live_inference_roundtrip", "--nocapture"])

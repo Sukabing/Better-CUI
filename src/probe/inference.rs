@@ -17,6 +17,13 @@ pub struct Inference {
     live_pixels: pixels::Check,
     #[cfg(all(windows, feature = "metrics"))]
     result_pixels: pixels::Check,
+    #[cfg(all(windows, feature = "metrics"))]
+    verifier: pixels::Worker,
+    #[cfg(all(windows, feature = "metrics"))]
+    latency: super::preview_latency::Samples,
+    pub(crate) on_demand: bool,
+    /// 仅按需小模型对照允许停用同步显存查询，日志不能计作显存证据。
+    pub(crate) latency_only: bool,
     cuda: bool,
     paired: bool,
     checkpoint: bool,
@@ -224,7 +231,11 @@ pub fn begin(device: &str) -> Result<App> {
 
 impl Inference {
     pub(crate) fn camera_time(&self, elapsed: f32) -> f32 {
-        if self.paired { 0. } else { elapsed }
+        if self.paired || self.on_demand {
+            0.
+        } else {
+            elapsed
+        }
     }
     fn steps(&self) -> u8 {
         if self.paired { 3 } else { 8 }
@@ -290,8 +301,11 @@ impl Inference {
             Event::Live(id, image, tagged) if id == self.sampler() => {
                 // 后端按 --preview-size 放大 JPEG。不能把潜空间尺寸当作传输图片尺寸。
                 #[cfg(all(windows, feature = "metrics"))]
-                self.live_pixels.received(image);
-                self.resolution = image.resolution();
+                {
+                    self.latency.observe(image);
+                    self.live_pixels.received(&image.image);
+                }
+                self.resolution = image.image.resolution();
                 self.received += 1;
                 self.tagged += usize::from(*tagged);
             }
@@ -370,16 +384,22 @@ impl Inference {
     }
     #[cfg(all(test, windows, feature = "metrics"))]
     pub(crate) fn checked_images(&self) -> (usize, usize) {
-        (self.live_pixels.frames, self.result_pixels.frames)
+        let report = self.verifier.flush().expect("推理像素校验未通过");
+        (report.live.frames, report.result.frames)
     }
 
     /// 仅在窗口缓冲提交成功、DXGI 已完成本帧采样后调用。
     #[cfg(all(windows, feature = "metrics"))]
-    pub fn presented(&mut self) -> Result<()> {
-        self.live_pixels.presented().context("实时预览")?;
-        self.result_pixels.presented().context("成图缩略图")?;
+    pub fn presented(&mut self, submitted: std::time::Instant) -> Result<()> {
+        self.live_pixels
+            .presented(&mut self.verifier, pixels::Kind::Live)
+            .context("实时预览")?;
+        self.result_pixels
+            .presented(&mut self.verifier, pixels::Kind::Final)
+            .context("成图缩略图")?;
         self.during_run += usize::from(self.first_job.is_some() && !self.ended);
         if self.last != self.drawn {
+            self.latency.submitted(submitted);
             self.last = self.drawn;
             self.shown += 1;
         }
@@ -389,6 +409,12 @@ impl Inference {
     }
 
     pub fn verify(&self, gallery: &Gallery, status: &str) -> Result<()> {
+        // 先排空后台校验，包括成图及最后一个预览，避免任务结束早于像素错误反馈。
+        #[cfg(all(windows, feature = "metrics"))]
+        let report = self.verifier.flush().context("推理窗口像素核对")?;
+        #[cfg(all(windows, feature = "metrics"))]
+        self.latency
+            .report(self.received, self.shown, self.on_demand)?;
         println!(
             "sampling_frames={} received={} metadata={} presented_previews={} progress={} final_visible={}",
             self.during_run,
@@ -481,8 +507,13 @@ impl Inference {
         );
         #[cfg(all(windows, feature = "metrics"))]
         {
-            let live = &self.live_pixels;
-            let result = &self.result_pixels;
+            self.verifier.timings(&report);
+            let live = report.live;
+            let result = report.result;
+            ensure!(
+                live.frames == self.shown && result.frames == 1,
+                "窗口像素与提交的预览帧数不符"
+            );
             println!(
                 "preview_window_pixels exact_rgb=true live_frames={} live_pixels={} final_frames={} final_pixels={} badge_excluded={}",
                 live.frames,
@@ -490,10 +521,6 @@ impl Inference {
                 result.frames,
                 result.pixels,
                 live.excluded + result.excluded
-            );
-            ensure!(
-                live.frames == self.shown && result.frames == 1,
-                "窗口像素与提交的预览帧数不符"
             );
         }
         if self.nested && !self.checkpoint {

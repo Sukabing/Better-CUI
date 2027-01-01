@@ -45,7 +45,10 @@ impl App {
             && (original.extension != "opus" || original.media.is_some_and(|m| m.video));
         let mut app = Self::new(empty_workflow(), None, String::new());
         app.event(ctx, Event::Catalog(catalog));
-        app.event(ctx, Event::Output("6".into(), poster, original, false));
+        app.event(
+            ctx,
+            Event::Output("6".into(), poster.into(), original, false),
+        );
         app.open_viewer()?;
         app.embedded_probe = Some(Replay {
             expected,

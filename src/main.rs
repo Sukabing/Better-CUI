@@ -339,7 +339,17 @@ fn main() -> Result<()> {
             "请指定 cpu、cuda、cuda-subgraph、cuda-nested、checkpoint、checkpoint-subgraph、checkpoint-1024 或 paired-anima",
         )?;
         // 只有内置双层 SDXL 图允许在隔离服务上回传原图。禁止传入文件、节点或服务地址。
+        let mut on_demand = false;
+        let mut latency_only = false;
         let (reuse, hidden) = match args.next() {
+            Some(flag)
+                if matches!(flag.as_str(), "--on-demand" | "--latency-only")
+                    && matches!(device.as_str(), "cpu" | "cuda") =>
+            {
+                latency_only = flag == "--latency-only";
+                on_demand = true;
+                (false, true)
+            }
             None => (false, false),
             Some(flag) if flag == "--reuse-input" && device == "checkpoint-1024" => (true, true),
             // 小模型回归可在后台跑，不改变手工检查时默认显示窗口的行为。
@@ -347,7 +357,7 @@ fn main() -> Result<()> {
                 (false, true)
             }
             _ => anyhow::bail!(
-                "仅 checkpoint-1024 可附加 --reuse-input，cpu 或 cuda 可附加 --hidden"
+                "仅 checkpoint-1024 可附加 --reuse-input，cpu 或 cuda 可附加 --hidden、--on-demand 或 --latency-only"
             ),
         };
         ensure!(args.next().is_none(), "推理测量不接受其他参数");
@@ -356,6 +366,10 @@ fn main() -> Result<()> {
             "推理测量需要 Windows 和 --features metrics"
         );
         let mut app = probe::inference::begin(&device)?;
+        if let Some(run) = &mut app.inference {
+            run.on_demand = on_demand;
+            run.latency_only = latency_only;
+        }
         if reuse {
             app.begin_reuse_probe()?;
         }
@@ -838,7 +852,7 @@ fn main() -> Result<()> {
             "--audit" => audit = Some(PathBuf::from(args.next().context("缺少目录")?)),
             "-h" | "--help" => {
                 println!(
-                    "Better-CUI [api.json|image.png|image.webp|video.mp4|video.mov|video.m4v|video.webm|video.mkv|audio.flac|audio.mp3|audio.ogg|audio.opus] --import-api new-workflow.json [--catalog object_info.json | --server URL]\nBetter-CUI workflow.json (--api-preview | --prompt-preview) [--render out.png | --probe --hidden]\nBetter-CUI workflow.json --director [--preview clip.mp4 ... [--detect-shots]] [--render out.png | --probe --hidden]\nBetter-CUI --video-trim-probe|--video-crop-probe [--render out.png | --hidden]\nBetter-CUI --box-source-probe [--render out.png | --hidden]\nBetter-CUI --board-search-probe [--render out.png | --hidden]\nBetter-CUI --board-conversion-probe [--render out.png | --hidden]\nBetter-CUI --branch-probe [--render out.png]\nBetter-CUI --inference-probe cpu|cuda|cuda-subgraph|cuda-nested|checkpoint|checkpoint-subgraph|checkpoint-1024 [--reuse-input]\nBetter-CUI --stacked-probe-hidden\nBetter-CUI --legacy-route-probe-hidden\nBetter-CUI --pinch-probe-hidden\nBetter-CUI --hand-probe-hidden\nBetter-CUI --resize-probe [--hidden]\nBetter-CUI --layout-probe-hidden\nBetter-CUI --fanout-probe\nBetter-CUI --unpack-probe\nBetter-CUI --instance-probe-hidden\nBetter-CUI --failure-probe-hidden\nBetter-CUI --lora-list-probe-hidden\nBetter-CUI --trigger-probe-hidden\nBetter-CUI --clipboard-probe [--hidden]\nBetter-CUI --floating-probe [--hidden]\nBetter-CUI --reroute-probe [--hidden]\nBetter-CUI --relink-probe\nBetter-CUI --join-clips --catalog object_info.json --write-copy new.json a.mp4 b.mp4 ...\nBetter-CUI --mux video.mp4 audio.wav new.mp4 [--keep-original-audio] [--fit-audio] [--measure]\nBetter-CUI --compat-copy workflow.json --catalog object_info.json [--render out.png | --write-copy new.json]\nBetter-CUI --history-remove-probe (--render out.png | --hidden)\nBetter-CUI --job-output ID --server URL [--render out.png | --probe-hidden]\nBetter-CUI --batch-grid-probe [--render out.png]\nBetter-CUI --node-library-probe object_info.json [--folders|--blueprints] [--render out.png]\nBetter-CUI --picker-probe object_info.json [--image-filter] [--hidden]\nBetter-CUI --preview-probe-hidden|--preview-probe-visible (Windows metrics)\nBetter-CUI --embedded-probe-hidden media object_info.json [--allow-software-decoder|--execution]\nBetter-CUI --video-probe-hidden clip.mp4 [--full]\nBetter-CUI --probe-dir DIR [--hidden] [--scene FILE_NUMBER root|INDEX [--inspect ID]] [--no-minimap]\nBetter-CUI [workflow.json|image.png|image.webp|video.mp4|video.mov|video.m4v|video.webm|video.mkv|audio.flac|audio.mp3|audio.ogg|audio.opus] [--server http://127.0.0.1:8188 | --catalog object_info.json] [--render out.png] [--subgraph INDEX [--ports]] [--inspect ID [--storyboard|--audio-timing|--audio-copy|--boxes]] [--tab workflow.json ...] [--preview image.png|clip.mp4|audio.flac [--preview-at ID]] [--mask image.png|--mask-demo] [--smoke|--batch-smoke|--video-smoke|--compare-smoke|--save-smoke|--assist-smoke|--tags-smoke|--board-smoke|--rife-smoke|--loop-smoke|--files-smoke|--color-smoke] [--minimap|--no-minimap] [--viewer [--actual-size]] [--director] [--jobs] [--models | --workflows [--workflow-user ID]] [--probe --hidden] [--missing|--upgrades|--preview-ports|--check-models|--check-branches|--api-preview] [--probe|--queue-probe|--text-probe] [--link-mode spline|linear|straight|hidden] [--stress N [--crossings|--long-crossings] [--stress-json out.json|--hidden]] [--audit DIR] [--check] [--export-api out.json] [--only-output ID ...]"
+                    "Better-CUI [api.json|image.png|image.webp|video.mp4|video.mov|video.m4v|video.webm|video.mkv|audio.flac|audio.mp3|audio.ogg|audio.opus] --import-api new-workflow.json [--catalog object_info.json | --server URL]\nBetter-CUI workflow.json (--api-preview | --prompt-preview) [--render out.png | --probe --hidden]\nBetter-CUI workflow.json --director [--preview clip.mp4 ... [--detect-shots]] [--render out.png | --probe --hidden]\nBetter-CUI --video-trim-probe|--video-crop-probe [--render out.png | --hidden]\nBetter-CUI --box-source-probe [--render out.png | --hidden]\nBetter-CUI --board-search-probe [--render out.png | --hidden]\nBetter-CUI --board-conversion-probe [--render out.png | --hidden]\nBetter-CUI --branch-probe [--render out.png]\nBetter-CUI --inference-probe cpu|cuda|cuda-subgraph|cuda-nested|checkpoint|checkpoint-subgraph|checkpoint-1024 [--reuse-input|--hidden|--on-demand]\nBetter-CUI --stacked-probe-hidden\nBetter-CUI --legacy-route-probe-hidden\nBetter-CUI --pinch-probe-hidden\nBetter-CUI --hand-probe-hidden\nBetter-CUI --resize-probe [--hidden]\nBetter-CUI --layout-probe-hidden\nBetter-CUI --fanout-probe\nBetter-CUI --unpack-probe\nBetter-CUI --instance-probe-hidden\nBetter-CUI --failure-probe-hidden\nBetter-CUI --lora-list-probe-hidden\nBetter-CUI --trigger-probe-hidden\nBetter-CUI --clipboard-probe [--hidden]\nBetter-CUI --floating-probe [--hidden]\nBetter-CUI --reroute-probe [--hidden]\nBetter-CUI --relink-probe\nBetter-CUI --join-clips --catalog object_info.json --write-copy new.json a.mp4 b.mp4 ...\nBetter-CUI --mux video.mp4 audio.wav new.mp4 [--keep-original-audio] [--fit-audio] [--measure]\nBetter-CUI --compat-copy workflow.json --catalog object_info.json [--render out.png | --write-copy new.json]\nBetter-CUI --history-remove-probe (--render out.png | --hidden)\nBetter-CUI --job-output ID --server URL [--render out.png | --probe-hidden]\nBetter-CUI --batch-grid-probe [--render out.png]\nBetter-CUI --node-library-probe object_info.json [--folders|--blueprints] [--render out.png]\nBetter-CUI --picker-probe object_info.json [--image-filter] [--hidden]\nBetter-CUI --preview-probe-hidden|--preview-probe-visible (Windows metrics)\nBetter-CUI --embedded-probe-hidden media object_info.json [--allow-software-decoder|--execution]\nBetter-CUI --video-probe-hidden clip.mp4 [--full]\nBetter-CUI --probe-dir DIR [--hidden] [--scene FILE_NUMBER root|INDEX [--inspect ID]] [--no-minimap]\nBetter-CUI [workflow.json|image.png|image.webp|video.mp4|video.mov|video.m4v|video.webm|video.mkv|audio.flac|audio.mp3|audio.ogg|audio.opus] [--server http://127.0.0.1:8188 | --catalog object_info.json] [--render out.png] [--subgraph INDEX [--ports]] [--inspect ID [--storyboard|--audio-timing|--audio-copy|--boxes]] [--tab workflow.json ...] [--preview image.png|clip.mp4|audio.flac [--preview-at ID]] [--mask image.png|--mask-demo] [--smoke|--batch-smoke|--video-smoke|--compare-smoke|--save-smoke|--assist-smoke|--tags-smoke|--board-smoke|--rife-smoke|--loop-smoke|--files-smoke|--color-smoke] [--minimap|--no-minimap] [--viewer [--actual-size]] [--director] [--jobs] [--models | --workflows [--workflow-user ID]] [--probe --hidden] [--missing|--upgrades|--preview-ports|--check-models|--check-branches|--api-preview] [--probe|--queue-probe|--text-probe] [--link-mode spline|linear|straight|hidden] [--stress N [--crossings|--long-crossings] [--stress-json out.json|--hidden]] [--audit DIR] [--check] [--export-api out.json] [--only-output ID ...]"
                 );
                 return Ok(());
             }
@@ -1446,7 +1460,7 @@ fn main() -> Result<()> {
         let (poster, original) = media::local(&p)?;
         app.event(
             &cpu.ctx,
-            backend::Event::Output(id, poster, original, false),
+            backend::Event::Output(id, poster.into(), original, false),
         );
     }
     if smoke {

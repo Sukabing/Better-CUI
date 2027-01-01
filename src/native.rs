@@ -366,8 +366,8 @@ struct Host {
     desktop: Option<desktop::Probe>,
     repaint: repaint::Deadlines,
     wake: Option<Instant>,
-    // 仅限显式的视频回放对照。默认测量仍持续重绘以保持压力基线可比。
-    paced_video: bool,
+    // 显式按需回放或推理对照。默认测量仍持续重绘以保持压力基线可比。
+    paced: bool,
     probe: Option<Instant>,
     // 推理诊断可能要等待慢盘数分钟。系统暂停 WM_PAINT 时，仍应
     // 按时处理进度与超时，不能依赖下一次用户输入唤醒窗口。
@@ -517,9 +517,16 @@ impl Host {
         };
         let submit = timer.as_ref().map(|_| Instant::now());
         b.present().map_err(|e| anyhow!("{e}"))?;
-        if let (Some(timer), Some(start)) = (&mut timer, submit) {
-            timer.submitted(start);
-        }
+        // 在任何像素回读、校验队列或 DXGI 查询之前记时。普通窗口不读时钟。
+        let submitted = submit.map(|start| {
+            let end = Instant::now();
+            if let Some(timer) = timer.as_mut() {
+                timer.submitted(start, end);
+            }
+            end
+        });
+        #[cfg(not(all(windows, feature = "metrics")))]
+        let _ = submitted;
         #[cfg(all(windows, feature = "metrics"))]
         let readback = sample.is_some();
         #[cfg(all(windows, feature = "metrics"))]
@@ -533,12 +540,13 @@ impl Host {
             if let Some(timer) = &mut timer {
                 timer.queried(query);
             }
-            if let Some(run) = &mut self.app.inference {
-                run.presented()?;
-            }
             if let Some((child, before_first_frame)) = self.app.video_child()? {
                 m.sample_decoder(child, before_first_frame)?;
             }
+        }
+        #[cfg(all(windows, feature = "metrics"))]
+        if let Some(run) = &mut self.app.inference {
+            run.presented(submitted.ok_or_else(|| anyhow!("推理诊断缺少提交时刻"))?)?;
         }
         if let Some(timer) = timer {
             self.timing.rows(self.cpu.refreshed, size.height as usize);
@@ -556,7 +564,7 @@ impl Host {
         let delay = out.viewport_output[&egui::ViewportId::ROOT].repaint_delay;
         let now = Instant::now();
         self.wake = self.repaint.finish(now, delay);
-        if self.paced_video {
+        if self.paced {
             // 隐藏窗口不会收到可靠的 WM_PAINT。在最后一帧提交后再核对一次
             // 截止时间，停播时为 0，即便 egui 不再请求刷新也能退出并验尾帧。
             let duration = self.app.sample_deadline().unwrap_or(12.);
@@ -570,7 +578,7 @@ impl Host {
 impl ApplicationHandler for Host {
     /// 工作线程的即时请求只负责唤醒。绘制和窗口状态始终在事件线程上处理。
     fn user_event(&mut self, _el: &ActiveEventLoop, (): ()) {
-        if self.paced_video {
+        if self.paced {
             self.wake = Some(Instant::now());
         } else if let Some((win, _, _)) = &self.view
             && win.is_minimized() != Some(true)
@@ -703,9 +711,9 @@ impl ApplicationHandler for Host {
         // 隐藏窗口不保证收到 WM_PAINT，主动驱动同一个 softbuffer 提交路径。
         // 仅隐藏测量时轮询，不给普通窗口增加空闲负载；隐藏窗口结果单独标记。
         if self.hidden && self.view.is_some() && !el.exiting() {
-            // 定时回放可能被其他系统事件提前唤醒。只有到期或首帧通知才绘制，
-            // 不能把事件循环的每次唤醒都当成视频更新。
-            if self.paced_video
+            // 定时回放和按需推理只在下一次重绘到期或工作线程交付时绘制。
+            // 隐藏窗口没有可靠的系统绘制通知，不能把每次事件循环唤醒算作一帧。
+            if self.paced
                 && let Some(t) = self.wake
                 && t > Instant::now()
             {
@@ -716,9 +724,7 @@ impl ApplicationHandler for Host {
                 self.error = Some(format!("{e:#}"));
                 el.exit();
             } else if !el.exiting() {
-                let wait = self
-                    .wake
-                    .filter(|&t| self.paced_video && t > Instant::now());
+                let wait = self.wake.filter(|&t| self.paced && t > Instant::now());
                 el.set_control_flow(wait.map_or(ControlFlow::Poll, ControlFlow::WaitUntil));
             }
             return;
@@ -801,7 +807,11 @@ fn preview_example(ctx: &Context) -> Result<App> {
         .collect();
     app.event(
         ctx,
-        crate::backend::Event::Live("1".into(), egui::ColorImage::new([w, h], pixels), true),
+        crate::backend::Event::Live(
+            "1".into(),
+            egui::ColorImage::new([w, h], pixels).into(),
+            true,
+        ),
     );
     app.preview_probe = Some(("1".into(), 0));
     Ok(app)
@@ -1017,7 +1027,7 @@ pub fn embedded_probe(path: &Path, catalog: &Path, software: bool, execution: bo
     run_window(cpu, app, true, None, true)
 }
 
-/// 固定图无人值守推理，实际走原生提交和 DXGI 采样，不接收系统输入。
+/// 固定图无人值守推理，实际走原生提交，不接收系统输入。仅显式延迟对照跳过 DXGI。
 pub fn hidden_inference(app: App, device: &str) -> Result<()> {
     anyhow::ensure!(app.inference.is_some(), "缺少推理探针");
     if device == "paired-anima" {
@@ -1027,7 +1037,13 @@ pub fn hidden_inference(app: App, device: &str) -> Result<()> {
     } else {
         println!("checkpoint_hidden=true");
     }
-    run_window(Cpu::new(), app, true, None, true)
+    if app.inference.as_ref().is_some_and(|run| run.latency_only) {
+        println!("latency_only=true dxgi_sampling=false");
+    }
+    let paced = app.inference.as_ref().is_some_and(|run| run.on_demand);
+    let mut host = Host::new(Cpu::new(), app, true, None, true)?;
+    host.paced = paced;
+    host.run()
 }
 
 pub fn run_tour(cpu: Cpu, app: App, tour: Tour) -> Result<()> {
@@ -1050,7 +1066,7 @@ pub fn video_probe(path: &Path, full: bool) -> Result<()> {
     );
     app.event(
         &cpu.ctx,
-        crate::backend::Event::Output("6".into(), poster, original, false),
+        crate::backend::Event::Output("6".into(), poster.into(), original, false),
     );
     app.open_viewer()?;
     if full {
@@ -1061,7 +1077,7 @@ pub fn video_probe(path: &Path, full: bool) -> Result<()> {
     if cfg!(all(windows, feature = "metrics"))
         && std::env::var_os("BETTER_CUI_VIDEO_PACED").as_deref() == Some(std::ffi::OsStr::new("1"))
     {
-        host.paced_video = true;
+        host.paced = true;
         println!("video_paced=true");
     }
     host.run()
@@ -1073,6 +1089,10 @@ fn run_window(cpu: Cpu, app: App, probe: bool, tour: Option<Tour>, hidden: bool)
 
 impl Host {
     fn new(cpu: Cpu, app: App, probe: bool, tour: Option<Tour>, hidden: bool) -> Result<Self> {
+        // 某些独显在空闲后一次查询可能阻塞几十毫秒。单独对照组保留绘制、
+        // 时钟和像素核对，在创建适配器之前关闭显存测量，不产生零值占位。
+        #[cfg(all(windows, feature = "metrics"))]
+        let measure_memory = probe && !app.inference.as_ref().is_some_and(|run| run.latency_only);
         Ok(Self {
             #[cfg(all(windows, feature = "metrics"))]
             desktop: None,
@@ -1084,9 +1104,11 @@ impl Host {
             view: None,
             clipboard_mods: Default::default(),
             #[cfg(all(windows, feature = "metrics"))]
-            meter: probe.then(crate::metrics::Meter::new).transpose()?,
+            meter: measure_memory
+                .then(crate::metrics::Meter::new)
+                .transpose()?,
             repaint: Default::default(),
-            paced_video: false,
+            paced: false,
             wake: Some(Instant::now() + Duration::from_millis(1)),
             probe: probe.then(Instant::now),
             inference_tick: Instant::now(),
@@ -1097,6 +1119,10 @@ impl Host {
 
     fn run(mut self) -> Result<()> {
         let events = EventLoop::new()?;
+        let backend = events.create_proxy();
+        self.app.wake_on_delivery(move || {
+            let _ = backend.send_event(());
+        });
         let wake = events.create_proxy();
         let owner = std::thread::current().id();
         self.repaint.observe(&self.cpu.ctx);

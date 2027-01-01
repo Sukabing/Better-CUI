@@ -886,7 +886,7 @@ fn live_sampler_repaint_changes_cached_pixels() -> Result<()> {
         let pixels = egui::ColorImage::filled([128, 96], egui::Color32::from_rgb(r, g, b));
         app.event(
             &cpu.ctx,
-            crate::backend::Event::Live("3".into(), pixels, true),
+            crate::backend::Event::Live("3".into(), pixels.into(), true),
         );
         for step in 0..2 {
             cpu.preserved = i > 0 || step > 0;
@@ -1123,7 +1123,7 @@ fn progress_pixels_reset_on_finish() -> Result<()> {
             (197. - 74. * u * v) as u8,
         );
     }
-    app.event(&cpu.ctx, Event::Live("11:12:3".into(), chart, true));
+    app.event(&cpu.ctx, Event::Live("11:12:3".into(), chart.into(), true));
     // 只数连续的实心横线，排除抗锯齿文字以及不相邻的同色像素。
     let width = |cpu: &Cpu| {
         cpu.pixels
@@ -1196,7 +1196,7 @@ fn overlay_scene(cpu: &Cpu, kind: usize) -> Result<App> {
             &cpu.ctx,
             backend::Event::Live(
                 "6".into(),
-                backend::decode(include_bytes!("../../examples/alpha-check.png"))?,
+                backend::decode(include_bytes!("../../examples/alpha-check.png"))?.into(),
                 false,
             ),
         );
@@ -1680,12 +1680,12 @@ fn inference_pixels_native_preview() -> Result<()> {
             });
             let image = egui::ColorImage::from_rgb([256, 192], pixels.as_raw());
             let event = if step < 4 {
-                Event::Live("3".into(), image, true)
+                Event::Live("3".into(), image.into(), true)
             } else {
                 let mut png = std::io::Cursor::new(Vec::new());
                 pixels.write_to(&mut png, image::ImageFormat::Png)?;
                 let original = crate::gallery::Original::store(png.get_ref(), [256, 192])?;
-                Event::Output("5".into(), image, original, false)
+                Event::Output("5".into(), image.into(), original, false)
             };
             // 直接注入时绕过队列的任务归属检查，手动复现 run_event 的观察顺序。
             app.inference.as_mut().unwrap().observe(&event);
@@ -1694,7 +1694,7 @@ fn inference_pixels_native_preview() -> Result<()> {
         cpu.preserved = step > 0;
         cpu.frame(&mut app, raw, size, Some(&mut window), None);
         let run = app.inference.as_mut().unwrap();
-        run.presented()?;
+        run.presented(std::time::Instant::now())?;
         assert_eq!(
             run.checked_images(),
             (step.min(3) as usize, usize::from(step >= 4))
@@ -1740,12 +1740,12 @@ fn inference_pixels_nested_camera() -> Result<()> {
             });
             let image = egui::ColorImage::from_rgb([edge as usize; 2], pixels.as_raw());
             let event = if step < 36 {
-                Event::Live("11:12:3".into(), image, true)
+                Event::Live("11:12:3".into(), image.into(), true)
             } else {
                 let mut png = std::io::Cursor::new(Vec::new());
                 pixels.write_to(&mut png, image::ImageFormat::Png)?;
                 let original = crate::gallery::Original::store(png.get_ref(), [1024; 2])?;
-                Event::Output("11:5".into(), image, original, false)
+                Event::Output("11:5".into(), image.into(), original, false)
             };
             app.inference.as_mut().unwrap().observe(&event);
             app.event(&cpu.ctx, event);
@@ -1753,7 +1753,7 @@ fn inference_pixels_nested_camera() -> Result<()> {
         cpu.preserved = step > 0;
         cpu.frame(&mut app, raw, size, Some(&mut window), None);
         run = app.inference.take().unwrap();
-        if let Err(e) = run.presented() {
+        if let Err(e) = run.presented(std::time::Instant::now()) {
             failures.push(format!("step={step} {e:#}"));
         }
     }
@@ -1814,7 +1814,10 @@ fn retained_live_preview_updates() -> Result<()> {
                 (&mut live, &mut b, &mut dst)
             };
             cpu.preserved = k != 0 && i > 0;
-            app.event(&cpu.ctx, Event::Live("6".into(), image.clone(), true));
+            app.event(
+                &cpu.ctx,
+                Event::Live("6".into(), image.clone().into(), true),
+            );
             let start = Instant::now();
             cpu.frame(app, raw.clone(), size, Some(buffer), None);
             if i >= 4 {

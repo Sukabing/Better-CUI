@@ -76,8 +76,11 @@ impl App {
                             && m.fps.is_finite()
                     })
                 {
-                    let tex =
-                        ctx.load_texture("video-reference", pixels, egui::TextureOptions::LINEAR);
+                    let tex = ctx.load_texture(
+                        "video-reference",
+                        egui::ImageData::Color(pixels),
+                        egui::TextureOptions::LINEAR,
+                    );
                     self.gallery.video_reference = Some((req.need.clone(), Arc::new(source), tex));
                     req.received = true;
                 }

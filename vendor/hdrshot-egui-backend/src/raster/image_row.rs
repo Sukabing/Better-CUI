@@ -37,7 +37,15 @@ pub(super) fn draw(tex: &EguiTexture, dst: &mut [[u8; 4]], uv: Vec2, step: f32) 
     #[cfg(all(target_arch = "x86_64", feature = "std"))]
     if std::is_x86_feature_detected!("avx2") {
         // SAFETY: 仅在运行时确认处理器支持 AVX2 后进入。
-        return unsafe { draw_avx2(tex, dst, uv, step) };
+        // 第一像素只用于选择是否值得尝试快路径，不能证明其余像素不透明。
+        // 一行只分派一次，带透明边框的图片可直接走完整插值与混合。
+        return unsafe {
+            if uv.y != 0. && tex.data.first().is_some_and(|p| p[3] == 255) {
+                draw_avx2::<true>(tex, dst, uv, step)
+            } else {
+                draw_avx2::<false>(tex, dst, uv, step)
+            }
+        };
     }
     draw_scalar(tex, dst, uv, step);
 }
@@ -83,7 +91,12 @@ fn draw_scalar(tex: &EguiTexture, dst: &mut [[u8; 4]], uv: Vec2, step: f32) {
 /// 会改变浮点舍入，长行末端甚至可能越过源像素边界。权重及颜色才并行计算。
 #[cfg(all(target_arch = "x86_64", feature = "std"))]
 #[target_feature(enable = "avx2")]
-fn draw_avx2(tex: &EguiTexture, dst: &mut [[u8; 4]], uv: Vec2, step: f32) {
+fn draw_avx2<const CHECK_OPAQUE: bool>(
+    tex: &EguiTexture,
+    dst: &mut [[u8; 4]],
+    uv: Vec2,
+    step: f32,
+) {
     use crate::color::avx2::over_eight;
     use core::arch::x86_64::*;
 
@@ -167,10 +180,33 @@ fn draw_avx2(tex: &EguiTexture, dst: &mut [[u8; 4]], uv: Vec2, step: f32) {
             ));
             _mm256_sllv_epi32(bytes, _mm256_set1_epi32(shift))
         };
-        let mut src = _mm256_or_si256(
-            _mm256_or_si256(channel(0), channel(8)),
-            _mm256_or_si256(channel(16), channel(24)),
-        );
+        let rgb = _mm256_or_si256(_mm256_or_si256(channel(0), channel(8)), channel(16));
+        // 只检查本批已经读取的四角，局部更新使某个像素变透明时立即走原混合路径。
+        // unit(255) 精确等于 1。四角全不透明时 alpha 等于四个非负权重之和，
+        // 在 [0,1] 内做减法、乘法与三次相加的误差小于 32 个 f32::EPSILON，
+        // 换算到 8 位还不到 0.001 个色阶，量化必为 255，背景贡献为零。
+        // UV 原点有独立的缓存颜色，纵坐标为零的行仍按下方通用逻辑处理。
+        let alpha = _mm256_set1_epi32(0xff00_0000_u32 as i32);
+        let taps = _mm256_and_si256(_mm256_and_si256(a, b), _mm256_and_si256(c, d));
+        if CHECK_OPAQUE && _mm256_testc_si256(taps, alpha) != 0 {
+            // SAFETY: chunks_exact_mut(8) 恰好提供 32 字节，不读目标且不越过行尾。
+            unsafe {
+                pixels
+                    .as_mut_ptr()
+                    .cast::<__m256i>()
+                    .write_unaligned(_mm256_or_si256(rgb, alpha));
+            }
+            drawn += 8;
+            continue;
+        }
+        let mut src = if CHECK_OPAQUE {
+            _mm256_or_si256(rgb, channel(24))
+        } else {
+            _mm256_or_si256(
+                _mm256_or_si256(channel(0), channel(8)),
+                _mm256_or_si256(channel(16), channel(24)),
+            )
+        };
         if uv.y == 0. {
             let is_zero = _mm256_cmp_ps::<_CMP_EQ_OQ>(us, _mm256_setzero_ps());
             src = _mm256_blendv_epi8(
