@@ -3,6 +3,7 @@
 use super::*;
 use egui::{Align2, FontId, Sense, Shape, Stroke};
 
+#[derive(PartialEq)]
 struct Page {
     id: String,
     name: String,
@@ -216,6 +217,27 @@ impl Palette {
         });
         let (index, _) = hits.next()?;
         hits.next().is_none().then_some(index)
+    }
+
+    /// 含手工框的执行副本需要明确的目录 ID。种子与自动模式仍存在多种可能。
+    fn fixed_page(&self, layout: &V, count: usize) -> Option<&Page> {
+        self.pages.iter().find(|page| {
+            !self.overridden
+                && page.id == text(&layout["layout_id"])
+                && page.panels.len() == count
+                && page.fits(layout)
+        })
+    }
+
+    pub(super) fn fixed(&self, layout: &V, count: usize) -> bool {
+        self.fixed_page(layout, count).is_some()
+    }
+
+    /// 用户看到的是编辑器打开时的缩略图。后台目录刷新可能复用 ID 而改变尺寸、
+    /// 轮廓或格序，创建前需确认同一张版式仍在；无关版式的增删不妨碍创建。
+    pub(super) fn unchanged(&self, now: &Self, layout: &V, count: usize) -> bool {
+        self.fixed_page(layout, count)
+            .is_some_and(|page| now.fixed_page(layout, count) == Some(page))
     }
 
     pub(super) fn show(&self, ui: &mut Ui, layout: &mut V, count: usize, selected: usize) {

@@ -54,6 +54,33 @@ QUERY = '''
         await asyncio.wait_for(release.wait(), 30)
 '''
 
+# 只替换内存色卡的读取端，原插件的逐图加载、异常处理和返回顺序保持不变。
+# 首次读 hold 时暂停执行线程，HTTP 线程仍能接收针对该任务的 /interrupt。
+IMAGE_PROBE = '''
+import threading
+reads = []
+release_image = threading.Event()
+read_fixture = _fetch_supported_media
+
+def _fetch_supported_media(name):
+    label = name.rsplit("/", 1)[-1].split(".", 1)[0]
+    reads.append(label)
+    if label == "hold":
+        if not release_image.wait(25):
+            raise TimeoutError("未释放色卡")
+        name = "https://cdn.donmai.us/original/leaf.png"
+    return read_fixture(name)
+
+@routes.get("/fixture_image_reads")
+async def image_reads(request):
+    return web.json_response(reads.copy())
+
+@routes.post("/fixture_release_image")
+async def unblock_image(request):
+    release_image.set()
+    return web.json_response(True)
+'''
+
 
 def stage(folder, module, exe, *, landscape=None):
     """只导入固定版类、原版 ShowText 和内存色卡。固定版站点路由完全不加载。"""
@@ -83,6 +110,8 @@ def stage(folder, module, exe, *, landscape=None):
         return row
 
 """ + hook)
+    else:
+        code += IMAGE_PROBE
     source = (COMFY / "custom_nodes/better_cui_fixture/__init__.py").read_text("utf8")
     show, = [node for node in ast.parse(source).body
              if isinstance(node, ast.ClassDef) and node.name == "ShowText"]
@@ -113,7 +142,7 @@ def wait_for(read, timeout=25):
     raise TimeoutError("隔离图库没有在期限内返回预期状态")
 
 
-def submit(folder, exe, case, seed, *, images=False, items=None, count=1, random=True):
+def submit(folder, exe, case, seed, *, images=False, items=None, count=1, random=True, colors=None):
     """以 Rust 实际导出的 API 为唯一提交来源。首轮、后续轮和取消都经过严格检查。"""
     if images:
         doc = json.loads((ROOT / "examples/board-branches.json").read_bytes())
@@ -144,6 +173,16 @@ def submit(folder, exe, case, seed, *, images=False, items=None, count=1, random
         {GALLERY, "PreviewImage", "PreviewAny"} if images else {GALLERY, SHOW})
     job = api("/prompt", {"prompt": graph, "extra_data": {"extra_pnginfo": {"workflow": doc}}})
     pid = job["prompt_id"]
+    if case == "image_interrupt":
+        try:
+            wait_for(lambda: api("/fixture_image_reads")[-1:] == ["hold"])
+            api("/interrupt", {"prompt_id": pid}, binary=True)
+        finally:
+            api("/fixture_release_image", {})
+        entry = wait_for(lambda: api("/history/" + pid).get(pid))
+        assert any(m[0] == "execution_interrupted" for m in entry["status"]["messages"])
+        assert not entry["outputs"]
+        return
     if case == "interrupt":
         try:
             wait_for(lambda: api("/fixture_board_counts").get("waiting"))
@@ -163,11 +202,16 @@ def submit(folder, exe, case, seed, *, images=False, items=None, count=1, random
     assert nodes[0]["widgets_values_named"] == node["widgets_values_named"]
     outputs = entry["outputs"]
     if images:
-        desc, = outputs["2"]["images"]
-        data = api("/view?" + urlencode(desc), binary=True)
-        with Image.open(BytesIO(data)) as im:
-            color = {42: "#4b9664", 43: "#508dcc"}[seed]
-            assert im.size == (64, 48) and im.convert("RGB").tobytes() == Image.new("RGB", im.size, color).tobytes()
+        if colors is None:
+            colors = [{42: "leaf", 43: "sky"}[seed]]
+        for desc, label in zip(outputs["2"]["images"], colors, strict=True):
+            data = api("/view?" + urlencode(desc), binary=True)
+            with Image.open(BytesIO(data)) as im:
+                # 固定版读取失败时保留原位置，用黑色 1×1 占位，不能把后续图文对前移。
+                color = {"leaf": "#4b9664", "sky": "#508dcc", "missing": "#000000"}[label]
+                size = (1, 1) if label == "missing" else (64, 48)
+                assert im.size == size and im.convert("RGB").tobytes() == Image.new("RGB", size, color).tobytes()
+                assert json.loads(im.info["prompt"])["1"]["inputs"] == expected
         return outputs["3"]["text"]
     # PromptQueue.get 在执行前就深拷贝队列项，历史的 extra_pnginfo 保留入队
     # 草稿。ShowText 写到运行时画布的结果应从 outputs 验证，不能信任旧控件。
@@ -197,6 +241,41 @@ def verify(folder, exe):
     assert len(api("/history")) == 7
     print("paired_gallery inputs=10 success=6 interrupted=1 histories=match text=match "
           "empty_query=match rgb=2 list=match fixed=match thumbnails=0", flush=True)
+    verify_image_batch(folder, exe)
+
+
+def verify_image_batch(folder, exe):
+    """比较固定版和配对版相同选择顺序的像素与文本，抽样次序仅针对 Better-CUI。"""
+    def row(name):
+        return dict(prompt=name, image_url=f"https://cdn.donmai.us/original/{name}.png")
+
+    before = api("/fixture_image_reads")
+    submit(folder, exe, "image_interrupt", 42, items=[row("sky"), row("hold")], images=True, count=2)
+    actual = api("/fixture_image_reads")[len(before):]
+    print(f"gallery_image_interrupt attempted={len(actual)} remaining_started={len(actual) - 1}", flush=True)
+    assert actual == ["hold"], actual
+
+    # 回放同一候选两次，再改变种子；固定版直接按预期顺序输入，作为像素基准。
+    start = len(api("/fixture_image_reads"))
+    before_counts = api("/fixture_board_counts")
+    expected_reads = []
+    for case, seed, first, random in [
+            ("list_1", 42, "leaf", True), ("list_2", 42, "leaf", True),
+            ("fixed_pair", 42, "leaf", False), ("reversed", 43, "leaf", True),
+            ("missing_pair", 42, "missing", True), ("missing_fixed", 42, "missing", False)]:
+        names = ["sky", first]
+        colors = list(reversed(names)) if seed == 42 else names
+        items = [row(k) for k in (names if random else colors)]
+        text = submit(folder, exe, case, seed, items=items, images=True, count=2, random=random, colors=colors)
+        assert text == colors, (case, text)
+        expected_reads.extend(colors)
+    assert api("/fixture_image_reads")[start:] == expected_reads
+    assert api("/fixture_board_counts") == {**before_counts, "images": before_counts["images"] + 12}
+    assert submit(folder, exe, "search_pair", 42, images=True, count=2, colors=["leaf", "sky"]) == [LEAF, SKY]
+    assert api("/fixture_image_reads")[-2:] == ["leaf", "sky"]
+    assert len(api("/history")) == 15
+    print("gallery_image_pairs tasks=7 ordered=match fixed_reference=match seed_replay=match "
+          "missing_placeholder=match search=match", flush=True)
 
 
 def run(folder, binary, no_wmi):

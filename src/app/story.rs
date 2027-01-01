@@ -5,6 +5,7 @@ use serde_json::value::RawValue;
 use std::collections::HashSet;
 
 mod layouts;
+mod notes;
 mod portable;
 mod structure;
 use structure::Change;
@@ -131,6 +132,7 @@ pub(super) struct Editor {
     error: String,
     confirm: bool,
     portable: Option<portable::Draft>,
+    review_layout: Option<V>,
     id: egui::Id,
     pub(super) frames: usize,
 }
@@ -138,6 +140,8 @@ pub(super) struct Editor {
 const NUMBERS: [&str; 3] = ["seed", "steps", "cfg"];
 enum Action {
     Preview,
+    ReviewNotes,
+    CreateReviewed,
     Create,
     Back,
     Apply,
@@ -266,6 +270,7 @@ impl Editor {
             error: String::new(),
             confirm: false,
             portable: None,
+            review_layout: None,
             id: egui::Id::unique(("story", rand::random::<u64>())),
             frames: 0,
         })
@@ -634,6 +639,9 @@ impl Editor {
         if let Some(draft) = &mut self.portable {
             return draft.show(ui, self.id, &self.error);
         }
+        if self.review_layout.is_some() {
+            return notes::show(self, ui);
+        }
         let mut decision = None;
         // 所有列绘制完后再改动数组，避免同一帧中不同面板使用不同的角色或分镜下标。
         let mut pending = None;
@@ -647,6 +655,10 @@ impl Editor {
                     if self.scope.is_none() && !self.confirm && ui.button("预览原生副本…")
                         .on_hover_text("查看本地生成的提示词和固定参数。生成副本需要原生节点目录，不会提交任务。").clicked(){
                         decision=Some(Action::Preview);
+                    }
+                    if self.scope.is_none() && !self.confirm && notes::present(&self.data)
+                        && ui.button("预览附注副本…").on_hover_text("逐项核对兼容节点无法解释的附注，选版后仅创建新标签。").clicked() {
+                        decision = Some(Action::ReviewNotes);
                     }
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         if ui
@@ -762,8 +774,23 @@ impl App {
             Some(Action::Cancel) => {}
             Some(Action::Back) => {
                 editor.portable = None;
+                editor.review_layout = None;
                 editor.error.clear();
                 self.story = Some(editor);
+            }
+            Some(Action::ReviewNotes) => {
+                editor.error.clear();
+                match notes::begin(&editor, self) {
+                    Ok(layout) => editor.review_layout = Some(layout),
+                    Err(err) => editor.error = err.to_string(),
+                }
+                self.story = Some(editor);
+            }
+            Some(Action::CreateReviewed) => {
+                if let Err(err) = notes::create(&editor, self) {
+                    editor.error = err.to_string();
+                    self.story = Some(editor);
+                }
             }
             Some(Action::Preview) => {
                 editor.error.clear();

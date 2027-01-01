@@ -53,7 +53,13 @@ impl Canvas {
         self.points = items
             .marks
             .iter()
-            .filter(|m| rect.contains(self.screen(m.pos)))
+            .filter(|m| {
+                // 与 LiteGraph isPointInRect 一致。反向拖框时，以圆心为起点
+                // 向左或向上拉，圆心恰在右边或下边，不应被一同选中。
+                let p = self.screen(m.pos);
+                (rect.left()..rect.right()).contains(&p.x)
+                    && (rect.top()..rect.bottom()).contains(&p.y)
+            })
             .map(|m| m.id)
             .collect();
         self.groups = items

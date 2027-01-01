@@ -1,0 +1,18 @@
+[
+  ["title_early", [80,-15], [388,245], "early", "select", [1,2], [1]],
+  ["title_late", [80,-15], [388,245], "late", "node", [1], []],
+  ["body_early", [90,12], [388,245], "early", "select", [1,2], [1]],
+  ["body_late", [90,12], [388,245], "late", "node", [1], []],
+  ["blank_early", [280,4], [72,249], "early", "select", [1,2], []],
+  ["blank_late", [280,4], [72,249], "late", "pan", [6], []],
+  ["right_edge", [325,110], [125,259], "early", "select", [1,2], []],
+  ["bottom_edge", [325,110], [380,64], "early", "select", [], []],
+  ["top_left", [325,110], [500,256], "early", "select", [], [1,2]],
+  ["mark_late", [325,110], [125,259], "late", "point", [], [1]],
+  ["number_early", [115,36], [160,36], "early", "select", [1], []],
+  ["number_late", [115,36], [160,36], "late", "number", [6], []],
+  ["number_plain", [115,36], [160,36], "plain", "number", [6], []],
+  ["corner_early", [4,-28], [-26,-48], "early", "select", [1], []],
+  ["corner_late", [4,-28], [-26,-48], "late", "resize", [6], []],
+  ["corner_plain", [4,-28], [-26,-48], "plain", "resize", [6], []]
+]

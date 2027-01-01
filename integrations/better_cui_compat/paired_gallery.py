@@ -47,7 +47,26 @@ def _draw(executable, port, payload):
         items = json.loads(data)["selections"]
         if not isinstance(items, list) or len(items) != payload["random_count"]:
             raise ValueError("图库抽取结果数不符")
-        return data.decode("utf8")
+        return data.decode("utf8"), items
+
+
+def _load_ordered(load, items, kwargs):
+    """仅用于随机模式的多张原图。保留固定版解码和失败占位，在图片之间响应中断。"""
+    import nodes
+    images, prompts = [], []
+    for item in items:
+        raw = json.dumps({"selections": [item]}, ensure_ascii=False, allow_nan=False)
+        # 上游会捕获单张加载异常并填入占位图。检查必须放在该调用之外，
+        # 否则会把中断也转成占位图，并继续读取后续 URL。
+        nodes.before_node_execution()
+        batch, text = load(selection_data=raw, **kwargs)
+        if len(batch) != 1 or len(text) != 1:
+            raise ValueError("图库图片与提示词数量不符")
+        images.append(batch[0])
+        prompts.append(text[0])
+    # 最后一张在途时也可能发生取消，不能把部分结果送往下游。
+    nodes.before_node_execution()
+    return images, prompts
 
 
 def pair(gallery, executable, *, allow_search=True):
@@ -97,7 +116,9 @@ def pair(gallery, executable, *, allow_search=True):
             payload.update(seed=seed, random_count=random_count, prompts_only=not has_image)
             from server import PromptServer
             port = PromptServer.instance.port if allow_search else 0
-            selected = _draw(program, port, payload)
+            selected, items = _draw(program, port, payload)
+            if has_image and len(items) > 1:
+                return _load_ordered(super().get_selected_data, items, kwargs)
             return super().get_selected_data(selection_data=selected, **kwargs)
 
     return PairedGallery

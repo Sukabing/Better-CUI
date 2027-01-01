@@ -36,7 +36,7 @@ def fetch(route, data=None):
 
 
 @contextmanager
-def isolated(folder, no_wmi, clip):
+def isolated(folder, no_wmi, clip, *, moss_source=None):
     # 只允许临时模块；随机模块名同时标识服务身份。关闭节点缓存让两次
     # 计算都实际经过 U-Net 和 VAE，避免缓存相同结果造成误判。
     with socket.socket() as sock:
@@ -56,6 +56,21 @@ def isolated(folder, no_wmi, clip):
     if clip:
         (plugin / "encoder.py").write_bytes(fixture.with_name("story_clip_fixture.py").read_bytes())
         setup += "from . import encoder\nNODE_CLASS_MAPPINGS.update(encoder.NODE_CLASS_MAPPINGS)\n"
+    if moss_source is not None:
+        from stage_story_layout import stage
+        import ast
+        stage(plugin, moss_source)
+        for name in ("story_moss_fixture.py", "story_vae_fixture.py"):
+            (plugin / name).write_bytes(fixture.with_name(name).read_bytes())
+        # 沿用 CR 开关和 ShowText 的上游类。只注册这两类，不安装其它路由。
+        code = (COMFY / "custom_nodes/better_cui_fixture/__init__.py").read_text("utf8")
+        setup += "icons = {'Comfyroll/Utils/Logic': 'Comfyroll/Utils/Logic'}\n"
+        for name in ("CR_TextInputSwitch", "ShowText"):
+            node, = [n for n in ast.parse(code).body if isinstance(n, ast.ClassDef) and n.name == name]
+            setup += ast.get_source_segment(code, node) + "\n"
+        setup += ('from . import story_moss_fixture as moss\n'
+                  'NODE_CLASS_MAPPINGS.update({"CR Text Input Switch": CR_TextInputSwitch, '
+                  '"ShowText|pysssss": ShowText, **moss.NODE_CLASS_MAPPINGS})\n')
     (plugin / "__init__.py").write_text(setup, "utf8")
     env = dict(os.environ, TEMP=str(folder), TMP=str(folder), PYTHONDONTWRITEBYTECODE="1",
                OMP_NUM_THREADS="1", MKL_NUM_THREADS="1", CUDA_VISIBLE_DEVICES="-1",
@@ -72,6 +87,9 @@ def isolated(folder, no_wmi, clip):
            "--listen", HOST, "--port", str(PORT), "--cache-none", "--disable-auto-launch",
            "--base-directory", str(base), "--disable-all-custom-nodes",
            "--whitelist-custom-nodes", module, "--database-url", "sqlite:///:memory:"]
+    if moss_source is not None:
+        cmd += ["--use-pytorch-cross-attention"]
+        env.update(OMP_NUM_THREADS="4", MKL_NUM_THREADS="4")
     logfile = folder / "server.log"
     with logfile.open("xb") as log:
         proc = subprocess.Popen(cmd, cwd=folder, env=env, stdin=subprocess.DEVNULL,
@@ -95,6 +113,9 @@ def isolated(folder, no_wmi, clip):
             if clip and (catalog["BCUI_TinyClip"]["python_module"] != "custom_nodes." + module
                          or catalog["CLIPTextEncode"]["python_module"] != "nodes"):
                 raise RuntimeError("请使用原生文本编码节点和隔离的小型 CLIP")
+            if moss_source is not None and any(catalog[k]["python_module"] != "custom_nodes." + module
+                    for k in ("BCUI_TinyMoss", "CR Text Input Switch", "ShowText|pysssss")):
+                raise RuntimeError("MOSS 测试节点未注册到本轮服务")
             yield proc, catalog
         except Exception:
             print(logfile.read_text("utf8", errors="replace")[-1600:], file=sys.stderr)

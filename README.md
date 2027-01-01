@@ -205,7 +205,7 @@ cargo build --release --locked
 - **遮罩切换和提示词** 打开 [Impact 示例](examples/impact.json)切换整幅遮罩和矩形选区，或用 [WeiLin 示例](examples/weilin.json)编辑两段提示词。详见[接线、标签和原版重存限制](docs/impact.md)。
 - **视频插帧和放大** [RIFE 示例](examples/rife.json)可在画布中查看两帧之间插入的三帧。[ReCaVSR 示例](examples/recavsr.json)展示模型、视频和帧率接线。节点底部会提示空输出、互斥输入及解码器要求。见[模型要求和验证范围](docs/video-sr.md)。
 - **缺少插件时编辑已有节点** [示例](examples/saved-controls.json)展示合并清单、系统提示词和自定义提示词。支持 12 种已核对的控件布局，具名字段排序后也能按位置同步。[支持范围和测试](docs/saved-controls.md)。
-- **MossJSONPage** 可在[离线示例](examples/json-page.json)中点击 JSON 正文编辑。解析失败时标题提示行号，保存和撤销保留原始文本。选中[分镜示例](examples/storyboard.json)的节点，在参数面板打开[分镜编辑](docs/json-page.md#分镜编辑)，可新增、复制和删除分镜，调整对白顺序，给角色改名并同步出场名单和说话人引用。应用后可一次撤销。缺少插件时，可[创建原生分镜副本](docs/json-page.md#创建原生分镜副本)，核对 Rust 生成的整页提示词和固定参数，在新标签里继续工作。
+- **MossJSONPage** 可在[离线示例](examples/json-page.json)中点击 JSON 正文编辑。解析失败时标题提示行号，保存和撤销保留原始文本。选中[分镜示例](examples/storyboard.json)的节点，在参数面板打开[分镜编辑](docs/json-page.md#分镜编辑)，可新增、复制和删除分镜，调整对白顺序，给角色改名并同步出场名单和说话人引用。应用后可一次撤销。旧稿带页码、标题或备注时，可先[逐格核对附注并创建执行副本](docs/json-page.md#核对附注并创建执行副本)，原标签保留。缺少插件时，可[创建原生分镜副本](docs/json-page.md#创建原生分镜副本)，核对 Rust 生成的整页提示词和固定参数，在新标签里继续工作。
 - **图像对比和 MOSS 合并预设** 在 ImageCompare 节点拖动分隔线并切换两侧批次。在 MOSS 节点查看每层的 SFT 权重，切换到 Custom 可编辑 51 个系数。支持 V3 动态输入的自动增减和重新编号。见[示例与验证](docs/moss.md)。
 - **DaSiWa 状态开关** 单击未接线的布尔值即可切换。支持按条件禁用、旁路、开关级联及子图提升。若外层开关或 LoRA 参数类型错位，可在属性面板检查并选择「按内部值修复」。见[示例与验证](docs/status-switch.md)。
 

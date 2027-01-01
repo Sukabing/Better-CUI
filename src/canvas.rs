@@ -3150,14 +3150,14 @@ impl Canvas {
         let breaking = self.break_press;
         // 按下时已经有 Ctrl，原版会在判定端口前捕获框选。松键不能把本次操作
         // 改成接线。Ctrl+Alt 断线、三键反向接线和更早捕获的缩放分别处理。
-        let port_select = self.group_press_ctrl && !self.press_modifiers.alt;
+        let ctrl_select = self.group_press_ctrl && !self.press_modifiers.alt;
         if !ui.input(|i| i.pointer.primary_down() && i.focused) {
             self.break_press = None;
         }
         if breaking.is_some() && res.clicked_by(primary) {
             return actions;
         }
-        if port_select
+        if ctrl_select
             && res.clicked_by(primary)
             && let Some(idx) = press_socket(pos).and_then(|pt| pt.idx)
         {
@@ -3554,12 +3554,11 @@ impl Canvas {
                 && !pressed.alt;
             let source = press_socket(at);
             let mut keep_groups = false;
-            // 普通节点端口和分组标题按鼠标按下时的键判断。先拉出线再按 Ctrl
-            // 不会切换为框选，仍可在空白处保留线头。子图边界和浮线手柄单独处理。
-            let marquee = if source.is_some_and(|pt| pt.idx.is_some()) {
-                res.drag_started_by(primary) && port_select
-            } else if free && mark.is_none() && group_hit(at).is_some() {
-                self.group_press_ctrl && !mods.alt
+            // LiteGraph 在按下时决定是否框选。等到 egui 首次报告移动才读 Ctrl，
+            // 会把原本的框选误变为移动节点、改尺寸或调值。子图边界与浮线手柄
+            // 仍有各自的续接入口，先开始连线后再按 Ctrl 可以在空白处保留线头。
+            let marquee = if res.drag_started_by(primary) {
+                ctrl_select && source.is_none_or(|pt| pt.idx.is_some())
             } else {
                 mods.command && !mods.alt && source.is_none()
             };
@@ -3625,20 +3624,10 @@ impl Canvas {
                     self.points.clear();
                     Drag::Wire(src.begin(g, pressed), src.at)
                 } else if let Some(idx) = hit(at) {
-                    keep_groups = self.selected.contains(&idx);
-                    if !keep_groups {
-                        if append && corner(idx, at).is_none() && box_hit.is_none() {
-                            self.selected.push(idx);
-                            keep_groups = true;
-                        } else {
-                            self.points.clear();
-                            self.selected = vec![idx];
-                        }
-                    }
                     // 不能从固定节点发起拖动或调整尺寸，尤其不能移动选区中的其它节点。
                     // 命中插槽仍优先连线。失败的手势必须保留重做记录。
                     // 固定仅限制节点位置，仍可编辑参数。数值手势不会创建节点拖动的历史。
-                    if let Some(direction) = corner(idx, at) {
+                    let drag = if let Some(direction) = corner(idx, at) {
                         Drag::Resize(resize::Hold::begin(
                             idx,
                             direction,
@@ -3662,9 +3651,10 @@ impl Canvas {
                         Drag::Lora(hold)
                     } else if let Some((index, slot, rule, _)) = number_hit
                         && index == idx
-                        && !mods.shift
-                        && !mods.command
-                        && !mods.alt
+                        && !pressed.shift
+                        && !pressed.command
+                        && !pressed.ctrl
+                        && !pressed.alt
                     {
                         Drag::Number {
                             index,
@@ -3685,7 +3675,21 @@ impl Canvas {
                     } else {
                         actions.push(Action::Checkpoint);
                         Drag::Nodes
+                    };
+                    // 调数值与拉伸四角只作用于命中的节点。原有的节点、分组和
+                    // 分线点选区需要完整保留，不能在确定拖动对象前就替换选区。
+                    keep_groups = matches!(drag, Drag::Resize(_) | Drag::Number { .. })
+                        || self.selected.contains(&idx);
+                    if !keep_groups {
+                        if append && box_hit.is_none() {
+                            self.selected.push(idx);
+                            keep_groups = true;
+                        } else {
+                            self.points.clear();
+                            self.selected = vec![idx];
+                        }
                     }
+                    drag
                 } else if let Some((name, _)) =
                     boundaries.iter().find(|(_, rect)| rect.contains(at))
                 {
