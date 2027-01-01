@@ -68,6 +68,15 @@ impl Page {
         !id.is_empty() && (id == self.id || id == self.name || id == self.english)
     }
 
+    /// 目录的本地名称和英文名均可检索。另支持直接粘贴报告中的完整或部分 ID。
+    /// 仅缩小候选范围，绝不能把模糊命中的第一项写回正文。
+    fn contains(&self, query: &str) -> bool {
+        query.is_empty()
+            || [&self.id, &self.name, &self.english]
+                .iter()
+                .any(|label| label.to_lowercase().contains(query))
+    }
+
     fn fits(&self, layout: &V) -> bool {
         match (layout.get("width"), layout.get("height")) {
             (None, None) => true,
@@ -166,6 +175,8 @@ pub(super) struct Palette {
     previous: Option<usize>,
     overridden: bool,
     seeded: bool,
+    // 只随当前编辑器存活，不属于草稿、保存数据或后端的选版条件。
+    query: String,
 }
 
 impl Palette {
@@ -188,6 +199,7 @@ impl Palette {
         Self {
             pages,
             previous,
+            query: String::new(),
             overridden,
             // 旧兼容包只接受固定目录 ID。仅凭有缩略图不能推断支持新语法。
             seeded: options["better_cui_seeded_layout"] == true,
@@ -240,7 +252,7 @@ impl Palette {
             .is_some_and(|page| now.fixed_page(layout, count) == Some(page))
     }
 
-    pub(super) fn show(&self, ui: &mut Ui, layout: &mut V, count: usize, selected: usize) {
+    pub(super) fn show(&mut self, ui: &mut Ui, layout: &mut V, count: usize, selected: usize) {
         if self.pages.is_empty() {
             return;
         }
@@ -290,11 +302,54 @@ impl Palette {
         if choices.is_empty() {
             return;
         }
-        egui::ScrollArea::horizontal()
-            .id_salt(("layouts", count))
-            .show(ui, |ui| {
+        let current = choices
+            .iter()
+            .find(|p| p.matches(text(&layout["layout_id"])));
+        let mut reset = false;
+        ui.horizontal_wrapped(|ui| {
+            reset = ui
+                .add(
+                    egui::TextEdit::singleline(&mut self.query)
+                        .hint_text("搜索版式名或 ID")
+                        .desired_width(146.)
+                        .char_limit(256),
+                )
+                .changed();
+            if ui
+                .add_enabled(!self.query.is_empty(), Button::new("清空搜索"))
+                .clicked()
+            {
+                self.query.clear();
+                reset = true;
+            }
+            if let Some(page) = current
+                && ui
+                    .button("定位当前")
+                    .on_hover_text("仅按当前版式 ID 筛选，不修改草稿")
+                    .clicked()
+            {
+                self.query.clone_from(&page.id);
+                reset = true;
+            }
+        });
+        let query = self.query.trim().to_lowercase();
+        let hits: Vec<_> = choices
+            .iter()
+            .enumerate()
+            .filter(|(_, p)| p.contains(&query))
+            .collect();
+        if !query.is_empty() {
+            ui.weak(format!("匹配 {} / {} 种版式", hits.len(), choices.len()));
+        }
+        // 从列表尾部开始检索时也要立即看到首项。保留原目录编号，避免筛选后误选。
+        let mut strip = egui::ScrollArea::horizontal().id_salt(("layouts", count));
+        if reset {
+            strip = strip.horizontal_scroll_offset(0.);
+        }
+        if !hits.is_empty() {
+            strip.show(ui, |ui| {
                 ui.horizontal(|ui| {
-                    for (i, page) in choices.iter().enumerate() {
+                    for (i, page) in hits {
                         if page.card(
                             ui,
                             i,
@@ -307,6 +362,7 @@ impl Palette {
                     }
                 });
             });
+        }
         if let Some(page) = choices
             .iter()
             .find(|page| page.matches(text(&layout["layout_id"])))

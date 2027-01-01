@@ -110,7 +110,7 @@ $cat = 'scripts\compat\board-branch-catalog.json'
 
 1. 连接安装了图库插件的 ComfyUI 服务，在「属性」中点「打开图库选图…」。选图器也可为「列表抽取」添加候选。打开窗口不发出请求。
 2. 选择站点和分级，默认是 Danbooru 和一般级。查询支持逗号分隔的标签，标签内空格转成下划线。没有高亮的补全项时，按 Enter 或点「搜索图片」。请求经当前后端发出，插件可能访问外部站点。图片搜索调用后端的黑名单、标签过滤、帖子和缩略图代理接口。可选的[标签补全](#中英文标签补全)会单独请求后端。
-3. 点击图片多选，再点一次取消。翻页保留选择，改变查询、站点或分级后重新搜索会清空待选项。确认时按页码与网格顺序写入。悬停可看提示词，底部同步显示第一张的提示词。取消勾选所有分类等同全选。括号转义和下划线替换可以单独关闭。
+3. 默认单选，点另一张会换选，再点已选图会取消。勾选底部「多选」可跨页选图，确认时按页码与网格顺序写入。关闭「多选」保留当前待选项，下一次点图时才清除其他待选项。这个开关只在本次应用会话内记忆，不改工作流或随机抽取数量。改变查询、站点或分级后重新搜索会清空待选项。悬停可看提示词，底部同步显示第一张的提示词。取消勾选所有分类等同全选。括号转义和下划线替换可以单独关闭。
 4. 「追加到列表」跳过已有的同地址图片，保留手工编辑。「替换原列表」会替换当前选择。两种操作都支持一次撤销。取消或切换目标时不写入。搜索草稿和缩略图仅驻留内存，换页或关闭后释放相应图片。
 
 本轮对照使用[固定版本的图库前端](https://github.com/Aaalice233/ComfyUI-Danbooru-Gallery/blob/bd310af9b292da7a5b491c7b3c485d560a4857cf/js/danbooru_gallery/danbooru_gallery.js#L2312-L2394)中的标签及提示词函数。每页请求 40 项，缩略图响应上限 8 MiB，CPU 解码后最长边 180 像素。仅接受两个站点的媒体域及子域。Gelbooru 详情使用帖子 ID 核对，缺少可用原图时不使用缩略图代替。获取屏蔽规则失败时整页停止。搜索未读取后端账号、收藏或登录信息。登录管理、收藏、动画媒体、站点私有镜像与联网服务的实际响应速度尚未验收。
@@ -201,6 +201,8 @@ $cat = 'scripts\compat\board-branch-catalog.json'
 
 [验证记录](board-test.txt)包括原版控件和执行图对照、原始尺寸、窗口显存及独立 CUDA 回归。图库测试在内存中生成两张 64×48 纯色图，交给上游选图函数解析，验证两份提示词和两种颜色按相同顺序到达。固定版本的原版前端核对了双图、倒序、纯文字、空列表和旁路接线五组执行图。没有提交用户工作流。
 
+单选与多选可用 `cargo test --locked gallery_manual_single_multi_and_session` 离线回归。测试在合成卡片上模拟实际按下与松开，检查换选、再次点击、取消重开、逆序多选、追加时保留原列表和切回单选。下方 `board_search.py` 从固定版提取[默认设置](https://github.com/Aaalice233/ComfyUI-Danbooru-Gallery/blob/bd310af9b292da7a5b491c7b3c485d560a4857cf/js/danbooru_gallery/danbooru_gallery.js#L2054)与[点击事件](https://github.com/Aaalice233/ComfyUI-Danbooru-Gallery/blob/bd310af9b292da7a5b491c7b3c485d560a4857cf/js/danbooru_gallery/danbooru_gallery.js#L3191-L3214)，在浏览器空白页面独立核对同一组选择与取消操作。重开时的偏好记忆和跨页草稿由本界面管理。
+
 在[既有隔离测试环境](compatibility.md)中准备插件。脚本校验固定版压缩包的 SHA-256，只提取必要代码，不加载站点服务或安装额外插件。
 
 ```powershell
@@ -216,6 +218,8 @@ cargo run --release --locked --features metrics -- --probe-dir target/board-draw
 cargo run --release --locked --features metrics -- examples/board-draw.json --api-preview --server http://127.0.0.1:18189 --probe --hidden
 cargo build --release --locked
 ```
+
+使用独立构建目录时，可运行 `python -B scripts/compat/board_search.py --test-exe $tests --exe $exe`。两个路径分别指向优化测试程序和同版普通可执行文件。脚本会确认测试名称被匹配，核对单选与多选切换、80 组筛选条件和重存前后的执行图。
 
 执行浏览器对照前需要通过上方的准备步骤生成校验过的插件压缩包。启动 18189 测试服务时在已有白名单中加入 `better_board_fixture`。下列命令只提交内置示例，浏览器对照仅在本地重新序列化。也可在完整回归脚本中加入 `-Board`。
 

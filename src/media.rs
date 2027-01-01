@@ -677,6 +677,15 @@ impl Player {
         if self.scrubbing || (!self.playing && !self.waiting) {
             return Ok(());
         }
+        #[cfg(windows)]
+        if let Some(sink) = self.audio.as_ref().filter(|s| s.output_changed()) {
+            // 最后一次窗口刷新后仍可能有样本离开旧设备。先结算这部分媒体时间，
+            // 再用新采样率重开。已正常耗尽的短音轨继续走墙钟，不能从尾部重播。
+            self.advance_clock(Instant::now(), Some(sink.elapsed()));
+            if self.audio.is_some() {
+                self.reset_clock();
+            }
+        }
         self.prepare_audio();
         if self.info.video && self.decoder.is_none() {
             #[cfg(all(windows, feature = "metrics"))]

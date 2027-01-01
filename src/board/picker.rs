@@ -717,6 +717,10 @@ impl Picker {
                 self.start(ctx, page);
             }
             let picks=self.run_picks();
+            // 对应 bd310af9 的 multi_select_enabled。只记住本次界面会话的手动选择偏好，
+            // 与工作流已有列表、随机数量及本轮自动抽取相互独立。
+            let mode_id = egui::Id::unique("gallery-multi-select");
+            let mut multi = !running && ui.data(|d| d.get_temp::<bool>(mode_id).unwrap_or(false));
             let height = ((ctx.content_rect().height() - if running {450.}else{350.}).clamp(100., if running {320.}else{435.})-hint_height).max(36.);
             let cols = ((width - 12.) / 145.).floor().max(1.) as usize;
             let w = (width - 14. - (cols - 1) as f32 * ui.spacing().item_spacing.x) / cols as f32;
@@ -789,6 +793,11 @@ impl Picker {
                                     })
                                     .clicked() && !running && !edit
                                 {
+                                    // 原版先记录本图是否选中，再清除其他图并反转本图。
+                                    // 切换模式本身不丢弃跨页草稿，单选在下一次点图时生效。
+                                    if !multi {
+                                        self.chosen.clear();
+                                    }
                                     if let Some(k) = selected {
                                         self.chosen.remove(&k);
                                     } else {
@@ -843,11 +852,18 @@ impl Picker {
                     "首张提示词   {}",
                     text(&self.edits.post(first).selection(&self.format)["prompt"])
                 )
-            } else {
+            } else if multi {
                 "点击图片可多选，按页码与画面顺序写入。".to_owned()
+            } else {
+                "单选模式，点击图片可换选，再点已选图可清除选择。".to_owned()
             };
             ui.add(egui::Label::new(summary).truncate());
             ui.horizontal_wrapped(|ui| {
+                if ui.checkbox(&mut multi, "多选")
+                    .on_hover_text("关闭后下次点图会清除其他待选项，已保存的列表不受影响。")
+                    .changed() {
+                    ui.data_mut(|d| d.insert_temp(mode_id, multi));
+                }
                 ui.strong(format!("已选择 {} 张", self.chosen.len()));
                 if ui.button("清空待选").clicked() {
                     self.chosen.clear()

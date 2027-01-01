@@ -31,16 +31,17 @@ CASES = {
 }
 
 
-def get(route):
-    with LOCAL.open(BASE + route, timeout=5) as response:
+def get(route, base=BASE):
+    with LOCAL.open(base + route, timeout=5) as response:
         return json.load(response)
 
 
 @contextmanager
-def backend(folder, no_wmi):
-    """只管理本次创建的子进程。所有 SQLite、用户设置和缓存均隔离。"""
+def backend(folder, no_wmi, port=18226):
+    """只管理本次创建的子进程。并行对照使用不同端口，探测和回放必须指向同一实例。"""
+    base = f"http://127.0.0.1:{port}"
     with socket.socket() as guard:
-        guard.bind(("127.0.0.1", 18226))
+        guard.bind(("127.0.0.1", port))
     for name in ("input", "output", "temp", "user", "custom_nodes"):
         (folder / name).mkdir()
     env = dict(os.environ, PYTHONPATH=str(ROOT / "target/test-venv/Lib/site-packages"),
@@ -51,7 +52,7 @@ def backend(folder, no_wmi):
         cmd += ["-c", "import os,runpy,sys;sys.modules['_wmi']=None;sys.argv.pop(0);"
                 "sys.path[0]=os.path.dirname(sys.argv[0]);runpy.run_path(sys.argv[0],run_name='__main__')"]
     cmd += [str(ROOT / "target/comfy-test/main.py"), "--offline", "--cpu", "--cache-none",
-            "--listen", "127.0.0.1", "--port", "18226", "--disable-all-custom-nodes",
+            "--listen", "127.0.0.1", "--port", str(port), "--disable-all-custom-nodes",
             "--disable-auto-launch", "--database-url", "sqlite:///:memory:",
             "--base-directory", str(folder)]
     for name in ("input", "output", "temp", "user"):
@@ -64,13 +65,13 @@ def backend(folder, no_wmi):
             deadline = time.monotonic() + 180
             while proc.poll() is None and time.monotonic() < deadline:
                 try:
-                    stats = get("/system_stats")
+                    stats = get("/system_stats", base)
                 except OSError:
                     time.sleep(.25)
                     continue
                 assert [d["type"] for d in stats["devices"]] == ["cpu"]
                 print("CPU ComfyUI", stats["system"]["comfyui_version"], flush=True)
-                yield
+                yield base
                 return
             raise RuntimeError(log.read_text("utf8", errors="replace")[-1000:])
         finally:

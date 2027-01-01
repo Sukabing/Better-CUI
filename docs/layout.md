@@ -57,6 +57,28 @@ Windows 实测使用 Edge 159.0.4402.78、ComfyUI 0.45.0 CPU 后端和前端 1.5
 cargo test --locked --release --features metrics app::link_tests::drag_order::ctrl_press_before_drag_threshold -- --exact
 ```
 
+## 缩放后拖动数值行
+
+在[分线示例](../examples/reroute-branches.json)中拖动背景色节点的宽度。普通数字行按屏幕逻辑像素计步。指针落在左右箭头区时，当前这一步不调值，继续拖过节点外侧又会恢复。箭头区随画布一起缩放，因此相同的指针轨迹在不同倍率下可能产生不同的最终值。
+
+原版对照从 768 开始，每次水平移动 10 个逻辑像素。中间起点在节点左边往右 110 个画布单位，左箭头起点在 20 个单位处。前三列各移动十次，最后一列再原路返回四次。表格记录最后的宽度值。
+
+| 画布缩放 | 中间向右 | 中间向左 | 左箭头向右 | 中间向右再折返 |
+| --- | ---: | ---: | ---: | ---: |
+| 40% | 858 | 688 | 848 | 818 |
+| 50% | 848 | 688 | 848 | 818 |
+| 100% | 848 | 698 | 858 | 818 |
+| 200% | 868 | 668 | 838 | 828 |
+
+保留[原有单击输入与撤销规则](numbers.md)。在 40% 缩放下，拖动可调值，单击仍打开输入框。更小的概览模式会隐藏普通节点的控件，未启用隐藏数字行的拖动。此对照只涉及普通数值行，不覆盖插件滑块、浮点连续舍入或触摸板加速。
+
+[原版浏览器脚本](../scripts/compat/number_zoom.py)与 [Rust 测试](../src/app/link_tests/number_zoom.rs)读取[同一组期望值](../scripts/compat/number_zoom.json)。原版通过 16 组，Rust 分别重放每次移动单独成帧、全部移动合并到一帧的情况，共通过 32 组。每组都检查松开前原图不变、松开后只改宽度、一次撤销恢复原图。沿用上面的复测环境，本脚本单独使用本机 18221 端口。
+
+```powershell
+& .\target\test-venv\Scripts\python.exe -B -s -X utf8 scripts/compat/number_zoom.py --no-wmi
+cargo test --locked --release --features metrics app::link_tests::number_zoom::number_drag_across_arrows_at_four_scales -- --exact
+```
+
 ## 拖动嵌套分组
 
 拖动外框标题可以一起移动框内节点、分线点和完整包含的子框。固定项保持原位，嵌套多层的对象只移动一次。松手后仍选中外框，按 P 固定或取消固定外框。Ctrl+Z 一次撤销整次移动。

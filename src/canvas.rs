@@ -325,7 +325,7 @@ enum Drag {
         index: usize,
         slot: usize,
         rule: numbers::Rule,
-        start: f32,
+        motion: numbers::Motion,
     },
     GroupSize {
         index: usize,
@@ -1680,10 +1680,12 @@ impl Canvas {
             index,
             slot,
             rule,
-            start,
-        }) = self.drag
+            motion,
+        }) = &mut self.drag
+            && let Some(&rect) = rects.get(*index)
         {
-            Some((index, slot, rule, (pos.x - start).round() as i32))
+            motion.advance(ui, rect, z, pos);
+            Some((*index, *slot, *rule, motion.steps()))
         } else {
             None
         };
@@ -2351,7 +2353,11 @@ impl Canvas {
                 } else {
                     None
                 };
-                let rule = if !linked && z >= 0.42 && row.width() > 105. * z && v.is_number() {
+                // 详细视图的数值行在文字消失前后都能拖动。保留低倍率下的单击
+                // 弹窗和概览模式，避免在未画出控件时修改看不见的参数。
+                let numeric_scale =
+                    z >= 0.42 || (!overview && (res.drag_started() || numeric_drag.is_some()));
+                let rule = if !linked && numeric_scale && row.width() > 105. * z && v.is_number() {
                     layout.numbers.get(&(idx, j)).copied()
                 } else {
                     None
@@ -3656,11 +3662,13 @@ impl Canvas {
                         && !pressed.ctrl
                         && !pressed.alt
                     {
+                        let mut motion = numbers::Motion::new(at.x);
+                        motion.advance(ui, rects[index], z, pos);
                         Drag::Number {
                             index,
                             slot,
                             rule,
-                            start: at.x,
+                            motion,
                         }
                     } else if pinned(&nodes[idx])
                         || choice_hit.is_some_and(|(i, _, _)| i == idx)
@@ -3922,14 +3930,14 @@ impl Canvas {
             index,
             slot,
             rule,
-            start,
+            motion,
         }) = self.drag
         {
             if ui.input(|i| i.key_pressed(egui::Key::Escape) || !i.focused) {
                 self.drag = None;
                 ui.ctx().request_repaint();
             } else if res.drag_stopped() {
-                let steps = (pos.x - start).round() as i32;
+                let steps = motion.steps();
                 if steps != 0 {
                     actions.push(Action::Adjust(index, slot, rule, steps));
                 }

@@ -45,7 +45,7 @@ cargo build --release --locked
 - **文件 → 按顺序拼接视频…** 从历史记录或相对路径创建独立拼接图，保留原片。导演台可切换全部导出和分段导出。详见[导演报告和历史拼接](docs/segments.md)。
 - **文件 → 创建兼容副本…** 可检查旧版时间线、分段拼接、分镜、空图库和未接线的文本开关。在线单次运行遇到可修复的问题时，可以核对变更和输出，再选择 **在新标签运行一次**。原件和撤销记录保留。详见[兼容范围、可选节点与示例](docs/compat-copies.md)。
 - **文件 → 合并视频与音轨…** 可离线给视频换音轨，导出新的 MP4。支持保留原声作为第二轨、裁切或补静音。需要本机 FFmpeg 和 FFprobe。
-- [拖动标签、右键批量关闭](docs/tab-interactions.md) · [数值框计算](docs/numbers.md) · [批量预览首尾跳转](docs/player-controls.md) · [RIFE 与 SesquiLSR 小模型实测](docs/recovery-live.md)
+- [拖动标签、右键批量关闭](docs/tab-interactions.md) · [数值框计算](docs/numbers.md) · [批量预览首尾跳转](docs/player-controls.md) · [Windows 播放设备自动切换](docs/device-output.md#跟随-windows-默认播放设备) · [RIFE 与 SesquiLSR 小模型实测](docs/recovery-live.md)
 
 ## 从图片和视频打开工作流
 

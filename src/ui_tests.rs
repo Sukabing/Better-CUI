@@ -5820,15 +5820,19 @@ pub(super) fn text_control(ctx: &Context, a: &mut App, label: &str, min_x: f32) 
     frame
         .shapes
         .iter()
-        .find_map(|shape| {
+        // 提示语可能也写有「多选」「取消」等按钮文字。优先完整匹配，
+        // 带计数和动态后缀的控件仍允许按子串定位。相同优先级保持绘制顺序。
+        .filter_map(|shape| {
             if let egui::Shape::Text(t) = &shape.shape
                 && t.pos.x > min_x
                 && t.galley.text().contains(label)
             {
-                return Some(t.pos + t.galley.size() * 0.5);
+                return Some(t);
             }
             None
         })
+        .min_by_key(|t| t.galley.text() != label)
+        .map(|t| t.pos + t.galley.size() * 0.5)
         .unwrap_or_else(|| panic!("未找到控件 {label}"))
 }
 

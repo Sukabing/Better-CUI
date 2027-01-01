@@ -8,6 +8,7 @@ use crate::route_view::Mode;
 use egui::{Context, Event as Input, Modifiers, PointerButton, pos2};
 
 mod drag_order;
+mod number_zoom;
 mod port_drag;
 
 fn sample(ctx: &Context, doc: V) -> App {

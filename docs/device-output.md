@@ -12,12 +12,21 @@
 
 队列在创建设备流时预留约一秒的标记空间，最少 48,000、最多 384,000 字节。可写帧数超过预留空间时播放器报告音频设备错误并转为静音，回调自身不会为标记扩容。此计数依赖当前锁定的 CPAL 后端，升级时需要复核 get_available_frames 和 process_output。其他平台继续按提交帧数计时。
 
+## 跟随 Windows 默认播放设备
+
+播放带音轨的媒体并开启声音后，在 Windows 更改默认播放设备，查看器和视频编辑器会跟随切换。使用当前锁定版本 CPAL 的 WASAPI 默认输出。设备线程每 250 毫秒重新读取默认端点，按设备 ID 核对，同名设备也能区分。这个间隔不包含驱动响应时间。暂停、静音和关闭预览通过通道通知设备线程释放流，无需等待下一次轮询。程序不会修改系统默认设备。
+
+- 端点改变时，先释放旧流，读取最后消费的帧数，按旧采样率和当前倍速换算成媒体位置。新设备按自己的格式从该位置读取，视频继续使用已解码帧。音轨已播完时保持画面时钟，不重复打开已耗尽的音轨。
+- 如果系统一时没有返回默认设备，原流还能工作就继续播放。驱动报错后会再核对一次端点，仍无可切换的设备时保留静音重试入口。
+- 常规测试 `default_output_change_settles_old_clock_and_respects_short_track` 用受控时钟覆盖 48 kHz 到 44.1 kHz、二倍速、旧回调和短音轨。下方的 `--device-clock` 会让播放器在半速播放中重开同一个真实端点。加上 `--second-output` 后，测试只为该播放器选择系统枚举的首个不同播放端点，沿用程序本身的端点比较逻辑。需要至少两个可用的播放端点。两种设备测试都会核对恢复位置和声卡回调。测试未实际切换系统设置，也无法代替物理拔插或测定扬声器延迟。
+
 ## 零增益复测
 
 在 Windows 准备 FFmpeg 和 FFprobe。将 $tests 指向 cargo test --release --features metrics --no-run 产生的测试程序，$exe 指向普通发行版。脚本会创建临时样片并连接默认输出设备，测试始终以零增益播放，回调在交还设备前再次写入静音。不会更改系统音量或采集声音。
 
 ~~~powershell
 python -B scripts/compat/audio_tracks.py --test-exe $tests --device-clock
+python -B scripts/compat/audio_tracks.py --test-exe $tests --device-clock --second-output
 python -B scripts/compat/mux_sync.py --exe $exe --device-test $tests
 ~~~
 

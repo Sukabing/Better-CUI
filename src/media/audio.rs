@@ -87,6 +87,11 @@ struct State {
     cancelled: AtomicBool,
     stopped: AtomicBool,
     failed: AtomicBool,
+    // WASAPI 报错时默认端点可能已经切换。等设备线程核对后再决定重开或提示中断。
+    #[cfg(windows)]
+    driver_error: AtomicBool,
+    #[cfg(windows)]
+    reroute: AtomicBool,
     startup_error: std::sync::OnceLock<String>,
     #[cfg(all(test, windows, feature = "metrics"))]
     audit: Option<Arc<device_clock::Audit>>,
@@ -120,9 +125,18 @@ impl Worker {
                     // CPAL 流不保证可跨线程转移。创建、等待关闭以及析构在同一个线程完成。
                     // request 持有原文件，直至流和可能存在的 FFmpeg 管道都已回收。
                     match request.open() {
-                        Ok(Some(resources)) => {
+                        Ok(Some((device, stream, pipe))) => {
+                            #[cfg(windows)]
+                            let changed = request.wait_for_output(&device);
+                            #[cfg(not(windows))]
                             let _ = request.release.recv();
-                            drop(resources);
+                            // 停止旧回调后再发布切换请求。读取方可以安全取最后的已消费
+                            // 帧数，未离开设备缓冲区的声音会由新设备从此处重新解码。
+                            drop((stream, pipe, device));
+                            #[cfg(windows)]
+                            if changed {
+                                state.reroute.store(true, Ordering::Release);
+                            }
                         }
                         Ok(None) => {}
                         Err(e) => {
@@ -136,12 +150,34 @@ impl Worker {
     }
 }
 
+/// CPAL 的 WASAPI Device 相等性比较 IMMDevice::GetId。耳机和音箱可以
+/// 重名，重复枚举同一端点又会产生不同的 COM 指针。
+#[cfg(windows)]
+fn same_endpoint(left: &cpal::Device, right: &cpal::Device) -> bool {
+    use cpal::platform::DeviceInner::Wasapi;
+    match (left.as_inner(), right.as_inner()) {
+        (Wasapi(old), Wasapi(new)) => old == new,
+    }
+}
+
 impl Request {
+    fn output(&self) -> Option<cpal::Device> {
+        let host = cpal::default_host();
+        let default = host.default_output_device()?;
+        // 双设备专项仅替换当前播放器看到的默认值，不写系统设置，仍用真实声卡。
+        #[cfg(all(windows, test, feature = "metrics"))]
+        if self.state.audit.as_ref().is_some_and(|a| a.alternate()) {
+            return host
+                .output_devices()
+                .ok()?
+                .find(|d| !same_endpoint(&default, d));
+        }
+        Some(default)
+    }
+
     /// 打开默认设备前后都允许取消。过期请求不启动解码，尤其不能在切换后突然出声。
-    fn open(&self) -> Result<Option<(cpal::Stream, Option<Pipe>)>> {
-        let device = cpal::default_host()
-            .default_output_device()
-            .context("未找到音频设备")?;
+    fn open(&self) -> Result<Option<(cpal::Device, cpal::Stream, Option<Pipe>)>> {
+        let device = self.output().context("未找到音频设备")?;
         let config = device.default_output_config()?;
         let rate = config.sample_rate().0;
         anyhow::ensure!(rate > 0 && config.channels() > 0, "无效的音频输出格式");
@@ -177,7 +213,33 @@ impl Request {
             return Ok(None);
         }
         stream.play()?;
-        Ok(Some((stream, pipe)))
+        Ok(Some((device, stream, pipe)))
+    }
+
+    /// 等到界面释放请求或默认输出改变。只在持有活动流时查询，暂停、静音和
+    /// 切轨通过通道立即唤醒此线程。COM 查询不占用绘制线程或实时音频回调。
+    #[cfg(windows)]
+    fn wait_for_output(&self, active: &cpal::Device) -> bool {
+        while let Err(mpsc::RecvTimeoutError::Timeout) =
+            self.release.recv_timeout(Duration::from_millis(250))
+        {
+            let interrupted = self.state.driver_error.load(Ordering::Acquire);
+            let changed = self
+                .output()
+                .is_some_and(|next| !same_endpoint(active, &next));
+            #[cfg(all(test, feature = "metrics"))]
+            let changed = changed || self.state.audit.as_ref().is_some_and(|a| a.inject_switch());
+            if changed {
+                return true;
+            }
+            // 短暂查不到默认设备时不打断仍在工作的流。设备的确报错且无新端点
+            // 可接手时沿用静音与手动重试，避免对同一故障设备反复重开。
+            if interrupted {
+                self.state.failed.store(true, Ordering::Release);
+                return false;
+            }
+        }
+        false
     }
 }
 
@@ -216,6 +278,11 @@ impl Sink {
 
     pub fn start(&self) {
         self.state.started.store(true, Ordering::Release);
+    }
+
+    #[cfg(windows)]
+    pub(super) fn output_changed(&self) -> bool {
+        self.state.reroute.load(Ordering::Acquire)
     }
 
     pub fn set_volume(&self, volume: u8) {
@@ -360,6 +427,9 @@ fn build<T: SizedSample + FromSample<f32>>(
             if let Some(audit) = &error.audit {
                 audit.failed.store(true, Ordering::Release);
             }
+            #[cfg(windows)]
+            error.driver_error.store(true, Ordering::Release);
+            #[cfg(not(windows))]
             error.failed.store(true, Ordering::Release);
         },
         None,
@@ -683,6 +753,52 @@ fn pending_device_switch_rejects_stale_clock_and_recovers() -> Result<()> {
         .unwrap();
     p.update(&ctx);
     assert!(p.muted && p.error.contains("设备不可用") && p.position() == 0.75);
+    Ok(())
+}
+
+/// 不打开声卡，模拟 48 kHz 蓝牙耳机切换到 44.1 kHz 音箱。特意在两次界面刷新
+/// 之间交付声音，避免错误地从上次显示的位置开始重播或按新设备采样率解释旧时钟。
+#[cfg(windows)]
+#[test]
+fn default_output_change_settles_old_clock_and_respects_short_track() -> Result<()> {
+    let (_, mut source) =
+        super::local(&Path::new(env!("CARGO_MANIFEST_DIR")).join("examples/timing.mp4"))?;
+    let info = source.media.as_mut().unwrap();
+    info.video = false;
+    info.tracks.count = 2;
+    info.tracks.default = 1;
+    let mut p = Player::new(Arc::new(source), 160);
+    let (tx, rx) = mpsc::channel();
+    p.audio_worker = Some(Worker(tx));
+    let ctx = egui::Context::default();
+    p.set_volume(4);
+    p.set_speed(Speed::Double);
+    p.seek(0.25);
+    p.update(&ctx);
+    let old = rx.try_recv()?;
+    old.state.rate.store(48000, Ordering::Release);
+    old.state.clock.store(6000, Ordering::Release);
+    old.state.reroute.store(true, Ordering::Release);
+    p.update(&ctx);
+    let new = rx.try_recv()?;
+    assert!(old.state.cancelled.load(Ordering::Acquire));
+    assert_eq!((p.position(), new.start, new.track), (0.5, 0.5, 1));
+    assert_eq!(new.speed, Speed::Double);
+    assert_eq!(new.state.volume.load(Ordering::Acquire), 4);
+    old.state.failed.store(true, Ordering::Release);
+    old.state.clock.store(96000, Ordering::Release);
+    new.state.rate.store(44100, Ordering::Release);
+    new.state.clock.store(11025, Ordering::Release);
+    p.update(&ctx);
+    assert_eq!(p.position(), 1.);
+    assert!(!p.muted && p.error.is_empty());
+    // 较短音轨恰在换设备时彻底耗尽。后续画面走墙钟，不能重开音频。
+    new.state.stopped.store(true, Ordering::Release);
+    new.state.reroute.store(true, Ordering::Release);
+    p.update(&ctx);
+    p.update(&ctx);
+    assert!(p.audio.is_none() && p.clock.is_some() && p.playing);
+    assert!(matches!(rx.try_recv(), Err(TryRecvError::Empty)));
     Ok(())
 }
 

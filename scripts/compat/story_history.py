@@ -26,7 +26,28 @@ def require(ok):
         raise ValueError("分镜样本的记录或输出不一致")
 
 
-def audit(page, api, doc, counts):
+def compare_layout(catalog, layout, count, name, size, counts):
+    """旧报告仅作观测值。按格数和正文尺寸筛选候选，报告宽高不能用于预测。"""
+    if layout.get("layout_id") != f"auto:{count}":
+        return
+    candidates = [p for p in catalog if len(p["panels"]) == count]
+    if "width" in layout or "height" in layout:
+        candidates = [p for p in candidates if [p["width"], p["height"]] ==
+                      [layout.get("width"), layout.get("height")]]
+    # 目录只能提供已知名称、形状和画幅。手选名称必须唯一并与旧报告画幅一致。
+    active, = [p["id"] for p in candidates if name in (p["id"], p["name"], p["name_en"])
+               and [p["width"], p["height"]] == size]
+    ids = sorted(p["id"] for p in candidates)
+    require(len(set(ids)) == len(ids))
+    counts["auto_reports"] += 1
+    counts["first_id_matches"] += int(active == ids[0])
+    counts["seeded_matches"] += int(active == ids[layout["seed"] % len(ids)])
+    # 仅汇总观察到的目录条目，不把样本中的集中分布当作自动选版算法。
+    counts[f"auto_{count}_pages"] += 1
+    counts[f"auto_{count}_straight_01"] += int(active == f"catalog_{count}_straight_01")
+
+
+def audit(page, catalog, api, doc, counts):
     """同一张 PNG 可包含多个分镜。分别核对执行输入、画布输入和唯一 REPORT 接线。"""
     nodes = {str(n["id"]): n for n in doc["nodes"]}
     require(len(nodes) == len(doc["nodes"]))
@@ -61,6 +82,7 @@ def audit(page, api, doc, counts):
             number = float(raw) if field == "cfg" else int(raw)
             require(number == layout[field])
             expected.append(number)
+        compare_layout(catalog, layout, len(panels), name.strip(), expected[:2], counts)
         boxes = [p["boxes"] for p in panels if "boxes" in p]
         silent = sum(p["actors"] == "none" for p in panels)
         require(report.count("无人物") == silent and report.count("boxes") == len(boxes))
@@ -107,6 +129,7 @@ def check(folder, source):
         sys.path.insert(0, tmp)
         try:
             page = import_module("verified_story.story").StoryPage()
+            catalog = page.INPUT_TYPES()["required"]["layout_override"][1]["better_cui_layouts"]
         finally:
             sys.path.pop(0)
         seen = set()
@@ -131,7 +154,7 @@ def check(folder, source):
             api = json.loads(meta.get("prompt", "{}"))
             if any(n.get("class_type") == NODE for n in api.values()):
                 counts["story_files"] += 1
-                audit(page, api, json.loads(meta["workflow"]), counts)
+                audit(page, catalog, api, json.loads(meta["workflow"]), counts)
     require(counts["reports"] > 0 and counts["catalog_matched"] > 0)
     print("story_history", json.dumps(counts, sort_keys=True), "submitted=0 written=0")
 

@@ -1,6 +1,7 @@
 """从已校验的插件包加载原版 JS 的标签转换、屏蔽和提示词函数。
 仅在本机合成后端执行，禁止浏览器发出提交请求或跨站请求。
 """
+import argparse
 import json
 import os
 import subprocess
@@ -11,16 +12,47 @@ from zipfile import ZipFile
 
 from playwright.sync_api import sync_playwright
 
+import compare as frontend
 from compare import BASE, ROOT, compare
 from stage_board import SHA
 
 
-def reference(filters=False):
+def selection_reference(js):
+    """只提取已核验版本的默认值和原图点击处理，使用与 Rust 指针回归相同的顺序。"""
+    return """async () => {
+        const uiSettings = {""" + js[2053] + """};
+        const imageGrid = document.createElement("div");
+        const cards = [12, 13].map(id => {
+            const wrapper = document.createElement("div");
+            wrapper.className = "danbooru-image-wrapper";
+            wrapper.dataset.postId = id;
+            imageGrid.append(wrapper);
+            return wrapper;
+        });
+        const trace = [];
+        // 本次只比较点击后的网格选中状态，不调用标签解析、图片代理或节点回调。
+        const updateSelectionData = () => trace.push(Array.from(
+            imageGrid.querySelectorAll(".danbooru-image-wrapper.selected"),
+            el => Number(el.dataset.postId)));
+        const click = wrapper => ({""" + "\n".join(js[3190:3214]) + """}).onclick(new Event("click"));
+        const [a, b] = cards;
+        await click(a); await click(b); await click(b);
+        uiSettings.multi_select_enabled = true;
+        await click(b); await click(a);
+        uiSettings.multi_select_enabled = false;
+        await click(a);
+        return trace;
+    }"""
+
+
+def reference(filters=False, manual=False):
     archive = ROOT / "target/board-pinned.zip"
     if sha256(archive.read_bytes()).hexdigest() != SHA:
         raise ValueError("请先执行 stage_board.py")
     with ZipFile(archive) as z:
         js = z.read(z.namelist()[0] + "js/danbooru_gallery/danbooru_gallery.js").decode().splitlines()
+    if manual:
+        return selection_reference(js)
     if filters:
         # 原样使用插件的复位页码、UTC 日期、分级编码和 URLSearchParams。
         # 只提供控件输入，不运行 fetch，避免将未验证的筛选发送到外部站点。
@@ -60,14 +92,24 @@ def reference(filters=False):
 
 
 def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--test-exe", type=Path, help="使用已编译的 Rust 测试程序，适用于临时构建目录")
+    parser.add_argument("--exe", type=Path, help="用于核对原版重存工作流的普通版 Better-CUI")
+    args = parser.parse_args()
+    if args.exe:
+        frontend.EXE = args.exe.resolve(strict=True)
+    # 使用独立构建目录时不要让测试和重开分别落到两次不同的 Cargo 构建。
+    tests = ([args.test_exe.resolve(strict=True)] if args.test_exe
+             else ["cargo", "test", "--release", "--locked"])
     with tempfile.TemporaryDirectory(dir=ROOT / "target") as tmp, sync_playwright() as pw:
         env = {**os.environ, "BETTER_CUI_TEST_SERVER": BASE, "BETTER_CUI_BOARD_CASES": tmp}
-        subprocess.run(["cargo", "test", "--release", "--locked", "gallery_search_clicks_and_execution"],
-                       cwd=ROOT, env=env, check=True)
-        subprocess.run(["cargo", "test", "--release", "--locked", "boardfix_gallery_execution"],
-                       cwd=ROOT, env=env, check=True)
-        subprocess.run(["cargo", "test", "--release", "--locked", "gallery_filter_query_matrix"],
-                       cwd=ROOT, env=env, check=True)
+        for case in ("gallery_manual_single_multi_and_session", "gallery_search_clicks_and_execution",
+                     "boardfix_gallery_execution", "gallery_filter_query_matrix"):
+            result = subprocess.run([*tests, case], cwd=ROOT, env=env, check=True,
+                                    stdout=subprocess.PIPE, text=True, encoding="utf8", errors="replace")
+            if "1 passed;" not in result.stdout:
+                raise RuntimeError(f"测试程序没有执行预期用例 {case}")
+            print(case, "ok", flush=True)
         cases = json.loads((Path(tmp) / "filters.json").read_text("utf8"))
         doc = json.loads((Path(tmp) / "board-search.json").read_text("utf8"))
         browser = pw.chromium.launch(channel="msedge", headless=True,
@@ -75,6 +117,8 @@ def main():
         page = browser.new_page()
         page.route("**/*", lambda r: r.continue_() if r.request.url.startswith(BASE + "/")
                    and "/prompt" not in r.request.url else r.abort())
+        assert page.evaluate(reference(manual=True)) == [[12], [13], [], [13], [12, 13], []]
+        print("gallery_selection_browser single=replace repeat=clear multi=grid_order switch=clear")
         page.goto(BASE + "/", wait_until="domcontentloaded")
         page.wait_for_function("() => !!window.app?.canvas && !!LiteGraph?.registered_node_types?.DanbooruGalleryNode")
         params = page.evaluate(reference(filters=True), cases)

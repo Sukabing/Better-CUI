@@ -42,7 +42,11 @@ def main():
     parser.add_argument("--test-exe", type=Path, required=True)
     parser.add_argument("--device-clock", action="store_true",
                         help="额外连接 Windows 默认输出设备，以零增益核对采样时钟，需 metrics 测试程序")
+    parser.add_argument("--second-output", action="store_true",
+                        help="在 --device-clock 中改用第二个真实播放端点，两个端点均只发送静音")
     args = parser.parse_args()
+    if args.second_output and not args.device_clock:
+        parser.error("--second-output 需要 --device-clock")
     exe = args.test_exe.resolve(strict=True)
     with TemporaryDirectory(prefix="better-tracks-") as tmp:
         prepare(Path(tmp))
@@ -56,7 +60,9 @@ def main():
 
         if args.device_clock:
             # 单独运行，避免与并行测试共享设备。只传递本次生成的双轨文件。
+            endpoint = "different" if args.second_output else "same"
             env.update(BETTER_CUI_INTERNAL_ONLY="1", BETTER_CUI_DEVICE_CLOCK="1",
+                       BETTER_CUI_SECOND_OUTPUT="1" if args.second_output else "0",
                        BETTER_CUI_DEVICE_DUAL=str(Path(tmp) / "second-default.mp4"))
             result = subprocess.run([exe, "--exact", "media::audio::device_clock::silent_device_transport",
                                      "--ignored", "--nocapture", "--test-threads=1"], env=env,
@@ -65,7 +71,10 @@ def main():
             print(text, end="")
             result.check_returncode()
             phases = re.findall(r"device_phase track=(\d+) speed=([\d.]+) rate=[1-9]\d* readings=[1-9]\d*", text)
-            if (phases != [("2", "1"), ("2", "1"), ("1", "1"), ("1", "1"), ("1", "0.5"), ("1", "2")]
+            if (phases != [("2", "1"), ("2", "1"), ("1", "1"), ("1", "1"), ("1", "0.5"),
+                           ("1", "0.5"), ("1", "2")]
+                    or not re.search(rf"device_default changed=injected endpoint={endpoint} consumed=[1-9]\d* "
+                                     r"rate=[1-9]\d* speed=0\.5 resume=match", text)
                     or not re.search(r"samples=[1-9]\d* peak_local_bytes=0 peak_nonlocal_bytes=0", text)
                     or "1 passed" not in text or not re.search(r"device_clock callbacks=[1-9]\d* ", text)
                     or "device_reopen failure=injected same_device_retry=ok" not in text

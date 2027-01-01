@@ -14,6 +14,65 @@ pub(crate) static OFFLINE: LazyLock<V> = LazyLock::new(|| {
     serde_json::from_str(include_str!("number_defaults.json")).expect("内置数值声明")
 });
 
+/// 原版 NumberWidget 按每次移动的落点判断是否进入箭头区。节点边界随画布
+/// 缩放，步长按屏幕逻辑像素计。离开箭头区后只恢复当前一步，不补算跳过的距离。
+#[derive(Clone, Copy)]
+pub(super) struct Motion {
+    last: f32,
+    pixels: f32,
+}
+
+impl Motion {
+    pub(super) fn new(x: f32) -> Self {
+        Self {
+            last: x,
+            pixels: 0.,
+        }
+    }
+
+    pub(super) fn steps(self) -> i32 {
+        self.pixels.round() as i32
+    }
+
+    /// 同一绘制帧可能收到多次移动，甚至同帧按下并跨过起拖阈值。
+    /// 不能只看最后一个位置，也不能把按下前的悬停路径算进去。
+    pub(super) fn advance(&mut self, ui: &Ui, rect: Rect, z: f32, pos: Pos2) {
+        let mut step = |x: f32| {
+            let dx = x - self.last;
+            self.last = x;
+            if x <= rect.left() - 3. * z
+                || x >= rect.right() + 3. * z
+                || (x >= rect.left() + 40. * z && x <= rect.right() - 40. * z)
+            {
+                self.pixels += dx;
+            }
+        };
+        ui.input(|i| {
+            let events = &i.events;
+            let start = events
+                .iter()
+                .rposition(|e| {
+                    matches!(
+                        e,
+                        egui::Event::PointerButton {
+                            button: egui::PointerButton::Primary,
+                            pressed: true,
+                            ..
+                        }
+                    )
+                })
+                .map_or(0, |j| j + 1);
+            for e in &events[start..] {
+                if let egui::Event::PointerMoved(p) = e {
+                    step(p.x);
+                }
+            }
+        });
+        // 松开事件可能直接携带最后的位移。与上一事件重合时增量自然为零。
+        step(pos.x);
+    }
+}
+
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub enum Rule {
     Integer {

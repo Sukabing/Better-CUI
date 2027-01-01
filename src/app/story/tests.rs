@@ -482,13 +482,27 @@ fn storyboard_layout_palette_click_report_undo() -> Result<()> {
     let mut other = page.clone();
     other["name"] = json!("对照");
     other["id"] = json!("other_3");
+    other["name_en"] = json!("Evening Tide");
     a.catalog = json!({"MossJSONPage":{"input":{"required":{"json_text":["STRING",{}],"seed_override":["INT",{}],
         "layout_override":["STRING",{"better_cui_layouts":[page,other],"better_cui_seeded_layout":true}]}}}});
     let before = a.doc.clone();
     let ctx = egui::Context::default();
     a.open_story()?;
     click(&ctx, &mut a, "整页版式", 950.);
+    click(&ctx, &mut a, "搜索版式名或 ID", 950.);
+    tick(&ctx, &mut a, vec![egui::Event::Text("missing".into())]);
+    text_control(&ctx, &mut a, "匹配 0 / 2", 950.);
+    for query in ["evening TIDE", "对照", "OTHER_3"] {
+        click(&ctx, &mut a, "清空搜索", 950.);
+        click(&ctx, &mut a, "搜索版式名或 ID", 950.);
+        tick(&ctx, &mut a, vec![egui::Event::Text(query.into())]);
+        text_control(&ctx, &mut a, "匹配 1 / 2", 950.);
+        assert!(!a.story.as_ref().unwrap().dirty() && a.undo.is_empty());
+    }
     click(&ctx, &mut a, "版式 02", 950.);
+    click(&ctx, &mut a, "清空搜索", 950.);
+    click(&ctx, &mut a, "定位当前", 950.);
+    text_control(&ctx, &mut a, "匹配 1 / 2", 950.);
     assert_eq!(
         a.story.as_ref().unwrap().data["layout"]["layout_id"],
         "other_3"

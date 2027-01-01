@@ -1,4 +1,4 @@
-//! 仅在显式启用的 Windows 设备测试中连接默认声卡。走真实 AAC、变速和增益路径，
+//! 仅在显式启用的 Windows 设备测试中连接默认声卡或第二个输出端点。走真实 AAC、变速和增益路径，
 //! 但始终检查并覆写输出为设备格式的静音值。不改变系统音量，不采集麦克风或回放。
 use super::*;
 use crate::{
@@ -20,6 +20,8 @@ pub(super) fn observer() -> Option<Arc<Audit>> {
 #[derive(Default)]
 pub(super) struct Audit {
     active: AtomicU32,
+    change_default: AtomicBool,
+    alternate_output: AtomicBool,
     calls: AtomicU64,
     nonzero: AtomicBool,
     pub(super) failed: AtomicBool,
@@ -40,6 +42,15 @@ impl Drop for Guard<'_> {
 }
 
 impl Audit {
+    pub(super) fn alternate(&self) -> bool {
+        self.alternate_output.load(Ordering::Acquire)
+    }
+
+    // 只替换一次端点比较结果。设备释放、音频重开和回调均走真实路径。
+    pub(super) fn inject_switch(&self) -> bool {
+        self.change_default.swap(false, Ordering::AcqRel)
+    }
+
     pub(super) fn opening(&self) -> Guard<'_> {
         assert_eq!(self.active.fetch_add(1, Ordering::AcqRel), 0);
         Guard(self)
@@ -287,6 +298,39 @@ fn silent_device_transport() -> Result<()> {
     println!("device_reopen failure=injected same_device_retry=ok");
     p.set_speed(Speed::Half);
     advance(&mut p, &ctx, &mut meter, &audit, Speed::Half, 0.15)?;
+    let previous = p.audio.as_ref().unwrap().state.clone();
+    let origin = p.origin;
+    let endpoint = if std::env::var("BETTER_CUI_SECOND_OUTPUT").as_deref() == Ok("1") {
+        audit.alternate_output.store(true, Ordering::Release);
+        "different"
+    } else {
+        audit.change_default.store(true, Ordering::Release);
+        "same"
+    };
+    let deadline = Instant::now() + Duration::from_secs(5);
+    // 轮询时保持正常视频刷新，不能因测试本身停绘 250 ms 而跳过视频帧。
+    while !previous.cancelled.load(Ordering::Acquire) {
+        ensure!(Instant::now() < deadline, "未收到端点切换");
+        p.update(&ctx);
+        meter.sample()?;
+        audit.verify()?;
+        ensure!(p.playing && !p.muted && p.error.is_empty(), "{}", p.error);
+        thread::sleep(Duration::from_millis(2));
+    }
+    ensure!(previous.reroute.load(Ordering::Acquire));
+    let rate = previous.rate.load(Ordering::Acquire);
+    let consumed = previous.clock.load(Ordering::Acquire);
+    let expected = origin + consumed as f64 / rate as f64 * Speed::Half.factor();
+    ensure!(p.position() == expected && p.origin == expected && p.track == 0);
+    ensure!(previous.cancelled.load(Ordering::Acquire));
+    ensure!(!Arc::ptr_eq(
+        &previous,
+        &p.audio.as_ref().context("未切换输出")?.state
+    ));
+    advance(&mut p, &ctx, &mut meter, &audit, Speed::Half, 0.08)?;
+    println!(
+        "device_default changed=injected endpoint={endpoint} consumed={consumed} rate={rate} speed=0.5 resume=match"
+    );
     p.set_speed(Speed::Double);
     advance(&mut p, &ctx, &mut meter, &audit, Speed::Double, 0.25)?;
 

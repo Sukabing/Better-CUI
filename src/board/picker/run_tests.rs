@@ -1,5 +1,5 @@
-//! 只使用公开样例、合成文本和内存通道。覆盖空关键词、全分级、仅接提示词的
-//! 运行路径，精确控制候选返回的那一帧，不依赖实际联网时序。
+//! 只使用公开样例、合成文本和内存通道。覆盖手动选图和仅接提示词的运行路径，
+//! 精确控制候选返回的那一帧，不依赖实际联网时序。
 use super::*;
 use crate::{
     board::{CLASS, conversion, draw},
@@ -97,6 +97,58 @@ fn click(ctx: &Context, picker: &mut Picker, label: &str, on_press: impl FnOnce(
         Outcome::Pending
     ));
     frame(ctx, picker, vec![press(false)]).0
+}
+
+#[test]
+fn gallery_manual_single_multi_and_session() -> Result<()> {
+    // 两张无纹理的合成卡片仍能走真实点击路径。模拟重新打开时，旧列表只作为
+    // 追加目标；即使偏好已恢复，也不能将上一次尚未确认的待选项带入新窗口。
+    let ctx = Context::default();
+    let doc = parse(include_str!("../../../examples/board.json"))?;
+    let node = &doc["nodes"][0];
+    let open = || {
+        let mut picker = Picker::new("", 0, node);
+        let mut other = Post::tag_fixture();
+        other.id = "13".into();
+        other.original = "https://cdn.donmai.us/clouds.png".into();
+        picker.items = vec![Post::tag_fixture(), other];
+        picker.textures = vec![None, None];
+        picker
+    };
+    let mut picker = open();
+    let tap = |p: &mut Picker, label: &str| {
+        assert!(matches!(click(&ctx, p, label, || {}), Outcome::Pending));
+    };
+    tap(&mut picker, "#12");
+    tap(&mut picker, "#13");
+    assert_eq!(picker.chosen.len(), 1);
+    assert_eq!(picker.chosen.values().next().unwrap().id, "13");
+    tap(&mut picker, "已选  #13");
+    assert!(picker.chosen.is_empty());
+
+    tap(&mut picker, "多选");
+    tap(&mut picker, "#12");
+    assert!(matches!(
+        click(&ctx, &mut picker, "取消", || {}),
+        Outcome::Cancel
+    ));
+    let mut picker = open();
+    tap(&mut picker, "#13");
+    tap(&mut picker, "#12");
+    tap(&mut picker, "多选");
+    assert_eq!(picker.chosen.len(), 2);
+    let mut raw = node["widgets_values"][0].clone();
+    let old: V = serde_json::from_str(text(&raw))?;
+    assert_eq!(picker.apply(&mut raw, false)?, 2);
+    let after: V = serde_json::from_str(text(&raw))?;
+    let entries = list(&after["selections"]);
+    assert_eq!(&entries[..2], list(&old["selections"]));
+    assert_eq!(entries[2]["post_id"], "12");
+    assert_eq!(entries[3]["post_id"], "13");
+    // 从多选切回单选后点已选项，原版同时清除其余项且反转本图。
+    tap(&mut picker, "已选  #12");
+    assert!(picker.chosen.is_empty());
+    Ok(())
 }
 
 #[test]

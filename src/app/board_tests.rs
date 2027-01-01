@@ -80,6 +80,7 @@ fn gallery_search_clicks_and_execution() -> Result<()> {
         Ok(())
     };
     ready(&mut a)?;
+    click(&ctx, &mut a, "多选", 250.);
     click(&ctx, &mut a, "#102", 250.);
     click(&ctx, &mut a, "#101", 250.);
     assert_eq!(old, a.doc);
