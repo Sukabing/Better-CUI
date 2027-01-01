@@ -2057,9 +2057,10 @@ impl Canvas {
             let media = crate::upload::media_field(text(&n["type"])).is_some();
             let load = n["type"] == "LoadImage" || media;
             let loader = extensions::lora_list(text(&n["type"]));
+            let power = n["type"] == extensions::power_lora::CLASS;
             let prompts = n["type"] == extensions::PROMPTS;
             let split = n["type"] == "TextToList";
-            let rows = if loader || prompts || split || n["type"] == extensions::SHOW {
+            let rows = if loader || power || prompts || split || n["type"] == extensions::SHOW {
                 0
             } else if load
                 && values.is_array()
@@ -2766,6 +2767,11 @@ impl Canvas {
                             .paint(&clip, idx, n, area, z, hot.then_some(pos))
                     {
                         tag_hit = Some(tag);
+                    }
+                } else if power {
+                    lora::power_summary(&clip, n, meta, area, z);
+                    if res.hovered() && area.contains(pos) && hit(pos) == Some(idx) {
+                        hovered_widget = Some((idx, 0));
                     }
                 } else if loader {
                     let items = extensions::rows(values, keys);

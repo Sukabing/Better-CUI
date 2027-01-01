@@ -343,6 +343,10 @@ pub fn randomize(n: &V) -> Result<V> {
 /// 动态分支可能比文件保存时多几行。扩大画布的绘制和命中区域即可，
 /// 避免仅因打开旧工作流就在保存时改写所有节点尺寸。
 pub fn min_height(n: &V, meta: &V) -> f32 {
+    if n["type"] == crate::extensions::power_lora::CLASS {
+        // 旧文件中已折叠的空列表仍需留出打开属性面板的摘要行。
+        return 108.;
+    }
     if crate::director::known(n) {
         return 820.;
     }

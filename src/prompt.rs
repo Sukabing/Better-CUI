@@ -106,6 +106,10 @@ fn initial_control(name: &str, s: &V) -> Option<&'static str> {
 /// 旧工作流没有把普通控件列入 inputs。在线优先使用后端的声明顺序，
 /// 离线则读取端口中的 widget 信息。seed 后的生成策略只属于前端。
 pub fn names(n: &V, meta: &V) -> Vec<String> {
+    // rgthree 的动态列表使用专用编辑器和序列化，装饰控件不能被当成普通参数。
+    if n["type"] == extensions::power_lora::CLASS {
+        return vec![];
+    }
     if n["type"] == crate::primitive::CLASS {
         return crate::primitive::names(n);
     }
@@ -446,6 +450,7 @@ pub fn create(class: &str, m: &V, pos: [f32; 2]) -> V {
     crate::graph::loop_ports::initialize(&mut node, m);
     crate::kj::initialize(&mut node);
     extensions::initialize(&mut node);
+    extensions::power_lora::initialize(&mut node, m);
     // Easy Use 前端将手动按钮序列化为 null，执行图只读取第一个种子值。
     if crate::controls::easy(&node)
         && let Some(values) = node["widgets_values"].as_array_mut()
@@ -926,7 +931,12 @@ impl<'a> Compiler<'a> {
         if let Some(reason) = crate::saved_widgets::conflict(n, m) {
             bail!("#{id} {class} {reason}");
         }
-        let mut input = json!({});
+        let mut input = if class == extensions::power_lora::CLASS {
+            extensions::power_lora::serialize(n, m, &self.scope(path)["links"])
+                .with_context(|| format!("#{id} {class}"))?
+        } else {
+            json!({})
+        };
         let keys = names(n, m);
         let values = effective_values(n, m, &keys);
         for (i, k) in keys.iter().enumerate() {

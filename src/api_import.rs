@@ -66,6 +66,9 @@ fn placeholder(entry: &V, outputs: usize) -> V {
 /// 按控件名写回数组或对象，不把连接覆盖的控件默认值写成 [节点, 插槽]。
 /// 动态组合的第二层参数依赖第一层选项，必须等分支稳定后才解析接线。
 fn configure(n: &mut V, m: &V, input: &V) -> Result<()> {
+    if n["type"] == crate::extensions::power_lora::CLASS {
+        return crate::extensions::power_lora::restore(n, m, input);
+    }
     if n["type"] == crate::board::CLASS {
         crate::board::conversion::prepare_api(n, m, input)?;
     }

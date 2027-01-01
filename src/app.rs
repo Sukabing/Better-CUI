@@ -65,6 +65,8 @@ mod partial;
 mod path_check;
 mod picker;
 #[cfg(test)]
+mod power_lora_tests;
+#[cfg(test)]
 mod primitive_tests;
 #[cfg(test)]
 mod proxy_tests;
@@ -2231,8 +2233,9 @@ impl App {
                     .as_ref()
                     .unwrap_or_else(|| crate::controls::editor_meta(n, &self.catalog));
                 let fields = prompt::editor_names(subgraphs(&self.doc), n, meta);
-                if n["type"] == crate::board::CLASS
-                    && fields.get(j).is_some_and(|k| k == "selection_data")
+                if n["type"] == extensions::power_lora::CLASS
+                    || (n["type"] == crate::board::CLASS
+                        && fields.get(j).is_some_and(|k| k == "selection_data"))
                 {
                     self.sections = Default::default();
                     self.inspector = true;
@@ -3485,7 +3488,11 @@ impl App {
         let class = text(&n["type"]).to_owned();
         let owner =
             ui.make_persistent_id(("parameter-search", self.sub, idx, key(&n["id"]), &class));
-        let filterable = !extensions::lora_list(&class) && class != extensions::SHOW;
+        let filterable = !extensions::lora_list(&class)
+            && !matches!(
+                class.as_str(),
+                extensions::SHOW | extensions::power_lora::CLASS
+            );
         let reset_scroll = self.param_filter.header(ui, owner, filterable);
         ui.separator();
         // 静态声明只让离线编辑器理解控件，不能据此推断设备上已安装插件或权重。
@@ -3827,6 +3834,19 @@ impl App {
             }
         });
         ui.separator();
+        if class == extensions::power_lora::CLASS {
+            egui::ScrollArea::vertical()
+                .id_salt(("power_lora", self.tabs.id(), self.sub, idx))
+                .show(ui, |ui| {
+                    extensions::power_lora::editor(ui, &mut n, meta, &self.catalog)
+                });
+            if n != self.g()["nodes"][idx]
+                && let Err(e) = self.apply_widgets(idx, n, &fields)
+            {
+                self.status = format!("{e:#}");
+            }
+            return;
+        }
         let specs = crate::controls::Specs::read(&n, meta);
         // 没有控件的输出节点可能省略 widgets_values。仅查看属性不应补一个 null。
         let rg = crate::rgseed::known(&n);
@@ -4087,6 +4107,7 @@ impl App {
         // 切换模式后新值还处于旧布局，按编辑前的节点识别离线版本。
         let before = &graph(&self.doc, scope)["nodes"][idx];
         let meta = crate::controls::editor_meta(before, &self.catalog);
+        extensions::power_lora::changed(before, &mut node, meta)?;
         models::triggers::changed(before, &mut node)?;
         crate::director::sync(before, &mut node)?;
         crate::vhs::changed(&mut node, meta, before)?;

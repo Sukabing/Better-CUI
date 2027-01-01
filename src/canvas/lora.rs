@@ -2,6 +2,67 @@
 use super::*;
 use extensions::{Weight, number, split_weight};
 
+/// rgthree 只在画布显示摘要，点击后在属性面板操作完整列表。
+pub(super) fn power_summary(p: &Painter, n: &V, meta: &V, area: Rect, z: f32) {
+    if z < 0.4 {
+        return;
+    }
+    let line = |i: usize| {
+        Rect::from_min_size(
+            area.min + vec2(0., i as f32 * 23. * z),
+            vec2(area.width(), 21. * z),
+        )
+    };
+    let Ok(layout) = extensions::power_lora::Layout::read(n, meta) else {
+        widget_line(p, line(0), z, "LoRA", "格式不兼容 · 只读".into(), None);
+        return;
+    };
+    let values = &n["widgets_values"];
+    let enabled = layout
+        .rows
+        .iter()
+        .filter(|&&i| values[i]["on"] == true)
+        .count();
+    let count = layout.rows.len();
+    widget_line(
+        p,
+        line(0),
+        z,
+        &format!("LoRA · {enabled}/{count}"),
+        "点击编辑".into(),
+        None,
+    );
+    for (pos, i) in layout.rows.into_iter().enumerate() {
+        let rect = line(pos + 1);
+        if rect.bottom() > area.bottom() {
+            break;
+        }
+        let row = &values[i];
+        let active = row["on"] == true;
+        let name = text(&row["lora"]);
+        let strength = if !active {
+            "已禁用".into()
+        } else if layout.dual {
+            format!(
+                "{} / {}",
+                row["strength"],
+                row["strengthTwo"].as_f64().unwrap_or(1.)
+            )
+        } else {
+            key(&row["strength"])
+        };
+        p.rect_filled(rect, 3., BG);
+        widget_line(
+            p,
+            rect,
+            z,
+            if name.is_empty() { "未命名" } else { name },
+            strength,
+            Some(if active { EXECUTION_FILL } else { DIM }),
+        );
+    }
+}
+
 fn step(ctx: &egui::Context) -> f64 {
     ctx.data(|d| d.get_temp::<f64>(egui::Id::unique("lm-arrow-step")))
         .unwrap_or(0.05)

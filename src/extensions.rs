@@ -5,6 +5,7 @@ use egui::Ui;
 use serde_json::{Value as V, json};
 
 pub(crate) mod list_edit;
+pub(crate) mod power_lora;
 
 pub const LOADER: &str = "Lora Loader (LoraManager)";
 pub const STACKER: &str = "Lora Stacker (LoraManager)";
