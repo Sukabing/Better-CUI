@@ -4,6 +4,8 @@ use super::timeline_recovery::{self, Choice};
 use super::*;
 use crate::{board, h3, loop_video, multiline, saved_widgets};
 
+mod text_draft;
+
 const CATEGORY: &str = "Better-CUI/compat";
 
 #[derive(PartialEq)]
@@ -17,6 +19,7 @@ pub(crate) struct CopyPlan {
     pub(crate) doc: V,
     changes: Vec<String>,
     prompt: Option<String>,
+    draft: Option<text_draft::Draft>,
 }
 
 pub(super) struct Dialog {
@@ -24,6 +27,8 @@ pub(super) struct Dialog {
     source: V,
     plan: Result<CopyPlan>,
     front: bool,
+    // 每次打开都隔离输入框撤销记录，避免取消后重新打开仍能撤销到上次文字。
+    session: egui::Id,
 }
 
 /// 预览和排队之间后端可能重启或切换插件。重新用原图推导方案，同时核对新
@@ -38,7 +43,7 @@ impl Approval {
         ensure!(
             doc == &self.plan.doc
                 && api == &self.plan.api
-                && prepare(&self.source, catalog)? == self.plan,
+                && prepare_with(&self.source, catalog, self.plan.draft.as_ref())? == self.plan,
             "副本或后端节点声明发生变化，请核对后重新运行"
         );
         Ok(())
@@ -91,72 +96,28 @@ pub(super) fn has_saved_prompt(doc: &V, idx: usize, catalog: &V) -> bool {
         && saved_prompt(doc, &doc["nodes"][idx]).is_ok()
 }
 
-/// 不按节点编号猜接线。只处理两个独立文本框加一个空开关的特定草稿。
-/// 按画布从上到下映射，保留开关原值，并预览 STRING 而非 show_help。
-fn text_draft(doc: &mut V, catalog: &V) -> Result<String> {
-    let nodes = list(&doc["nodes"]);
-    ensure!(
-        nodes.len() == 3 && list(&doc["links"]).is_empty() && subgraphs(doc).is_empty(),
-        "请改用「为多个端口接上预览」自行选择"
-    );
-    let mut sources = Vec::new();
-    let mut switch = None;
-    for (i, n) in nodes.iter().enumerate() {
-        ensure!(
-            !matches!(n["mode"].as_i64(), Some(2 | 4))
-                && n["outputs"][0]["type"] == "STRING"
-                && n["outputs"][0]["name"] == "STRING",
-            "文本端口或工作模式不匹配"
-        );
-        match text(&n["type"]) {
-            "PrimitiveStringMultiline" => sources.push(i),
-            "CR Text Input Switch" => switch = Some(i),
-            _ => anyhow::bail!("未知的草稿结构，请手动选择预览端口"),
-        }
-    }
-    let target = switch.context("草稿缺少文本开关")?;
-    ensure!(sources.len() == 2, "需要两个文本框");
-    let y = |i: usize| pair(&nodes[i]["pos"])[1];
-    if y(sources[0]) > y(sources[1]) {
-        sources.swap(0, 1);
-    }
-    ensure!(
-        y(sources[0]) < y(sources[1]),
-        "两个文本框高度相同，无法判断上下顺序"
-    );
-    let inputs = list(&nodes[target]["inputs"]);
-    let mut links = vec![];
-    for (i, name) in ["text1", "text2"].iter().enumerate() {
-        let slot = inputs
-            .iter()
-            .position(|p| p["name"] == *name && p["type"] == "STRING" && p["link"].is_null())
-            .context("开关缺少空闲的文本输入")?;
-        links.push(((sources[i], 0), (target, slot)));
-    }
-    let note = format!(
-        "文本 #{}、#{} 按从上到下接至开关 #{} 的 text1、text2。新增 PreviewAny 显示当前选项，空文本需自行填写。",
-        key(&nodes[sources[0]]["id"]),
-        key(&nodes[sources[1]]["id"]),
-        key(&nodes[target]["id"])
-    );
-    for (source, dest) in links {
-        connect(doc, source, dest)?;
-    }
-    partial::append_preview(doc, catalog, target, 0)?;
-    Ok(note)
-}
-
 /// 只接受已安装的四种兼容节点。用户原有的同名节点不应被套用本包的路径
 /// 或文件清理策略。后端的声明和运行条件由用户连接或导入的快照提供。
 pub(crate) fn prepare(source: &V, catalog: &V) -> Result<CopyPlan> {
+    prepare_with(source, catalog, None)
+}
+
+/// 再次核验时从原件和用户明确选择的接线、文本重新构造，避免重新套用默认顺序。
+fn prepare_with(
+    source: &V,
+    catalog: &V,
+    requested: Option<&text_draft::Draft>,
+) -> Result<CopyPlan> {
     ensure!(catalog.is_object(), "请先读取节点目录");
     // 老版本序列化时会留下已不存在的输出引用。只能从完整边表恢复；
     // 如果目标输入、源端口或 ID 也有冲突，repair_outputs 会拒绝副本。
+    let original = source;
     let (normalized, repairs) = repair_outputs(source)?;
     let source = &normalized;
     let mut doc = source.clone();
     let mut changes = vec![];
     let mut prompt = None;
+    let mut draft = None;
     let switches = crate::switches::Plan::read(source)?;
     for (idx, n) in list(&source["nodes"]).iter().enumerate() {
         let class = text(&n["type"]);
@@ -250,7 +211,10 @@ pub(crate) fn prepare(source: &V, catalog: &V) -> Result<CopyPlan> {
     if changes.is_empty() {
         match prompt::compile(source, catalog) {
             Err(err) if err.is::<prompt::NoOutput>() => {
-                changes.push(text_draft(&mut doc, catalog)?)
+                let (note, form) =
+                    text_draft::connect_copy(original, &mut doc, catalog, requested)?;
+                changes.push(note);
+                draft = Some(form);
             }
             Err(err) => return Err(err),
             // 编译的是已重建索引的副本。即使没有其他改动，也要让用户能取回它。
@@ -288,6 +252,7 @@ pub(crate) fn prepare(source: &V, catalog: &V) -> Result<CopyPlan> {
         doc,
         changes,
         prompt,
+        draft,
     })
 }
 
@@ -308,6 +273,7 @@ impl App {
             source: self.doc.clone(),
             plan: prepare(&self.doc, &self.catalog),
             front,
+            session: egui::Id::unique(("draft-session", uuid::Uuid::new_v4())),
         });
     }
 
@@ -352,11 +318,12 @@ impl App {
             source: self.doc.clone(),
             plan: Ok(plan),
             front: batch.front,
+            session: egui::Id::unique(("draft-session", uuid::Uuid::new_v4())),
         });
     }
 
     pub(super) fn recovery_window(&mut self, ctx: &egui::Context) {
-        let Some(d) = self.recovery.take() else {
+        let Some(mut d) = self.recovery.take() else {
             return;
         };
         if d.tab != self.tabs.id() || d.source != self.doc {
@@ -380,9 +347,10 @@ impl App {
                 }
             }
             ui.separator();
+            let mut edited = false;
             egui::ScrollArea::vertical()
                 .max_height((ctx.content_rect().height() - 215.).clamp(90., 410.))
-                .show(ui, |ui| match &d.plan {
+                .show(ui, |ui| match &mut d.plan {
                     Ok(copy) => {
                         if !copy.outputs.is_empty() {
                             ui.label(format!("整图输出 · {}", copy.outputs.join("、")));
@@ -390,6 +358,9 @@ impl App {
                         for msg in &copy.changes {
                             ui.add_space(5.);
                             ui.label(msg);
+                        }
+                        if let Some(form) = &mut copy.draft {
+                            edited = form.edit(ui, d.session);
                         }
                         if let Some(body) = &copy.prompt {
                             ui.add_space(8.);
@@ -409,7 +380,14 @@ impl App {
                         ui.label(format!("{e:#}"));
                     }
                 });
+            if edited && let Ok(copy) = &d.plan {
+                // 提交按钮只能作用于刚看到的接线和正文。
+                d.plan = prepare_with(&d.source, &self.catalog, copy.draft.as_ref());
+            }
             ui.separator();
+            if self.reconnect.is_none() && d.plan.as_ref().is_ok_and(|p| p.draft.is_some()) {
+                ui.weak("运行一次会把两个文本框的内容发送到当前后端。");
+            }
             ui.horizontal_wrapped(|ui| {
                 if let Ok(copy) = &d.plan {
                     create = ui
@@ -482,6 +460,87 @@ mod tests {
         assert!(list(&source["links"]).is_empty());
         assert!(prepare(&copy.doc, &cat).is_err());
         source["nodes"][0]["pos"][1] = source["nodes"][1]["pos"][1].clone();
+        assert!(prepare(&source, &cat).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn compatibility_text_draft_edits_preview_and_cancel() -> Result<()> {
+        use crate::app::output_tests::click;
+        let (mut source, cat) = sample()?;
+        // 与空白草稿一样保留位置值和具名副本。这里的输入是测试事件产生的合成文字。
+        for n in &mut source["nodes"].as_array_mut().unwrap()[..2] {
+            n["widgets_values"][0] = json!("");
+            n["widgets_values_named"] = json!({"value":""});
+        }
+        source["nodes"][2]["widgets_values_named"] = json!({"Input":2});
+        let mut app = App::new(source.clone(), None, String::new());
+        app.catalog = cat;
+        let ctx = egui::Context::default();
+        app.offer_recovery();
+        click(&ctx, &mut app, "填写文本 #2");
+        tick(
+            &ctx,
+            &mut app,
+            vec![egui::Event::Paste("合成文字\n第二行".into())],
+        );
+        text_control(&ctx, &mut app, "运行一次会把两个文本框", 395.);
+        click(&ctx, &mut app, "互换接线");
+        click(&ctx, &mut app, "输出 text1");
+        text_control(&ctx, &mut app, "本地预览 #2 · 合成文字", 395.);
+        let mut dialog = app.recovery.take().unwrap();
+        let plan = dialog.plan?;
+        assert_eq!(plan.api["3"]["inputs"]["text1"], json!(["2", 0]));
+        assert_eq!(plan.api["3"]["inputs"]["text2"], json!(["1", 0]));
+        assert_eq!(plan.api["3"]["inputs"]["Input"], 1);
+        assert_eq!(plan.api["2"]["inputs"]["value"], "合成文字\n第二行");
+        assert_eq!(
+            plan.doc["nodes"][1]["widgets_values_named"]["value"],
+            "合成文字\n第二行"
+        );
+        assert_eq!(plan.doc["nodes"][2]["widgets_values_named"]["Input"], 1);
+        let mut approval = Approval {
+            source: source.clone(),
+            plan,
+        };
+        approval.verify(&approval.plan.doc, &approval.plan.api, &app.catalog)?;
+        assert!(app.doc == source && app.serial == 0 && app.tab_count() == 1);
+        // 两份值一起变化不会触发表单冲突。即使副本恰好已覆盖这段文字，也必须拒绝。
+        approval.source["nodes"][1]["widgets_values"][0] = json!("原件有新内容");
+        approval.source["nodes"][1]["widgets_values_named"]["value"] = json!("原件有新内容");
+        assert!(
+            approval
+                .verify(&approval.plan.doc, &approval.plan.api, &app.catalog)
+                .is_err()
+        );
+        // 取消后重新打开，选择和输入框均回到初始状态。
+        dialog.plan = Ok(approval.plan);
+        app.recovery = Some(dialog);
+        click(&ctx, &mut app, "关闭");
+        assert!(app.recovery.is_none() && app.doc == source);
+        app.offer_recovery();
+        let dialog = app.recovery.as_ref().unwrap();
+        assert_eq!(
+            dialog.plan.as_ref().unwrap().api["2"]["inputs"]["value"],
+            ""
+        );
+        click(&ctx, &mut app, "互换接线");
+        click(&ctx, &mut app, "在新标签创建副本");
+        assert!(app.tab_count() == 2 && app.path.is_none() && app.serial == 0);
+        let api = prompt::compile(&app.doc, &app.catalog)?;
+        assert_eq!(api["3"]["inputs"]["text1"], json!(["2", 0]));
+        app.activate(0)?;
+        assert!(app.doc == source && app.undo.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn compatibility_text_draft_rejects_conflicting_fields() -> Result<()> {
+        let (mut source, cat) = sample()?;
+        source["nodes"][0]["widgets_values_named"] = json!({"value":"stale"});
+        assert!(prepare(&source, &cat).is_err());
+        source["nodes"][0]["widgets_values_named"] = V::Null;
+        source["nodes"][2]["widgets_values"][0] = json!(3);
         assert!(prepare(&source, &cat).is_err());
         Ok(())
     }

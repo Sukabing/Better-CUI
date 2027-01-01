@@ -9,5 +9,12 @@
   ["out_beyond",  "out",  "in2",   -16,  8, "",      "",        "node"],
   ["in_beyond",   "in",   "in2",    10,  8, "",      "",        "node"],
   ["widget_edge", "widget","blank",  4,  8, "",      "",        "search"],
-  ["widget_body", "widget","blank",  5,  0, "",      "",        "control"]
+  ["widget_body", "widget","blank",  5,  0, "",      "",        "control"],
+  ["clone_input", "in",   "nudge",   0,  0, "Alt",   "",        "clone"],
+  ["clone_output","out",  "nudge",   0,  0, "Alt",   "",        "clone"],
+  ["clone_widget","widget","nudge",  0,  0, "Alt",   "",        "clone"],
+  ["clone_click", "in",   "click",   0,  0, "Alt",   "",        "clone"],
+  ["clone_held",  "out",  "nudge",   0,  0, "Alt",   "Alt",     "clone"],
+  ["clone_corner","in",   "nudge",   9,  9, "Alt",   "",        "clone"],
+  ["clone_edge",  "out",  "nudge", -15, -9, "Alt",   "",        "clone"]
 ]

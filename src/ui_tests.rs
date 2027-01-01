@@ -4034,7 +4034,9 @@ fn picker_reverse_cancel_refresh_and_redo() {
     a.action(Action::AddNote("Note", pos2(0., 0.))).unwrap();
     a.history(false);
     let (src, end) = (point(&a, 628., 155.), point(&a, 400., 114.));
-    tick(&ctx, &mut a, vec![Input::ModifiersChanged(Modifiers::ALT)]);
+    // 裸 Alt 会复制节点。三键组合从已占用输入反向搜索，取消后仍须保留原连线和重做栈。
+    let reverse = Modifiers::ALT | Modifiers::SHIFT | Modifiers::CTRL | Modifiers::COMMAND;
+    tick(&ctx, &mut a, vec![Input::ModifiersChanged(reverse)]);
     picker_drop(&ctx, &mut a, src, end, "Wrong");
     find_shortcut(&ctx, &mut a, Key::Enter, Modifiers::NONE);
     assert!(a.search.is_some());
@@ -4042,7 +4044,7 @@ fn picker_reverse_cancel_refresh_and_redo() {
     assert!(a.search.is_none());
     assert_eq!(a.saved, a.doc);
     assert_eq!(a.redo.len(), 1);
-    tick(&ctx, &mut a, vec![Input::ModifiersChanged(Modifiers::ALT)]);
+    tick(&ctx, &mut a, vec![Input::ModifiersChanged(reverse)]);
     picker_drop(&ctx, &mut a, src, end, "Pair");
     let mut next = picker_catalog();
     next["Pair"]["output"] = json!(["MASK", "MASK", "IMAGE"]);

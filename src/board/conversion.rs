@@ -147,8 +147,11 @@ pub(super) fn initialize_extended(n: &mut V, m: &V) {
             .eq(INPUTS[2..].iter().copied())
         || list(&n["inputs"]).len() != INPUTS.len()
         || !m["input"]["hidden"].as_object().is_some_and(|o| {
-            o.iter()
-                .all(|(k, s)| EXTENDED[4..10].contains(&k.as_str()) && s[0] == "STRING")
+            o.iter().all(|(k, s)| {
+                (EXTENDED[4..10].contains(&k.as_str()) && s[0] == "STRING")
+                    || (k == "execution_graph" && s == "DYNPROMPT")
+                    || (k == "unique_id" && s == "UNIQUE_ID")
+            })
         })
     {
         return;

@@ -3887,6 +3887,9 @@ impl App {
                     ui.label("连接文本输出后运行，可直接在节点上查看结果。");
                     return;
                 }
+                if board && let Some(notice) = crate::board::paired_notice(&current["nodes"][idx], meta) {
+                    ui.colored_label(C::LIGHT_YELLOW, notice);
+                }
                 if let Some((hint,warn))=crate::batch_io::hint(&class,&fields,values,list(&current["nodes"][idx]["inputs"])){
                     ui.colored_label(if warn{C::LIGHT_YELLOW}else{BLUE},hint);
                     ui.weak("目录相对于运行 ComfyUI 的主机。");

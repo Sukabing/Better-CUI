@@ -20,8 +20,16 @@ CASES = json.loads(Path(__file__).with_suffix(".json").read_bytes())
 
 def topology(doc):
     # 原版重新分配迁移边的编号，Rust 保留已有编号。比较完整端口、方向与类型。
-    assert len(doc["nodes"]) == 6 and not doc.get("floatingLinks")
-    return sorted(tuple(link[1:6]) for link in doc["links"])
+    assert not doc.get("floatingLinks")
+    nodes = {int(n["id"]): n for n in doc["nodes"]}
+    assert len(nodes) == len(doc["nodes"]) and set(nodes) in (set(range(1, 7)), set(range(1, 8)))
+    clone = None
+    if 7 in nodes:
+        copy = nodes[7]
+        assert all(s.get("link") is None for s in copy.get("inputs", []))
+        assert not any(s.get("links") for s in copy.get("outputs", []))
+        clone = (copy["type"], copy["pos"], copy.get("widgets_values"))
+    return sorted(tuple(link[1:6]) for link in doc["links"]), clone
 
 
 def gesture(page, original, case):
@@ -46,25 +54,32 @@ def gesture(page, original, case):
     }""")
     assert pts["inputRect"][2:] == [20, 20] and pts["widgetRect"][2:] == [15, 20]
     point = [pts[start][0] + dx, pts[start][1] + dy]
-    for p in (point, pts[end]):
+    endpoint = {"click": point, "nudge": [point[0] + 45, point[1] + 30]}.get(end, pts.get(end))
+    for p in (point, endpoint):
         assert page.evaluate("([x,y]) => document.elementFromPoint(x,y) === app.canvas.canvas", p), name
     before = capture(page)
     page.mouse.move(*point)
     if first:
         page.keyboard.down(first)
     page.mouse.down()
-    if first:
+    if kind == "clone":
+        # 必须在起拖前看到副本，才能证明不是松手时才复制的。
+        assert len(capture(page)["nodes"]) == 7, name
+    if first and first != second:
         page.keyboard.up(first)
-    if second:
+    if second and second != first:
         page.keyboard.down(second)
-    page.mouse.move(*pts[end], steps=9)
+    if end != "click":
+        page.mouse.move(*endpoint, steps=9)
     connecting = page.evaluate("() => app.canvas.linkConnector.isConnecting")
-    assert connecting == (kind not in ("control", "node")), name
+    assert connecting == (kind not in ("control", "node", "clone")), name
     page.mouse.up()
     if second:
         page.keyboard.up(second)
     page.wait_for_timeout(200)
     after = capture(page)
+    if kind == "clone":
+        assert page.evaluate("() => Array.from(app.canvas.selectedItems, n => Number(n.id))") == [7], name
     page.keyboard.press("Escape")
     # 除被拖的端口外，所有其他连接也必须完好。负对照要求确实移动了节点或数值。
     remove, add = {
@@ -72,20 +87,29 @@ def gesture(page, original, case):
         "append": ([5], (1, 0, 6, 0, "IMAGE")),
         "move_first": ([2, 5], (1, 0, 6, 0, "IMAGE")),
         "move_second": ([3, 5], (2, 0, 6, 0, "IMAGE")),
-        "node": ([], None), "control": ([], None), "search": ([], None),
+        "node": ([], None), "control": ([], None), "search": ([], None), "clone": ([], None),
     }[kind]
     expected = [tuple(l[1:6]) for l in before["links"] if l[0] not in remove]
     if add:
         expected.append(add)
-    assert topology(after) == sorted(expected), name
+    links, clone = topology(after)
+    assert links == sorted(expected), name
     old = {n["id"]: n for n in before["nodes"]}
-    moved = [n["id"] for n in after["nodes"] if n["pos"] != old[n["id"]]["pos"]]
-    changed = [n["id"] for n in after["nodes"]
+    if kind == "clone":
+        src = old[5 if start == "in" else 1]
+        x, y = src["pos"]
+        pos = [x + 5, y + 5] if end == "click" else [x + 50, y + 35]
+        assert clone == (src["type"], pos, src.get("widgets_values")), (name, clone)
+    else:
+        assert clone is None, name
+    originals = [n for n in after["nodes"] if n["id"] in old]
+    moved = [n["id"] for n in originals if n["pos"] != old[n["id"]]["pos"]]
+    changed = [n["id"] for n in originals
                if n.get("widgets_values") != old[n["id"]].get("widgets_values")]
     assert moved == ([1 if start == "out" else 5] if kind == "node" else []), (name, moved)
     assert changed == ([1] if kind == "control" else []), (name, changed)
     print(name, kind, "links", len(expected), flush=True)
-    return topology(after)
+    return links, clone
 
 
 def verify(folder, tests):
@@ -105,7 +129,7 @@ def verify(folder, tests):
         assert not page.evaluate("() => LiteGraph.vueNodesMode")
         original = json.loads((ROOT / "examples/gradient.json").read_bytes())
         graphs = {case[0]: gesture(page, original, case) for case in CASES}
-        assert len(graphs) == 11
+        assert len(graphs) == 18
         reopened = 0
         if tests:
             test = "app::link_tests::port_drag::export_for_browser"

@@ -135,7 +135,7 @@ cargo build --release --locked
 | [创建音频试听副本](docs/audio-standard.md) | 将时间线的全部连续时段或选中段转换到新标签。可离线检查取帧和拼接，不自动提交。见[三段示例](examples/audio-standard.json) |
 | [编辑音频时段](docs/timeline-recovery.md#编辑音频时段) | 在「属性」中拖动、增删、复制或拆分时段，编辑多行提示词。应用后可一次撤销。见[多行示例](examples/audio-blocks.json) |
 | [单条连线标签](docs/link-modes.md#单独隐藏连线) | 右击靠近输入的一段，选择「隐藏此连线」。悬停标签查看路径，双击重命名，右击恢复。标签随工作流保存 |
-| [移动连线](docs/relink.md) | 将已连接输入拖到另一个输入，或按住 Shift 从已有输出拖到新输出，批量更换上游。拖到空白处可搜索。Alt 拖已连接输入可另选上游，单击已连接输入可断线 |
+| [移动连线](docs/relink.md) | 将已连接输入拖到另一个输入，或按住 Shift 从已有输出拖到新输出，批量更换上游。拖到空白处可搜索。Ctrl+Alt+Shift 拖已连接输入可另选上游，单击已连接输入可断线 |
 | [悬空连线](docs/floating.md) | 从输出或空输入拖到空白处，选择「保留线头」，也可以按 Ctrl 松开。靠近线头后拖动小圆环续接，拖动大圆点移动线头，选中按 Delete 删除。详见[手柄与遮挡](docs/occlusion.md) |
 | [旧版分线节点](docs/routes.md#旧版分线节点的类型联动) | 双击空白或从端口拖到空白处，搜索 Reroute 或「分线节点」。右键切换类型文字。更换上游会断开不兼容的支路，可一次撤销 |
 | 分线点 | Alt 单击或拖动可见连线，也可右击选择「添加分线点」。拖动圆点调整走向，选中后按 Delete 删除，原连线保留 |
@@ -152,7 +152,7 @@ cargo build --release --locked
 | 检查连线 | 「文件 → 检查并修复当前图连线」按连线表同步输出引用。可撤销，不会自动保存 |
 | 固定位置 | 选中节点或单击分组标题后按 P。金色图钉表示已固定。节点仍可修改参数与连线 |
 | 节点状态 | Alt+C 折叠或展开，Ctrl+B 旁路，Ctrl+M 禁用。点标题圆点只折叠当前节点。也可以右击选区选择操作 |
-| [Alt 拖动复制](docs/clipboard.md#按住-alt-复制节点) | 按住 Alt 用左键拖动节点标题，只复制指针下的节点。外部连线留在原图，Ctrl+Z 撤销整个手势 |
+| [Alt 拖动复制](docs/clipboard.md#按住-alt-复制节点) | 按住 Alt 用左键拖动节点标题或端口，只复制指针下的节点。外部连线留在原图，Ctrl+Z 撤销整个手势 |
 | [跨标签与原版复制](docs/clipboard.md) | Ctrl+C/X/V 复制、剪切和粘贴，Ctrl+Shift+V 保留可用的上游连接，Ctrl+D 偏移复制。按住 Ctrl 或 Shift 单击可[混选节点和分组](docs/clipboard.md#同时选择节点和分组)。Windows 支持与原版交换节点或[单独的分组框](docs/clipboard.md#单独复制分组框)。新粘贴的子图拥有独立定义。Ctrl+Z/Y 一次撤销或重做 |
 | 运行与预览 | Ctrl+Enter 提交，Ctrl+Shift+Enter 优先排队。单击批量缩略图在节点内展开，再点图像或「查看预览」进入图库 |
 | 中断本窗口任务 | Ctrl+Alt+Enter 只中断本窗口正在执行的唯一任务，需要后端支持按 ID 取消 |
@@ -195,6 +195,7 @@ cargo build --release --locked
 - **图库与选图列表** 单击图库正文，编辑已保存的提示词、调整顺序、移除条目或添加文字。固定模式下点「打开图库选图…」可组合分级、按时间或起始页筛选、翻页、多选和预览提示词。时间范围和起始页可以单独保存。打开工作流不会访问外部图库。可选的[中英文标签补全](docs/board.md#中英文标签补全)默认关闭。启用后输入当前词、点击搜索或运行时，后端可能会访问外部站点。扩展版可[载入搜索条件并用本页替换抽取候选](docs/board.md#载入搜索条件与整页抽取)。随机版和固定版不兼容时在底栏提示。支持[从执行图恢复随机图库](docs/board.md#从执行图恢复随机图库)和离线转换已有列表。根画布按 Ctrl+Enter 可[仅为这批任务选定抽取页](docs/board.md#运行时临时抽取)，无需改写原列表。[只运行图库的部分输出](docs/board.md#只运行图库的部分输出)时只核对所选分支依赖的图库。若希望每次只从自选候选中抽取，可在属性点[启用列表抽取](docs/board.md#按种子从列表抽取)，画布会标出本次抽中的条目。根画布上可点「选图并转为固定版…」，核对列表后确认，Ctrl+Z 可还原随机参数。详见[图库示例与验证](docs/board.md)。
 - **提示词助手与标签** 在画布中分别编辑自定义规则和用户提示词，已接线的字段由上游提供。服务或规则失效时标黄。支持 PixAI 阈值设置、排除标签及新旧版 TagCombiner 端口转换。[示例与验证](docs/assistant.md)使用测试服务及模型占位值，运行前按本地配置选择。正式的扩写和图片描述节点可能向所选服务发送文本或图片。
 - **保存与通知** 核心保存节点、LoRA Manager 和 VHS 组合视频支持文件名前缀中的日期和节点参数。LoRA Manager 可选择 PNG、JPEG、WebP。SystemNotification 支持每次执行提示和仅队列清空时提示。见[保存示例与验证](docs/save.md)。
+- **已有随机图库工作流** 可用[配对版图库](docs/gallery-pair.md)直接保留随机模式、数量、种子与筛选条件。空候选的站点查询需要在服务端单独启用。另见[导演分段拼接](docs/h3-manifest.md)和[空白文本草稿预览](docs/compat-copies.md)。
 - **MiniMax H3 模型控件** [打开示例](examples/h3-controls.json)，在属性中检查 Sol-Attn 的层范围、Spectrum 的历史缓存位置和后端显存预留。加上 `--inspect 4` 可直接查看示例第 4 号节点。[控件说明和原版对照](docs/h3.md)。
 - **MiniMax H3 分段导演台** [打开示例](examples/director.json)，单击分段时间条即可修改时长和提示词、拖动排序、选择运行片段。[源视频示例](examples/director-video.json)支持按帧切分与合并。[视频裁剪示例](examples/director-reel.json)可配合 `--director --preview examples/timing.mp4` 在 CPU 上逐帧查看、循环选中的片段、保留或删除选区。[多源示例](examples/director-multi.json)演示追加视频、跨素材播放和拖动排序。[自动分镜示例](examples/director-shots.json)可离线检测硬切，也可使用原版插件的后端分析。[首尾帧示例](examples/director-stills.json)可上传和交换首尾图片，支持仅设置尾帧。详见[七种模式和外部接线限制](docs/director.md)。
 - **rgthree 种子** [示例](examples/rgseed.json)支持每次随机、生成固定值、恢复上次入队值和连续递增递减。可查看[控件与独立 SDXL 验证](docs/rgseed.md)。

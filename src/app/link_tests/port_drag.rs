@@ -14,7 +14,7 @@ fn modifiers(key: &str) -> Modifiers {
 
 fn replay(zoom: f32, export: Option<&std::path::Path>) -> Result<()> {
     let cases: V = serde_json::from_str(include_str!("../../../scripts/compat/port_drag.json"))?;
-    assert_eq!(list(&cases).len(), 11);
+    assert_eq!(list(&cases).len(), 18);
     for case in list(&cases) {
         let name = text(&case[0]);
         let ctx = Context::default();
@@ -38,7 +38,11 @@ fn replay(zoom: f32, export: Option<&std::path::Path>) -> Result<()> {
             geometry.socket_position(idx, out, 0).unwrap() * zoom + app.canvas.offset
         };
         let start = at(text(&case[1])) + vec2(num(&case[3]), num(&case[4])) * zoom;
-        let end = at(text(&case[2]));
+        let end = match text(&case[2]) {
+            "nudge" => start + vec2(45., 30.) * zoom,
+            "click" => start,
+            key => at(key),
+        };
         let down = modifiers(text(&case[5]));
         let moving = modifiers(text(&case[6]));
         let button = |pos, pressed, modifiers| Input::PointerButton {
@@ -47,6 +51,8 @@ fn replay(zoom: f32, export: Option<&std::path::Path>) -> Result<()> {
             pressed,
             modifiers,
         };
+        let kind = text(&case[7]);
+        let source = if case[1] == "in" { 4 } else { 0 };
         tick(
             &ctx,
             &mut app,
@@ -56,6 +62,12 @@ fn replay(zoom: f32, export: Option<&std::path::Path>) -> Result<()> {
                 button(start, true, down),
             ],
         );
+        // 原版在按下时已经选中副本，尚未拖动就松开 Alt 也不能回到起线状态。
+        if kind == "clone" {
+            assert_eq!(app.canvas.selected, [6], "{name}");
+            assert_eq!(list(&app.g()["nodes"]).len(), 7, "{name}");
+            assert_eq!(app.g()["links"], before["links"], "{name}");
+        }
         tick(
             &ctx,
             &mut app,
@@ -68,18 +80,40 @@ fn replay(zoom: f32, export: Option<&std::path::Path>) -> Result<()> {
         tick(&ctx, &mut app, vec![button(end, false, moving)]);
 
         verify_links(app.g())?;
-        let kind = text(&case[7]);
         assert_eq!(app.search.is_some(), kind == "search", "{name} z={zoom}");
         let expected = match kind {
             "transfer" => [2, 2, 5],
             "append" => [1, 2, 1],
             "move_first" => [0, 2, 1],
             "move_second" => [1, 0, 2],
+            "clone" => {
+                let nodes = list(&app.g()["nodes"]);
+                assert_eq!(nodes.len(), 7, "{name}");
+                assert_eq!(&nodes[..6], list(&before["nodes"]), "{name}");
+                assert_eq!(app.g()["links"], before["links"], "{name}");
+                let copy = &nodes[6];
+                assert_eq!(app.canvas.selected, [6], "{name}");
+                assert_eq!(copy["type"], nodes[source]["type"]);
+                assert_eq!(copy["widgets_values"], nodes[source]["widgets_values"]);
+                let [x, y] = pair(&nodes[source]["pos"]);
+                let expected = if start == end {
+                    [x + 5., y + 5.]
+                } else {
+                    [x + 50., y + 35.]
+                };
+                assert_eq!(pair(&copy["pos"]), expected, "{name} z={zoom}");
+                assert!(list(&copy["inputs"]).iter().all(|s| s["link"].is_null()));
+                assert!(
+                    list(&copy["outputs"])
+                        .iter()
+                        .all(|s| list(&s["links"]).is_empty())
+                );
+                [1, 2, 5]
+            }
             "node" | "control" | "search" => {
                 assert_eq!(app.g()["links"], before["links"], "{name}");
-                let idx = if case[1] == "in" { 4 } else { 0 };
                 assert_eq!(
-                    app.g()["nodes"][idx]["pos"] != before["nodes"][idx]["pos"],
+                    app.g()["nodes"][source]["pos"] != before["nodes"][source]["pos"],
                     kind == "node",
                     "{name}"
                 );
@@ -115,6 +149,51 @@ fn replay(zoom: f32, export: Option<&std::path::Path>) -> Result<()> {
         }
         assert_eq!(app.doc, before, "{name} z={zoom}");
     }
+    Ok(())
+}
+
+/// 扩展手势只更换目标输入的来源。按下后松开三个键，也不能退化为克隆或断线。
+#[test]
+fn reverse_connected_input_after_clone_shortcut() -> Result<()> {
+    let ctx = Context::default();
+    let mut app = sample(&ctx, parse(crate::SAMPLE)?);
+    let before = app.doc.clone();
+    let geometry = crate::canvas::Geometry::new(app.g(), &app.catalog, &[]);
+    let from = geometry.socket_position(4, false, 0).unwrap() + app.canvas.offset;
+    let to = geometry.socket_position(1, true, 0).unwrap() + app.canvas.offset;
+    let chord = modifiers("Control") | Modifiers::ALT | Modifiers::SHIFT;
+    let button = |pos, pressed, modifiers| Input::PointerButton {
+        pos,
+        pressed,
+        button: PointerButton::Primary,
+        modifiers,
+    };
+    tick(
+        &ctx,
+        &mut app,
+        vec![
+            Input::ModifiersChanged(chord),
+            Input::PointerMoved(from),
+            button(from, true, chord),
+        ],
+    );
+    assert_eq!(app.doc, before);
+    tick(
+        &ctx,
+        &mut app,
+        vec![
+            Input::ModifiersChanged(Modifiers::NONE),
+            Input::PointerMoved(to),
+        ],
+    );
+    tick(&ctx, &mut app, vec![button(to, false, Modifiers::NONE)]);
+    verify_links(app.g())?;
+    assert_eq!(list(&app.g()["nodes"]).len(), 6);
+    assert_eq!(app.g()["nodes"][1]["outputs"][0]["links"], json!([3, 6]));
+    assert_eq!(app.g()["nodes"][4]["inputs"][0]["link"], 6);
+    assert_eq!(app.undo.len(), 1);
+    app.history(false);
+    assert_eq!(app.doc, before);
     Ok(())
 }
 

@@ -3115,7 +3115,7 @@ impl Canvas {
         }
         let mods = ui.input(|i| i.modifiers);
         // 原版在按下时就复制，不能等到 egui 达到拖动阈值再读取 Alt。
-        // 保留空格平移、端口改线、曲线分线和 Ctrl+Alt 组合的既有优先级。
+        // 普通节点端口属于节点。保留空格平移、曲线分线和 Ctrl+Alt 组合的优先级。
         let primary = egui::PointerButton::Primary;
         if let Some((origin, pressed)) = ui.input(|i| {
             i.events.iter().rev().find_map(|e| match e {
@@ -3176,7 +3176,9 @@ impl Canvas {
                     _ => None,
                 })
             })
-            && press_socket(origin).is_none()
+            // Alt 在输入、输出及控件圆点按下都复制节点。子图的边界插槽
+            // 没有可复制的节点，重选已接线输入的来源用 Ctrl+Alt+Shift。
+            && press_socket(origin).is_none_or(|pt| pt.idx.is_some())
             && let Some(index) = hit(origin)
         {
             actions.push(Action::CloneNode(index, (pos - origin) / z));

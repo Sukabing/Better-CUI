@@ -151,9 +151,27 @@ class Matrix:
         """沿用同批原件，独立度量已配对目录。安全副本和原件只容许清理开关不同。"""
         checked = self.measure("paired", originals)
         copies = [self.export(path) for path in saved]
-        matched = 0
+        matched = galleries = outputs = 0
+        paired = self.info.get("DanbooruGalleryNode", {}).get("input", {}).get("required", {})
+        check_gallery = paired.get("random_mode", [None, {}])[1].get("better_cui_draw") == 1
         for path, (full, branches) in checked.items():
             for key, node in (full or {}).items():
+                if check_gallery and node["class_type"] == "DanbooruGalleryNode":
+                    # 比对十个执行值，不能把历史文字、候选页或 CLI 默认种子塞回空列表。
+                    source = json.loads(path.read_bytes())
+                    raw = next(n for n in source["nodes"] if str(n["id"]) == key)
+                    fields = ("random_mode", "random_count", "seed", "control_after_generate",
+                              "selection_data", "filter_data", "search_query", "search_rating",
+                              "search_categories", "source", "danbooru_gallery_widget")
+                    expected = dict(zip(fields, raw["widgets_values"], strict=True))
+                    require(same(expected, raw["widgets_values_named"]), "图库具名副本不一致")
+                    expected.pop("control_after_generate")
+                    require(expected["random_mode"] is True and expected["selection_data"] == "{}"
+                            and same(node["inputs"], expected), "不是原始随机抽取参数")
+                    require(branches and all(same(b[key], node) for b in branches.values()),
+                            "各输出没有共用原始图库参数")
+                    galleries += 1
+                    outputs += len(branches)
                 if node["class_type"] != "H3ConcatManifest":
                     continue
                 source = json.loads(path.read_bytes())
@@ -167,6 +185,9 @@ class Matrix:
                 matched += 1
         require(matched > 0, "没有经配对验证的原件")
         print(f"paired manifest={matched} only_difference=delete_sources")
+        if check_gallery:
+            require(galleries > 0, "没有可核对的随机图库")
+            print(f"paired gallery={galleries} outputs={outputs} inputs=10 selection=unchanged")
 
     def compare(self, originals, saved):
         # 旧副本名不参与映射。重建时每份原图均尝试一次，用文件字节找回配对。

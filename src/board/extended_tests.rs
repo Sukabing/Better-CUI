@@ -293,3 +293,42 @@ fn gallery_incomplete_random_schema_is_not_fixed() -> Result<()> {
     }
     Ok(())
 }
+
+/// 配对节点额外使用 ComfyUI 隐藏的执行图和节点编号，这两项不占用画布控件。
+/// 旧版固定画布打开后不能继承新版本的联网默认值。
+#[test]
+fn paired_draw_tracks_capability_and_preserves_fixed_canvas() -> Result<()> {
+    let mut cat = catalog(true);
+    let meta = &mut cat[CLASS];
+    meta["input"]["hidden"]["execution_graph"] = json!("DYNPROMPT");
+    meta["input"]["hidden"]["unique_id"] = json!("UNIQUE_ID");
+    meta["input"]["required"]["random_mode"][1] =
+        json!({"default":true,"better_cui_draw":1,"better_cui_site":false});
+    let mut api = sample_api();
+    api["1"]["inputs"]["selection_data"] = json!("{}");
+    api["1"]["inputs"]["search_query"] = json!("");
+    api["1"]["inputs"]["search_rating"] = json!("general,sensitive,questionable,explicit");
+    let doc = api_import::restore(&api, &cat)?;
+    let node = &doc["nodes"][0];
+    assert!(prompt::compile(&doc, &cat).is_err());
+    assert_eq!(
+        paired_notice(node, &cat[CLASS]),
+        Some("配对图库 · 请先添加候选")
+    );
+    cat[CLASS]["input"]["required"]["random_mode"][1]["better_cui_site"] = json!(true);
+    assert_eq!(
+        prompt::compile(&doc, &cat)?["1"]["inputs"],
+        api["1"]["inputs"]
+    );
+    assert!(
+        paired_notice(node, &cat[CLASS])
+            .unwrap()
+            .contains("不限标签和分级")
+    );
+    let basic = json!({"1":{"class_type":CLASS,"inputs":{"selection_data":"{}","filter_data":"{}","danbooru_gallery_widget":""}}});
+    let original = api_import::restore(&basic, &catalog(false))?;
+    let fixed = prompt::compile(&original, &cat)?;
+    assert_eq!(fixed["1"]["inputs"]["random_mode"], false);
+    assert_eq!(fixed["1"]["inputs"]["seed"], 0);
+    Ok(())
+}

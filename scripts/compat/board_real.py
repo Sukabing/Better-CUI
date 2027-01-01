@@ -1,4 +1,7 @@
-"""用本机 Anima 验证固定图库副本的 PreviewImage 分支。只提交合成风景，不访问外部图库，只允许仓库内的可选调度器。"""
+"""用本机 Anima 验证固定图库副本，或用 --paired 核对原件的预览与文字分支。
+
+只提交内置合成风景和白名单参数，不访问外部图库。
+"""
 import argparse
 import hashlib
 import io
@@ -26,6 +29,17 @@ FILES = {"diffusion_models": UNET, "text_encoders": CLIP, "vae/Qwen": VAE}
 LANDSCAPE = "landscape, blue sky, white clouds, green meadow, distant hills, daytime, no humans"
 EDGE = 256
 STEPS = 3
+GALLERY = "DanbooruGalleryNode"
+SHOW = "ShowText|pysssss"
+
+
+def gallery_inputs():
+    """只保留空查询、全分级等经过核对的固定值。原件种子和用户原始文本不进服务。"""
+    return dict(random_mode=True, random_count=1, seed=42, selection_data="{}",
+                filter_data='{"startTime":null,"endTime":null,"startPage":null}',
+                search_query="", search_rating="general,sensitive,questionable,explicit",
+                search_categories="artist,copyright,character,general",
+                source="danbooru", danbooru_gallery_widget="")
 
 
 def require(ok, message):
@@ -36,14 +50,25 @@ def require(ok, message):
 def read_branch(work, args):
     """只读取 JSON。原始执行图可能带有私有参数，只保存在隔离目录中，绝不发给后端。"""
     workflow = args.workflow.resolve(strict=True)
-    require(workflow.suffix.lower() == ".json", "需指定兼容副本 JSON")
+    paired = getattr(args, "paired", False)  # board_finish 仍使用默认的固定列表检查。
+    if paired and workflow.is_dir():
+        matches = [p for p in workflow.glob("*.json") if p.resolve() == p and
+                   any(n.get("type") == GALLERY for n in json.loads(p.read_bytes()).get("nodes", []))]
+        require(len(matches) == 1, "需要恰好一份图库工作流")
+        workflow, = matches
+    require(workflow.suffix.lower() == ".json", "需指定工作流 JSON")
     nodes = json.loads(workflow.read_bytes())["nodes"]
     outputs = [n["id"] for n in nodes if n["type"] == "PreviewImage" and n.get("mode", 0) == 0]
     require(len(outputs) == 1 and type(outputs[0]) is int, "只支持单个已启用的 PreviewImage")
+    if paired:
+        texts = [n["id"] for n in nodes if n["type"] == SHOW and n.get("mode", 0) == 0]
+        require(len(texts) == 1 and type(texts[0]) is int, "只支持单个已启用的 ShowText")
+        outputs.extend(texts)
     exported = work / "branch.json"
     try:
         result = subprocess.run([args.exe.resolve(strict=True), workflow, "--catalog",
-                                 args.catalog.resolve(strict=True), "--only-output", str(outputs[0]),
+                                 args.catalog.resolve(strict=True),
+                                 *(arg for key in outputs for arg in ("--only-output", str(key))),
                                  "--export-api", exported], cwd=work, stdout=subprocess.DEVNULL,
                                 stderr=subprocess.DEVNULL, timeout=45)
         require(result.returncode == 0, "导出 PreviewImage 分支失败，请核对本机快照")
@@ -51,7 +76,7 @@ def read_branch(work, args):
     finally:
         exported.unlink(missing_ok=True)
 
-    # 从输出沿各个已知槽位反向遍历。只处理原图预期的 12 个节点，不执行用户给定的代码。
+    # 沿已知槽位反向遍历 12 个预览节点，配对时额外核对共享同一图库输出的 ShowText。
     seen = set()
 
     def visit(edge, kind, slot=0):
@@ -74,6 +99,9 @@ def read_branch(work, args):
     lora = visit(sample["model"], "Lora Loader (LoraManager)")
     flow = visit(lora["model"], "ModelSamplingAuraFlow")
     unet = visit(flow["model"], "UNETLoader")
+    if paired:
+        show = visit([str(outputs[1]), 0], SHOW)
+        require(show == {"text": pos["text"]}, "ShowText 和正向编码器必须直接接收同一图库提示词")
     require(seen == set(raw) and neg["clip"] == pos["clip"] and isinstance(neg["text"], str),
             "不支持额外节点、不同文字编码器或外接负提示词")
     require(unet == {"unet_name": UNET, "weight_dtype": "default"}
@@ -82,24 +110,29 @@ def read_branch(work, args):
     require(flow["shift"] == 3 and flow["sampling"] == "flow" and latent["batch_size"] == 1
             and sample["sampler_name"] == "er_sde" and sample["scheduler"] in ("beta57", "beta")
             and sample["cfg"] == 5 and sample["denoise"] == 1, "不支持此采样配置")
-    # 仅允许历史文字已冻结且所有 LoRA 关闭的分支。选择文字和负提示词都不进入测试图。
-    selection = json.loads(gallery["selection_data"])["selections"]
-    require(len(selection) == 1 and set(selection[0]) == {"prompt"}
-            and isinstance(selection[0]["prompt"], str), "只允许一个纯文字选项")
+    if paired:
+        seed = gallery.get("seed")
+        require(type(seed) is int and 0 <= seed < 2**64 and gallery.get("random_mode") is True
+                and type(gallery.get("random_count")) is int and sample["scheduler"] == "beta57"
+                and gallery == {**gallery_inputs(), "seed": seed}, "仅支持配对版空条件和 beta57")
+    else:
+        selection = json.loads(gallery["selection_data"])["selections"]
+        require(len(selection) == 1 and set(selection[0]) == {"prompt"}
+                and isinstance(selection[0]["prompt"], str), "只允许一个纯文字选项")
     choices = lora["loras"]["__value__"]
     require(isinstance(choices, list) and all(item.get("active") is False for item in choices),
             "存在已启用或状态未知的 LoRA")
     return sample["scheduler"]
 
 
-def prompt(scheduler):
-    """用固定编号重建核对过的边。图库文字改为常量，跳过关闭的 LoRA，无标题、路径或额外参数。"""
+def prompt(scheduler, paired=False):
+    """只用固定编号和白名单重建已核对的边。配对时保留图库两条文字连线，跳过关闭的 LoRA。"""
     require(scheduler in ("beta", "beta57"), "调度器不在白名单")
 
     def node(kind, **inputs):
         return {"class_type": kind, "inputs": inputs}
 
-    return {
+    graph = {
         "1": node("UNETLoader", unet_name=UNET, weight_dtype="default"),
         "2": node("ModelSamplingAuraFlow", model=["1", 0], shift=3., sampling="flow"),
         "3": node("CLIPLoader", clip_name=CLIP, type="qwen_image", device="default"),
@@ -112,6 +145,11 @@ def prompt(scheduler):
         "9": node("VAEDecode", samples=["7", 0], vae=["8", 0]),
         "10": node("PreviewImage", images=["9", 0]),
     }
+    if paired:
+        graph["11"] = node(GALLERY, **gallery_inputs())
+        graph["12"] = node(SHOW, text=["11", 1])
+        graph["4"]["inputs"]["text"] = ["11", 1]
+    return graph
 
 
 def stage(work, models):
@@ -134,9 +172,9 @@ def stage(work, models):
     return user
 
 
-def roundtrip(work, exe, catalog, scheduler):
+def roundtrip(work, exe, catalog, scheduler, paired=False):
     """让 Rust 重新生成测试画布并导出。严格核对每个输入，用核对过的 Rust 结果提交。"""
-    expected = prompt(scheduler)
+    expected = prompt(scheduler, paired)
     src, canvas, dst, info = (work / name for name in ("in.json", "canvas.json", "out.json", "catalog.json"))
     src.write_text(json.dumps(expected), "utf8")
     info.write_text(json.dumps(catalog), "utf8")
@@ -149,6 +187,28 @@ def roundtrip(work, exe, catalog, scheduler):
         node.pop("_meta", None)
     require(actual == expected, "脱敏执行图与预期参数、连线不符，未提交")
     return actual
+
+
+def inspect_preview(work, exe, png):
+    """复用实际脱敏画布和历史 PNG，比较预览节点挂载前后的 Rust CPU 截图。
+
+    这里只验证预览能进入画布。独立显存计数仍须通过原生窗口采样测量。
+    """
+    from PIL import Image, ImageChops
+    (work / "preview.png").write_bytes(png)
+    frames = []
+    for name, extra in [("before.png", []), ("after.png", ["--preview", "preview.png", "--preview-at", "10"])]:
+        subprocess.run([exe, "canvas.json", "--catalog", "catalog.json", "--inspect", "10",
+                        "--render", name, *extra], cwd=work, capture_output=True, check=True, timeout=60)
+        with Image.open(work / name) as image:
+            frames.append(image.convert("RGB"))
+    require(frames[0].size == frames[1].size, "预览前后的画布尺寸不一致")
+    delta = ImageChops.difference(*frames)
+    # 取每个像素三个通道的最大差。只计有变化的像素，排除两张同样的静态背景。
+    r, g, b = delta.split()
+    changed = sum(ImageChops.lighter(r, ImageChops.lighter(g, b)).histogram()[1:])
+    require(changed > 1024, "历史预览未在 CPU 画布上显示")
+    print(f"board_real cpu_canvas=match node=10 changed_pixels={changed}")
 
 
 def execute(work, args, proc, user, original):
@@ -182,11 +242,18 @@ def execute(work, args, proc, user, original):
     # 默认保持副本选择。只有显式测量核心 beta 的基线时才改变调度参数。
     scheduler = "beta" if args.baseline_beta else original
     require(scheduler in schedulers, "当前后端缺少要求的调度器")
-    graph = roundtrip(work, args.exe.resolve(strict=True), catalog, scheduler)
+    if args.paired:
+        require(all(catalog[k]["python_module"] == "custom_nodes." + args.module for k in (GALLERY, SHOW)),
+                "配对图库夹具未加载")
+        require(any(d["type"] == "cuda" for d in api("/system_stats")["devices"]), "未启用 GPU 推理")
+    graph = roundtrip(work, args.exe.resolve(strict=True), catalog, scheduler, args.paired)
     require(proc.poll() is None and user in api("/users")["users"], "提交前服务已变化")
-    print(f"board_real original={original} scheduler={scheduler} prompt=landscape api=10 "
+    print(f"board_real original={original} scheduler={scheduler} prompt=landscape api={len(graph)} "
           f"side={EDGE} steps={STEPS} batch=1", flush=True)
-    key = api("/prompt", {"prompt": graph})["prompt_id"]
+    payload = {"prompt": graph}
+    if args.paired:
+        payload["extra_data"] = {"extra_pnginfo": {"workflow": json.loads((work / "canvas.json").read_bytes())}}
+    key = api("/prompt", payload)["prompt_id"]
     deadline = time.monotonic() + 900
     while time.monotonic() < deadline:
         require(proc.poll() is None, "后端意外退出，请检查可用内存")
@@ -202,6 +269,12 @@ def execute(work, args, proc, user, original):
                 raise RuntimeError(f"节点 {event['node_id']} 执行失败，{event['exception_type']}")
         raise RuntimeError("执行未完成")
 
+    if args.paired:
+        require(job["outputs"]["12"]["text"] == [LANDSCAPE], "图库未返回预期风景提示词")
+        require(job["prompt"][2] == graph, "历史执行图或图库参数不符")
+        require(api("/fixture_board_counts") == {"pages": [1, 2, 3], "thumbs": 0, "images": 0},
+                "合成图库请求次数不符")
+        print("board_real gallery=paired search=3 show_text=match history=match images=0 cuda=true")
     # 仅下载本轮历史中唯一的临时 PNG，验证解码后的内容。不会打开用户输入目录。
     entry, = job["outputs"]["10"]["images"]
     name = entry["filename"]
@@ -215,6 +288,8 @@ def execute(work, args, proc, user, original):
         require(any(hi > lo for lo, hi in rgb.getextrema()), "解码结果是纯色")
         digest = hashlib.sha256(rgb.tobytes()).hexdigest()
     print(f"board_real queued=1 preview=1 size={EDGE}x{EDGE} non_uniform=true rgb_sha256={digest}")
+    if args.paired:
+        inspect_preview(work, args.exe.resolve(strict=True), result)
 
 
 def run(work, args, scheduler):
@@ -239,6 +314,11 @@ def run(work, args, scheduler):
         shutil.copytree(ROOT / "integrations" / module, work / "custom_nodes" / module,
                         ignore=shutil.ignore_patterns("__pycache__", "*.pyc"))
         cmd.extend(["--whitelist-custom-nodes", module])
+        if args.paired:
+            import gallery_paired_live
+            args.module = "paired_gallery_" + uuid4().hex
+            gallery_paired_live.stage(work, args.module, args.exe.resolve(strict=True), landscape=LANDSCAPE)
+            cmd.append(args.module)
     env = {**os.environ, "PYTHONDONTWRITEBYTECODE": "1", "HF_HUB_OFFLINE": "1",
            "TRANSFORMERS_OFFLINE": "1", "TORCH_FORCE_WEIGHTS_ONLY_LOAD": "1",
            "HF_HOME": str(work / "hf"), "TORCH_HOME": str(work / "torch"),
@@ -270,20 +350,25 @@ def main():
     parser.add_argument("--models", type=Path, help="可信的本地 ComfyUI 模型根目录")
     parser.add_argument("--no-wmi", action="store_true", help="仅对隔离服务关闭 Python 的 WMI 查询")
     parser.add_argument("--baseline-beta", action="store_true", help="对照实验，明确改用核心 beta")
+    parser.add_argument("--paired", action="store_true", help="保留配对图库与 ShowText，可传入仅含一份图库原件的目录")
     parser.add_argument("--check-only", action="store_true", help="只核对分支与脱敏图，不访问模型或启动服务")
     args = parser.parse_args()
+    if args.paired and args.baseline_beta:
+        parser.error("--paired 仅核对原件使用的 beta57")
     if not args.check_only and not args.models:
         parser.error("推理需要显式指定 --models")
     with TemporaryDirectory(prefix="board-real-", dir=ROOT / "target") as folder:
         work = Path(folder)
         original = read_branch(work, args)
-        print("board_real branch=12 gallery=fixed loras=off source_images=0", flush=True)
+        branch = "branch=13 gallery=paired" if args.paired else "branch=12 gallery=fixed"
+        print(f"board_real {branch} loras=off source_images=0", flush=True)
         if args.check_only:
             # 仅本地模拟隔离目录中映射后的 VAE 叶名，不得把静态检查计入推理。
             info = json.loads(args.catalog.read_bytes())
             info["VAELoader"]["input"]["required"]["vae_name"][0] = [VAE]
-            roundtrip(work, args.exe.resolve(strict=True), info, "beta" if args.baseline_beta else original)
-            print("board_real api=10 roundtrip=match submitted=0")
+            graph = roundtrip(work, args.exe.resolve(strict=True), info,
+                              "beta" if args.baseline_beta else original, args.paired)
+            print(f"board_real api={len(graph)} roundtrip=match submitted=0")
         else:
             run(work, args, original)
 

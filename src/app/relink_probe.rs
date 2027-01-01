@@ -1129,10 +1129,11 @@ impl App {
         // 手柄先接悬空线。从节点拖回同一圆心则命中文档中排在前面的普通点。
         let drop_center = stacked && (step / CYCLE) % 4 >= 2;
         // 前两轮从手柄出发，另两轮从端口出发。样本的预览输入已占用，
-        // Alt 指定保留输入端、重选来源。两种方向都必须生成相同的分支。
+        // Ctrl+Alt+Shift 保留输入端、重选来源。仅按 Alt 会立即复制节点。
+        // 两种方向都必须生成相同的分支。
         let reverse = fork && (step / CYCLE) % 4 >= 2;
         let mods = if reverse && !all && phase <= 27 {
-            Modifiers::ALT
+            Modifiers::ALT | Modifiers::SHIFT | Modifiers::CTRL | Modifiers::COMMAND
         } else if phase <= 27 && all && scene == Scene::Relink {
             Modifiers::SHIFT
         } else if phase == 29 {

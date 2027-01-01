@@ -13,11 +13,14 @@ from urllib.request import build_opener, ProxyHandler
 from pair_director import install, ROOT
 
 
-def capture(folder):
-    module = "paired_h3_" + os.urandom(8).hex()
+def capture(folder, *, installer=install, classes=("ComfyMiniMaxH3Director", "H3ConcatManifest"),
+            exercise=None):
+    """每次只加载指定的配对包，给导演和图库安装器共用同一套回环检查。"""
+    prefix = "paired_gallery_" if classes == ("DanbooruGalleryNode",) else "paired_h3_"
+    module = prefix + os.urandom(8).hex()
     plugins = folder / "custom_nodes"
     plugins.mkdir()
-    install(plugins / module)
+    installer(plugins / module)
     (folder / "user").mkdir()
     cmd = [sys._base_executable, "-B", "-s", "-X", "utf8", str(ROOT / "comfy-test/main.py"),
            "--cpu", "--listen", "127.0.0.1", "--port", "18229", "--disable-auto-launch",
@@ -41,10 +44,15 @@ def capture(folder):
                 except OSError:
                     time.sleep(.5)
                     continue
-                pair = {k: info[k] for k in ("ComfyMiniMaxH3Director", "H3ConcatManifest")}
+                if not all(k in info for k in classes):
+                    raise RuntimeError(log.read_text("utf8", errors="replace")[-2400:])
+                pair = {k: info[k] for k in classes}
                 for node in pair.values():
                     if node["python_module"] != "custom_nodes." + module:
                         raise RuntimeError("节点来自其他插件")
+                # 确认目录来自本轮随机插件后，才允许可选的内置样本测试。
+                if exercise is not None:
+                    exercise(client)
                 return pair
             raise RuntimeError(log.read_text("utf8", errors="replace")[-1200:])
         finally:

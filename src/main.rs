@@ -90,6 +90,13 @@ fn valid_server(base: &str) -> bool {
 fn main() -> Result<()> {
     backend::transport::configure()?;
     let mut args = std::env::args().skip(1).peekable();
+    // 仅供配对图库子进程。端口 0 表示只抽取已有列表，不提供任意地址入口。
+    if args.peek().is_some_and(|s| s == "--gallery-draw") {
+        args.next();
+        let port = args.next().context("缺少图库端口")?.parse::<u16>()?;
+        ensure!(args.next().is_none(), "图库抽取只接受端口号");
+        return board::worker::serve(port);
+    }
     // 文件名指后端输出根目录下的相对路径。自始至终离线，仅创建一个新工作流。
     if args.peek().is_some_and(|s| s == "--join-clips") {
         args.next();

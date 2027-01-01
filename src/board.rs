@@ -7,6 +7,7 @@ pub mod picker;
 mod posts;
 mod settings;
 mod suggest;
+pub(crate) mod worker;
 use crate::graph::*;
 use anyhow::{Context, Result, ensure};
 use egui::{Align2, Color32 as C, Painter, Rect, Ui, vec2};
@@ -205,7 +206,35 @@ fn adapt_fields(n: &V, m: &V, input: &mut V) -> Result<()> {
         return Ok(());
     }
     ensure!(names(n).is_some(), "无法识别图库控件顺序，请核对插件版本");
-    decode(&input["selection_data"])?;
+    let data = decode(&input["selection_data"])?;
+    let paired = &crate::prompt::spec(m, "random_mode")[1];
+    if paired["better_cui_draw"] == 1 && input["random_mode"] == true {
+        let count = input["random_count"].as_u64();
+        if let Some(count) = count {
+            ensure!(
+                (1..=posts::LIMIT as u64).contains(&count),
+                "单次需抽取 1 至 40 项"
+            );
+        }
+        let len = list(&data["selections"]).len();
+        if len == 0 {
+            ensure!(
+                paired["better_cui_site"] == true,
+                "配对图库未启用站点抽取，请先提供候选列表"
+            );
+            // 在正式排队前显示日期或分级错误。带接线的种子由执行器取得实际值。
+            settings::Settings::read(n)?.query.filter.search()?;
+        } else if let Some(count) = count {
+            ensure!(count <= len as u64, "图库候选不足，请调整抽取数量");
+        }
+    }
+    // 配对版的三项随机参数是必填项。旧固定列表没有这三个位置，补齐时必须
+    // 显式关闭随机模式，不能让新节点的默认值改变老工作流的联网行为。
+    if list(&n["widgets_values"]).len() <= BASIC.len() && paired["better_cui_draw"] == 1 {
+        input["random_mode"] = json!(false);
+        input["random_count"] = json!(1);
+        input["seed"] = json!(0);
+    }
     if crate::prompt::spec(m, "random_mode").is_null() {
         input
             .as_object_mut()
@@ -213,6 +242,24 @@ fn adapt_fields(n: &V, m: &V, input: &mut V) -> Result<()> {
             .retain(|k, _| BASIC.contains(&k.as_str()) || !crate::prompt::spec(m, k).is_null());
     }
     Ok(())
+}
+
+/// 明确标出空列表的副作用。只在服务端声明配对协议时使用，不能替第三方插件推断。
+pub(crate) fn paired_notice(n: &V, meta: &V) -> Option<&'static str> {
+    let flags = &crate::prompt::spec(meta, "random_mode")[1];
+    if flags["better_cui_draw"] != 1 || n["widgets_values"][0] != true {
+        return None;
+    }
+    let data = decode(&n["widgets_values"][4]).ok()?;
+    Some(if !list(&data["selections"]).is_empty() {
+        "配对图库 · 按种子抽取已有候选"
+    } else if flags["better_cui_site"] != true {
+        "配对图库 · 请先添加候选"
+    } else if settings::Settings::read(n).is_ok_and(|s| s.query.unrestricted_tags_and_rating()) {
+        "运行时查询外部图库 · 不限标签和分级"
+    } else {
+        "运行时按当前筛选条件查询外部图库"
+    })
 }
 
 pub fn internal(k: &str) -> bool {
@@ -363,7 +410,7 @@ impl View {
         } else if mismatch(n, m) {
             Some("当前后端不支持随机选图")
         } else if n["widgets_values"][0] == true {
-            Some("随机模式 · 请核对后端版本")
+            paired_notice(n, m).or(Some("随机模式 · 请核对后端版本"))
         } else {
             None
         };

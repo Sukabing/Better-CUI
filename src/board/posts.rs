@@ -234,7 +234,7 @@ impl Post {
 }
 
 /// 允许这两个站点的媒体域及子域。外部 URL 只作为代理参数，不直接发给 HTTP 客户端。
-fn media(value: &V) -> Option<&str> {
+pub(super) fn media(value: &V) -> Option<&str> {
     let raw = value.as_str()?;
     let url = Url::parse(raw).ok()?;
     let host = url.domain()?;
