@@ -945,6 +945,10 @@ impl<'a> Compiler<'a> {
                 input[k] = extensions::serialize(class, k, v);
             }
         }
+        // VHS 的隐藏计数器也随执行图发送，后端续批标记和私有控件不参与新请求。
+        if crate::vhs::batch::known(n, m) {
+            input["count"] = values["count"].clone();
+        }
         // 原版在加载和切换预设后重算只读摘要。后续的接线仍有最高优先级。
         if let Some(view) = crate::moss::View::read(n, m) {
             input["merge_info"] = json!(view.info);
@@ -1252,7 +1256,7 @@ pub fn compile(doc: &V, catalog: &V) -> Result<V> {
     Ok(api)
 }
 
-/// 只推进明确带 control_after_generate 的本地种子。输入被连线替代时
+/// 入队后推进 VHS 批次计数和带 control_after_generate 的本地种子。输入被连线替代时
 /// 保留控件的离线值。随机值限制在浏览器也能无损表示的整数范围。
 pub fn next_seeds(doc: &mut V, catalog: &V) -> bool {
     advance_seeds(doc, catalog, None)
@@ -1286,11 +1290,17 @@ pub fn advance_seeds(
             if n["type"] == crate::primitive::CLASS
                 || used.as_ref().is_some_and(|set| !set.contains(&(sub, idx)))
                 || matches!(switches.reported(sub, idx, n), 2 | 4)
-                || !n["widgets_values"].is_array()
             {
                 continue;
             }
             let meta = &catalog[text(&n["type"])];
+            if meta.is_object() && crate::vhs::batch::known(n, meta) {
+                changed |= crate::vhs::batch::advance(n);
+                continue;
+            }
+            if !n["widgets_values"].is_array() {
+                continue;
+            }
             let fields = names(n, meta);
             for (i, pair) in fields.windows(2).enumerate() {
                 let k = &pair[0];

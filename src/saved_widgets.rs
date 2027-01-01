@@ -41,6 +41,9 @@ pub(crate) fn saved_order(n: &V) -> Option<Vec<String>> {
 /// 字段名和类型相同时允许服务端重新排序。若接线口变成控件或反过来，
 /// 不按新顺序猜测额外值的含义。尤其不能把文件名或校验开关用作删除指令。
 pub(crate) fn conflict(n: &V, meta: &V) -> Option<&'static str> {
+    if crate::vhs::batch::known(n, meta) {
+        return crate::vhs::batch::values(n).err();
+    }
     const FORM: &str = "保存的控件与后端字段不匹配，请核对插件版本和输入类型";
     const ORDER: &str = "位置值与具名控件不一致，请核对原始工作流后再运行";
     if !meta.is_object() {

@@ -1,5 +1,7 @@
 //! VideoHelperSuite 的控件是按名字保存的，编码器子控件来自 format[1].formats，
 //! 不遵循 ComfyUI V3 的点分命名。预览状态与私有字段保留在文件中，不进入 API。
+pub(crate) mod batch;
+
 use crate::{
     graph::{list, text},
     prompt,
@@ -39,6 +41,9 @@ pub fn extra_specs(n: &V, m: &V) -> Vec<(String, V)> {
         .collect()
 }
 pub fn names(n: &V, m: &V) -> Option<Vec<String>> {
+    if batch::known(n, m) {
+        return Some(vec![batch::FIELD.to_owned()]);
+    }
     if !enabled(n, m) {
         return None;
     }
@@ -99,6 +104,9 @@ fn legacy(n: &V) -> V {
 /// 已存在的对象尽量直接借用，尤其是可能带有预览参数的节点。旧版对象的 save_image
 /// 是现在的 save_output。字段不存在才取目录默认值，显式 false 和 0 均为有效选择。
 pub fn effective<'a>(n: &'a V, m: &V, keys: &[String]) -> Option<Cow<'a, V>> {
+    if batch::known(n, m) {
+        return Some(batch::values(n).unwrap_or(Cow::Borrowed(&n["widgets_values"])));
+    }
     if !enabled(n, m) {
         return None;
     }
@@ -138,6 +146,10 @@ pub fn effective<'a>(n: &'a V, m: &V, keys: &[String]) -> Option<Cow<'a, V>> {
 
 /// 新建节点也必须使用字典，否则原插件重新打开时会把它当成旧六项数组。
 pub fn initialize(n: &mut V, m: &V) {
+    if batch::known(n, m) {
+        n["widgets_values"] = json!({(batch::FIELD):n["widgets_values"][0],"count":0});
+        return;
+    }
     if !enabled(n, m) {
         return;
     }
@@ -155,6 +167,9 @@ pub fn initialize(n: &mut V, m: &V) {
 /// 调用方只在成功后提交候选节点。改变格式时与上游一样重置新分支的默认值。
 /// 删除端口之前校验所有已连接的插槽序号，避免外部 links 仍指向旧下标。
 pub fn changed(n: &mut V, m: &V, old: &V) -> Result<()> {
+    if batch::known(n, m) {
+        return batch::changed(n, old);
+    }
     if !enabled(n, m) {
         return Ok(());
     }

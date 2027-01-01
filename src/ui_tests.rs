@@ -45,6 +45,8 @@ pub(super) fn gesture(ctx: &Context, a: &mut App, start: Pos2, end: Pos2) {
 mod camera;
 #[path = "ui_tests/clone.rs"]
 mod clone;
+#[path = "ui_tests/vhs_batch.rs"]
+mod vhs_batch;
 
 #[test]
 fn pointer_select_drag_undo_and_redo() {

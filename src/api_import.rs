@@ -132,6 +132,9 @@ fn configure(n: &mut V, m: &V, input: &V) -> Result<()> {
     crate::autogrow::restore(n, m, input);
     crate::moss::refresh(n, m, false);
     prompt::sync_named(n, m);
+    if crate::vhs::batch::known(n, m) {
+        return crate::vhs::batch::restore(n, input);
+    }
     let keys = prompt::names(n, m);
     // 旧版 ShowText 把上次显示的文字保存为 text_0、text_1 等。仅接受
     // 连续编号和实际接线，按数字顺序还原只读预览。重新提交只保留 text 边。
