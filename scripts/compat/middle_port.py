@@ -5,6 +5,8 @@
 import argparse
 from importlib.metadata import version
 import json
+import os
+import subprocess
 from pathlib import Path
 import tempfile
 
@@ -25,7 +27,7 @@ CASES = [
 ]
 
 
-def inspect(page, original, case):
+def inspect(page, original, case, selection=()):
     name, idx, out, slot, dx, dy = case
     page.evaluate("""async ([doc, name, id]) => {
         await app.loadGraphData(doc, true, true)
@@ -46,6 +48,8 @@ def inspect(page, original, case):
     scale = 2 if name == "zoom" else 1
     x, y = (sx + dx + 145) * scale, (sy + dy + 180) * scale
     assert page.evaluate("([x,y])=>document.elementFromPoint(x,y)===app.canvas.canvas", [x, y]), name
+    if selection:
+        page.evaluate("ids => app.canvas.selectNodes(ids.map(id => app.graph.getNodeById(id)))", selection)
     before = capture(page)
     page.mouse.move(x, y)
     page.mouse.down(button="middle")
@@ -56,6 +60,8 @@ def inspect(page, original, case):
     page.mouse.up(button="middle")
     page.wait_for_timeout(175)
     after = capture(page)
+    selected = page.evaluate("() => Array.from(app.canvas.selectedItems, n => Number(n.id))")
+    assert sorted(selected) == sorted(selection), (name, selected, selection)
     offset = page.evaluate("() => [...app.canvas.ds.offset]")
     new = [n for n in after["nodes"] if n["type"] == "Reroute"]
     removed = [l for l in before["links"] if l not in after["links"]]
@@ -83,9 +89,32 @@ def inspect(page, original, case):
     print(name, "at", sx + dx, sy + dy, "box", bounds, "count", count,
           "new", [(n["id"], n["pos"], n["size"]) for n in new],
           "removed", removed, "added", added, "offset", offset, flush=True)
+    return after
 
 
-def verify():
+def check_saved(name, actual, expected):
+    """检查图的两端，不能只比较边表。重开时 LiteGraph 会自行修复部分悬空引用。"""
+    assert sorted(actual["links"]) == sorted(expected["links"]), name
+    assert [n["id"] for n in actual["nodes"]] == [n["id"] for n in expected["nodes"]], name
+    for a, b in zip(actual["nodes"], expected["nodes"], strict=True):
+        assert a["type"] == b["type"], name
+        assert all(abs(x - y) < 0.0001 for x, y in zip(a["pos"], b["pos"], strict=True)), name
+        assert bool(a["flags"].get("collapsed")) == bool(b["flags"].get("collapsed")), name
+        # 旧示例可省略未接线控件，原版加载后会自动补全。逐个核对实际引用的槽号。
+        for side, field in (("inputs", "link"), ("outputs", "links")):
+            def wired(node):
+                return [(i, s[field]) for i, s in enumerate(node.get(side, [])) if s.get(field)]
+            assert wired(a) == wired(b), (name, side, wired(a), wired(b))
+        if a["type"] == "Reroute":
+            assert a["size"] == b["size"], name
+            for side in ("inputs", "outputs"):
+                x, = a[side]
+                y, = b[side]
+                assert x["type"] == y["type"], (name, side, x, y)
+                assert x.get("widget") == y.get("widget"), (name, side, x, y)
+
+
+def verify(folder, tests):
     with sync_playwright() as pw:
         browser = pw.chromium.launch(channel="msedge", headless=True,
                                      args=["--disable-gpu", "--disable-background-networking"])
@@ -102,11 +131,26 @@ def verify():
         assert not page.evaluate("() => LiteGraph.vueNodesMode")
         assert page.evaluate("() => LiteGraph.middle_click_slot_add_default_node")
         original = json.loads((ROOT / "examples/gradient.json").read_bytes())
-        for case in CASES:
-            inspect(page, original, case)
+        graphs = {case[0]: inspect(page, original, case) for case in CASES}
+        assert len(graphs) == 16
+        # 直接添加节点不会清除已有选区。一起覆盖点选中节点和未选中节点两种情况。
+        for case in CASES[:2]:
+            for selection in ([case[1]], [2], [2, case[1]]):
+                inspect(page, original, case, selection)
+        reopened = 0
+        if tests:
+            subprocess.run([tests, "--ignored", "--exact", "app::middle_port_tests::middle_port_export"],
+                           check=True, cwd=folder, timeout=90,
+                           env=dict(os.environ, BETTER_CUI_MIDDLE_PORT_DIR=str(folder)))
+            for name, expected in graphs.items():
+                rust = json.loads((folder / f"{name}.json").read_bytes())
+                check_saved(name, rust, expected)
+                page.evaluate("async d => { await app.loadGraphData(d, true, true) }", rust)
+                check_saved(name, capture(page), expected)
+                reopened += 1
         browser.close()
     assert not get("/history")
-    print(f"middle_port browser={len(CASES)} submitted=0")
+    print(f"middle_port browser={len(graphs)} selections=6 reopened={reopened} submitted=0")
 
 
 if __name__ == "__main__":
@@ -114,7 +158,9 @@ if __name__ == "__main__":
         raise RuntimeError("请勿关闭断言")
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--no-wmi", action="store_true", help="仅在隔离后端禁用 WMI 查询")
+    parser.add_argument("--test-exe", type=Path, help="在原版重开 Rust 对照测试保存的工作流")
     args = parser.parse_args()
+    tests = args.test_exe.resolve(strict=True) if args.test_exe else None
     with tempfile.TemporaryDirectory(prefix="better-middle-") as tmp:
         with backend(Path(tmp), args.no_wmi):
-            verify()
+            verify(Path(tmp), tests)

@@ -408,7 +408,7 @@ impl App {
                 &self.catalog,
             )?;
             let g = graph(&doc, self.sub).clone();
-            self.finish_insertion(g, idx, connection, Some(doc))?;
+            self.finish_insertion(g, idx, connection, Some(doc), true)?;
             self.status = format!("已放置蓝图 · {}", e.name);
             if bp.warning {
                 self.status
@@ -431,7 +431,24 @@ impl App {
     ) -> Result<()> {
         let mut g = self.g().clone();
         let idx = insert(&mut g, node)?;
-        self.finish_insertion(g, idx, connection, None)
+        self.finish_insertion(g, idx, connection, None, true)
+    }
+
+    /// 原版按目录中的对端类型决定是否有默认项。中键不会展开搜索、
+    /// 切换选区或丢弃正在编辑的属性，但连线与撤销仍走完整的插入事务。
+    pub(super) fn insert_middle(&mut self, endpoint: Endpoint, out: bool, pos: Pos2) -> Result<()> {
+        let slot = endpoint_port(self.g(), endpoint, out);
+        if !middle_defaults::supported(&self.catalog, slot, out) {
+            return Ok(());
+        }
+        let start = if out {
+            LinkStart::Output(endpoint)
+        } else {
+            LinkStart::Input(endpoint)
+        };
+        let mut g = self.g().clone();
+        let idx = insert(&mut g, legacy::create(pos.into()))?;
+        self.finish_insertion(g, idx, Some((start, 0)), None, false)
     }
 
     fn finish_insertion(
@@ -440,6 +457,7 @@ impl App {
         idx: usize,
         connection: Option<(LinkStart, usize)>,
         expanded: Option<V>,
+        select_new: bool,
     ) -> Result<()> {
         if let Some((start, i)) = connection {
             let end = (Some(idx), i);
@@ -462,9 +480,11 @@ impl App {
         }
         *self.edit() = g;
         crate::switches::after_edit(&mut self.doc, self.sub);
-        self.canvas.cancel_drag();
-        self.canvas.selected = vec![idx];
-        self.widget = None;
+        if select_new {
+            self.canvas.cancel_drag();
+            self.canvas.selected = vec![idx];
+            self.widget = None;
+        }
         Ok(())
     }
 

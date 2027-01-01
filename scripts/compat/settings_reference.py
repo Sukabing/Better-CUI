@@ -19,6 +19,7 @@ PAN = "Comfy.Graph.AutoPanSpeed"
 PADDING = "Comfy.GroupSelectedNodes.Padding"
 MINIMAP = "Comfy.Minimap.Visible"
 DIMENSIONS = "Comfy.Node.AllowImageSizeDraw"
+MIDDLE = "Comfy.Node.MiddleClickRerouteNode"
 MAP_OPTIONS = {
     "Comfy.Minimap.NodeColors": ("节点颜色", False),
     "Comfy.Minimap.ShowLinks": ("显示连接", True),
@@ -28,7 +29,7 @@ MAP_OPTIONS = {
 }
 DEFAULTS = {
     LINK: 2, SPEED: 1.1, FAST: True, SIZE: 10, SNAP: False, PADDING: 10, MINIMAP: True,
-    PAN: 15, DIMENSIONS: True, **{k: value for k, (_, value) in MAP_OPTIONS.items()},
+    PAN: 15, DIMENSIONS: True, MIDDLE: True, **{k: value for k, (_, value) in MAP_OPTIONS.items()},
 }
 
 
@@ -40,6 +41,7 @@ def runtime(page, values):
             && c.zoom_speed === expected["Comfy.Graph.ZoomSpeed"]
             && c.dragZoomEnabled === expected["Comfy.Graph.CtrlShiftZoom"]
             && c.auto_pan_speed === expected["Comfy.Graph.AutoPanSpeed"]
+            && LiteGraph.middle_click_slot_add_default_node === expected["Comfy.Node.MiddleClickRerouteNode"]
             && LiteGraph.CANVAS_GRID_SIZE === expected["Comfy.SnapToGrid.GridSize"]
             && LiteGraph.alwaysSnapToGrid === expected["pysssss.SnapToGrid"]
             && Object.entries(expected).every(([k,v]) => app.ui.settings.getSettingValue(k) === v)
@@ -182,6 +184,8 @@ def exercise(browser, info):
     set_value(FAST, False, field(FAST).click)
     set_value(SNAP, True, field(SNAP).click)
     set_value(DIMENSIONS, False, field(DIMENSIONS).click)
+    expect(field(MIDDLE)).to_have_attribute("aria-checked", "true")
+    set_value(MIDDLE, False, field(MIDDLE).click)
     for key, low, high, value in [
         (SPEED, 1.01, 2.5, 1.35), (SIZE, 1, 500, 27), (PADDING, 0, 100, 19), (PAN, 0, 30, 0)
     ]:
@@ -234,13 +238,17 @@ def exercise(browser, info):
     expect(field(LINK)).to_have_text("隐藏")
     expect(field(SIZE).get_by_role("slider")).to_have_attribute("aria-valuenow", "27")
     expect(field(DIMENSIONS)).to_have_attribute("aria-checked", "false")
+    expect(field(MIDDLE)).to_have_attribute("aria-checked", "false")
+    # 重开后再恢复默认，确认开关两个方向都能立即更新 LiteGraph。
+    set_value(MIDDLE, True, field(MIDDLE).click)
     page.keyboard.press("Escape")
     expect(page.get_by_role("dialog")).to_have_count(0)
     page.evaluate("app.canvas.canvas.focus()")
     set_value(MINIMAP, True, lambda: page.keyboard.press("Alt+Shift+m"))
     map_options(False)
-    assert len(writes) == 18 and not prompts, (writes, prompts)
-    print("reopen=fresh restored=14 minimap_options=5 dimensions=false settings_writes=18 submitted=0")
+    assert len(writes) == 20 and not prompts, (writes, prompts)
+    print("reopen=fresh restored=15 minimap_options=5 dimensions=false "
+          "middle=true,false,reopen_false,true settings_writes=20 submitted=0")
     page.context.close()
 
 

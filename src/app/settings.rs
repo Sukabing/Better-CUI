@@ -2,7 +2,7 @@
 //! 只为交互窗口创建存储，批处理和探针始终从显式启动参数开始。
 use super::{App, shortcut_panel::storage::Storage};
 use crate::{
-    canvas::{autopan, camera::Navigation, links::Style, minimap::Minimap},
+    canvas::{autopan, camera::Navigation, links::Style, minimap::Minimap, navigation},
     gallery::Gallery,
     layout::grid::Grid,
     route_view::Mode,
@@ -19,6 +19,8 @@ mod tests;
 /// 仅收集用户可以修改的字段。平移量、缩放倍率、临时选区、小地图纹理都由窗口持有。
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 pub(super) struct Values {
+    #[serde(flatten)]
+    controls: navigation::Options,
     #[serde(rename = "Comfy.LinkRenderMode")]
     mode: i8,
     #[serde(rename = "Comfy.Graph.ZoomSpeed")]
@@ -35,6 +37,8 @@ pub(super) struct Values {
     padding: u8,
     #[serde(rename = "Comfy.Node.AllowImageSizeDraw")]
     sizes: bool,
+    #[serde(rename = "Comfy.Node.MiddleClickRerouteNode")]
+    middle_reroute: bool,
     #[serde(rename = "Comfy.Minimap.Visible")]
     visible: bool,
     #[serde(rename = "Comfy.Minimap.NodeColors")]
@@ -61,6 +65,7 @@ impl Values {
                 (_, Mode::Linear) => 1,
                 (_, Mode::Spline) => 2,
             },
+            controls: nav.controls,
             zoom: nav.wheel,
             quick: nav.ctrl_shift,
             pan: autopan::speed(ctx),
@@ -68,6 +73,7 @@ impl Values {
             snap: grid.always,
             padding: grid.padding,
             sizes: Gallery::show_sizes(ctx),
+            middle_reroute: nav.middle_reroute,
             visible: map.visible,
             colors: map.colors,
             links: map.links,
@@ -81,7 +87,8 @@ impl Values {
     fn overlay(self, saved: &Map<String, Value>) -> Result<Self> {
         let mut full = serde_json::to_value(self)?;
         full.as_object_mut().unwrap().extend(saved.clone());
-        let next: Self = serde_json::from_value(full).context("设置字段类型错误")?;
+        let mut next: Self = serde_json::from_value(full).context("设置字段类型错误")?;
+        next.controls.restore(saved);
         ensure!(
             (-1..=2).contains(&next.mode)
                 && (1.01..=2.5).contains(&next.zoom)
@@ -106,8 +113,10 @@ impl Values {
         }
         .set(ctx);
         Navigation {
+            controls: self.controls,
             wheel: self.zoom,
             ctrl_shift: self.quick,
+            middle_reroute: self.middle_reroute,
         }
         .set(ctx);
         autopan::set_speed(ctx, self.pan);
@@ -142,6 +151,12 @@ impl Session {
             if before[id] != *value {
                 merged.insert(id.clone(), value.clone());
             }
+        }
+        // 旧配置可能只保存了预设名。若只落盘新改的一项，重新打开自定义模式
+        // 时另一项会退回默认值。仅导航发生变化时才一起保存三个字段。
+        if self.baseline.controls != now.controls {
+            let fields = serde_json::to_value(now.controls)?;
+            merged.extend(fields.as_object().unwrap().clone());
         }
         self.file.write(&serde_json::to_vec_pretty(&merged)?)?;
         self.saved = merged;
@@ -285,6 +300,59 @@ impl Values {
                             .on_hover_text(id);
                         });
                     };
+                use navigation::{Left, Mode as Preset, Wheel};
+                row(
+                    "画布导航",
+                    navigation::MODE,
+                    "画布导航模式",
+                    &mut |ui, text| {
+                        ui.label(text);
+                        let labels = [
+                            (Preset::Standard, "标准（新）"),
+                            (Preset::Legacy, "拖动画布"),
+                            (Preset::Custom, "自定义"),
+                        ];
+                        let current = self.controls.mode;
+                        let label = labels.iter().find(|(p, _)| *p == current).unwrap().1;
+                        egui::ComboBox::from_id_salt("preset")
+                            .selected_text(label)
+                            .show_ui(ui, |ui| {
+                                for (preset, label) in labels {
+                                    if ui.selectable_label(preset == current, label).clicked() {
+                                        self.controls.preset(preset);
+                                    }
+                                }
+                            });
+                    },
+                );
+                row(
+                    "画布导航",
+                    navigation::LEFT,
+                    "左键点击行为",
+                    &mut |ui, text| {
+                        ui.label(text);
+                        let previous = self.controls.left;
+                        ui.radio_value(&mut self.controls.left, Left::Panning, "平移");
+                        ui.radio_value(&mut self.controls.left, Left::Select, "选择");
+                        if previous != self.controls.left {
+                            self.controls.edited();
+                        }
+                    },
+                );
+                row(
+                    "画布导航",
+                    navigation::WHEEL,
+                    "鼠标滚轮滚动",
+                    &mut |ui, text| {
+                        ui.label(text);
+                        let previous = self.controls.wheel;
+                        ui.radio_value(&mut self.controls.wheel, Wheel::Zoom, "放大/缩小");
+                        ui.radio_value(&mut self.controls.wheel, Wheel::Panning, "平移");
+                        if previous != self.controls.wheel {
+                            self.controls.edited();
+                        }
+                    },
+                );
                 row(
                     "画布",
                     "pysssss.SnapToGrid",
@@ -362,6 +430,16 @@ impl Values {
                     "在预览下方显示图片尺寸",
                     &mut |ui, text| {
                         ui.checkbox(&mut self.sizes, text);
+                    },
+                );
+                row(
+                    "节点控件",
+                    "Comfy.Node.MiddleClickRerouteNode",
+                    "中键点击端口添加转接节点",
+                    &mut |ui, text| {
+                        ui.checkbox(&mut self.middle_reroute, text).on_hover_text(
+                            "点击已连线的输入端口会替换原连线。关闭此项仍可中键拖动画布。",
+                        );
                     },
                 );
                 for (id, label, target) in [

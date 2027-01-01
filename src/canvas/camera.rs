@@ -7,14 +7,19 @@ use crate::route_view::POINT_RADIUS;
 /// 窗口共享设置，不能随工作流携带或被某个标签的视口快照覆盖。
 #[derive(Clone, Copy)]
 pub(crate) struct Navigation {
+    pub controls: navigation::Options,
     pub wheel: f32,
     pub ctrl_shift: bool,
+    /// 仅控制中键单击端口的建点行为。关闭后中键拖动仍可平移画布。
+    pub middle_reroute: bool,
 }
 impl Default for Navigation {
     fn default() -> Self {
         Self {
+            controls: Default::default(),
             wheel: 1.1,
             ctrl_shift: true,
+            middle_reroute: true,
         }
     }
 }

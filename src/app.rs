@@ -52,9 +52,14 @@ mod layout_tests;
 mod library;
 #[cfg(test)]
 mod link_tests;
+mod middle_defaults;
+#[cfg(test)]
+mod middle_port_tests;
 #[cfg(test)]
 mod mixed_selection_tests;
 mod mux;
+#[cfg(test)]
+mod navigation_tests;
 #[cfg(test)]
 mod number_tests;
 #[cfg(test)]
@@ -2291,6 +2296,7 @@ impl App {
             }
             Action::Search(pos) => self.open_picker(pos, None)?,
             Action::SearchLink(source, pos) => self.open_picker(pos, Some(source))?,
+            Action::MiddleReroute(endpoint, out, pos) => self.insert_middle(endpoint, out, pos)?,
         }
         if refresh_switches {
             if let Some(old) = self.undo.last()

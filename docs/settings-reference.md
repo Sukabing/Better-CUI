@@ -24,6 +24,7 @@
 | 画布 › 画布缩放速度 | `Comfy.Graph.ZoomSpeed` | 1.1 | 1.35 |
 | 画布 › 吸附网格大小 | `Comfy.SnapToGrid.GridSize` | 10 | 27 |
 | 组 › 选定节点的组内边距 | `Comfy.GroupSelectedNodes.Padding` | 10 | 19 |
+| 节点控件 › 中键点击端口添加转接节点 | `Comfy.Node.MiddleClickRerouteNode` | 开 | 关 → 重开后切为开 |
 | 小地图 › 节点颜色 | `Comfy.Minimap.NodeColors` | 关 | 开 |
 | 小地图 › 显示连接 | `Comfy.Minimap.ShowLinks` | 开 | 关 |
 | 小地图 › 显示框架/分组 | `Comfy.Minimap.ShowGroups` | 开 | 关 |
@@ -44,4 +45,18 @@
 
 ## 持久化范围
 
-关闭整个浏览器上下文后，新上下文只通过内存中的 `GET /api/settings` 响应恢复 14 个设置项。重新验证滚轮缩放、设置页和小地图画布的隐藏状态，再切回小地图检查五个选项。全程共核对 18 次指定设置项的写入，未提交推理任务。该对照针对原版前端，未验证服务端落盘或多设备同步。
+关闭整个浏览器上下文后，新上下文只通过内存中的 `GET /api/settings` 响应恢复 15 个设置项。核对中键开关和 LiteGraph 的运行时字段同步。重新验证滚轮缩放、设置页和小地图画布的隐藏状态，再切回小地图检查五个选项。全程共核对 20 次指定设置项的写入，未提交推理任务。该对照针对原版前端，未验证服务端落盘或多设备同步。
+
+## 画布导航预设
+
+[导航对照脚本](../scripts/compat/navigation_reference.py)沿用离线浏览器环境，单独核对下表三项设置及鼠标行为。执行 `python scripts/compat/navigation_reference.py`，使用与上文相同的 Python 环境。普通滚轮输入按竖直、横向、Shift、Ctrl、组合修饰键及两倍画布倍率核对。
+
+| 设置 ID | 选项 | 默认 |
+| --- | --- | --- |
+| `Comfy.Canvas.NavigationMode` | legacy / standard / custom | legacy |
+| `Comfy.Canvas.LeftMouseClickBehavior` | panning / select | panning |
+| `Comfy.Canvas.MouseWheelScroll` | zoom / panning | zoom |
+
+未指定版本或仅保存安装版本 1.24.0 时均使用默认组合。旧存档仅有 standard 时恢复为 select 和 panning。旧存档仅有 custom 时恢复为 panning 和 zoom。若已保存的动作和预设冲突，保留指定动作并显示 custom。Rust 修改导航选项后同时保存三个字段，以便从旧文件继承的动作在切换到自定义后仍然有效。参见[操作对照](viewport.md#画布导航)。
+
+原版对照共四组配置，每组 8 项拖动和 8 项滚轮。对照另外核实 9 次设置切换、9 次独立启动。Ctrl 从输出拉到相容输入时，左键动作为平移会框选，动作为选择则正常建线。滚轮设为平移时，只有不带 Shift 和 Alt 的 Ctrl 组合会缩放。以普通鼠标在原版分发的 120 个逻辑点为例，纵向上滚使画面向下移动 120.99996 个逻辑点，两倍倍率时屏幕位移不变。

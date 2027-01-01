@@ -22,7 +22,9 @@ mod hand;
 pub(crate) mod links;
 pub(crate) mod lora;
 mod marquee;
+mod middle;
 pub(crate) mod minimap;
+pub(crate) mod navigation;
 pub(crate) mod numbers;
 pub(crate) mod resize;
 mod slots;
@@ -389,6 +391,7 @@ pub enum Action {
     Open(usize),
     Search(Pos2),
     SearchLink(LinkStart, Pos2),
+    MiddleReroute(Endpoint, bool, Pos2),
     Park(LinkStart, Pos2),
     Join(u64, u64, Endpoint),
     AddNote(&'static str, Pos2),
@@ -1034,6 +1037,7 @@ pub struct Canvas {
     pub(crate) rename_link: Option<badges::Rename>,
     // 只允许两次都命中同一空输入。第一次点在有线的插槽上会触发原有断线操作。
     empty_click: Option<(V, usize)>,
+    middle_press: Option<middle::Press>,
     /// 最近一帧悬停回显的边序号、线段数和临时圆点数。只读诊断，不参与后续命中。
     pub(crate) revealed: Option<(usize, usize, usize)>,
     // 鼠标按下时的 Ctrl 决定是否框选。起拖后再按 Ctrl 只暂停携带组内成员。
@@ -1081,6 +1085,7 @@ impl Default for Canvas {
             menu_link: None,
             rename_link: None,
             empty_click: None,
+            middle_press: None,
             revealed: None,
             group_press_ctrl: false,
             press_modifiers: egui::Modifiers::NONE,
@@ -1190,6 +1195,7 @@ impl Canvas {
     /// 切走时只结束瞬时操作。已有选区、子图视口、分线点与便签滚动位置留在当前页。
     pub(crate) fn suspend(&mut self) {
         self.viewport = Rect::NOTHING;
+        self.middle_press = None;
         self.navigation = Default::default();
         self.camera = Default::default();
         self.edge_pan.reset();
@@ -1297,24 +1303,7 @@ impl Canvas {
                 *self.note_scroll.entry(key(&nodes[i]["id"])).or_default() -= d / self.zoom;
                 ui.ctx().request_repaint();
             } else {
-                // 原版按 wheel 事件的纵向符号走一档，与距离和 Ctrl、Shift 无关。
-                // 逐个消费而非汇总，保证同帧多次反向滚动在倍率边界的次序。
-                // 使用原始事件后，不得再用平滑尾帧对画布二次缩放。
-                let old_zoom = self.zoom;
-                let wheel = camera::Navigation::read(ui.ctx()).wheel;
-                ui.input(|i| {
-                    for event in &i.events {
-                        if let egui::Event::MouseWheel { delta, .. } = event
-                            && delta.y.is_finite()
-                            && delta.y != 0.
-                        {
-                            self.input_zoom(pos, if delta.y > 0. { wheel } else { wheel.recip() });
-                        }
-                    }
-                });
-                if self.zoom != old_zoom {
-                    ui.ctx().request_repaint();
-                }
+                self.wheel_input(ui.ctx(), pos, r);
             }
         }
         let z = self.zoom;
@@ -3022,6 +3011,13 @@ impl Canvas {
 
         // 绘制与缩放仍走普通路径。先于 Alt 复制、插槽拆线、控件点击和右键菜单
         // 分流，手形工具不产生修改工作流的 Action。
+        if hand {
+            self.middle_press = None;
+        } else if let Some(action) = self.middle_port(&res, layout, g) {
+            self.empty_click = None;
+            actions.push(action);
+            return actions;
+        }
         if zooming {
             return actions;
         }
@@ -3162,7 +3158,7 @@ impl Canvas {
             }
         }
         let breaking = self.break_press;
-        // 按下时已经有 Ctrl，原版会在判定端口前捕获框选。松键不能把本次操作
+        // 拖动画布模式下，按下时已有 Ctrl 会在端口前捕获框选。松键不能把本次操作
         // 改成接线。Ctrl+Alt 断线、三键反向接线和更早捕获的缩放分别处理。
         let ctrl_select = self.group_press_ctrl && !self.press_modifiers.alt;
         if !ui.input(|i| i.pointer.primary_down() && i.focused) {
@@ -3577,7 +3573,9 @@ impl Canvas {
             // 会把原本的框选误变为移动节点、改尺寸或调值。子图边界与浮线手柄
             // 仍有各自的续接入口，先开始连线后再按 Ctrl 可以在空白处保留线头。
             let marquee = if res.drag_started_by(primary) {
-                ctrl_select && source.is_none_or(|pt| pt.idx.is_some())
+                ctrl_select
+                    && camera::Navigation::read(ui.ctx()).controls.left == navigation::Left::Panning
+                    && source.is_none_or(|pt| pt.idx.is_some())
             } else {
                 mods.command && !mods.alt && source.is_none()
             };
@@ -3758,8 +3756,13 @@ impl Canvas {
                     } else {
                         Drag::Fixed
                     }
+                } else if res.drag_started_by(primary)
+                    && camera::Navigation::read(ui.ctx()).controls.left == navigation::Left::Select
+                {
+                    // 标准模式仅改变空白处的默认手势。端口、节点、分组、中键及
+                    // 空格都已优先分流，Ctrl 框选仍保留原有的按下时判定。
+                    Drag::Select(at, !mods.shift)
                 } else {
-                    // 空白处只有 Ctrl 进入上面的框选分支，Shift 拖动仍按平移处理。
                     Drag::Pan
                 },
             );

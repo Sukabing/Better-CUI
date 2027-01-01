@@ -1,7 +1,7 @@
 //! Windows 诊断版专用。只回读本进程合成预览窗口的客户区，绝不读取桌面 DC、
 //! 其他窗口或保存图像。验证 GDI 提交结果，无法测量显示器扫描输出或 DWM 的显存。
 use super::{App, RawInput, keymap_probe};
-use anyhow::{Result, ensure};
+use anyhow::{Context as _, Result, ensure};
 use std::ptr::null_mut;
 use windows_sys::Win32::{
     Graphics::Gdi::*,
@@ -186,6 +186,10 @@ impl Probe {
                 !SelectObject(target.dc, target.bitmap).is_null(),
                 "无法绑定回读位图"
             );
+            // softbuffer 在本线程用 BitBlt 提交，PrintWindow 可能由另一个线程
+            // 处理。先检查提交端的 GDI 批次，再单独同步回读端。只影响抽检帧，
+            // 不额外提交窗口，也不在像素不符时重试或跳过该帧。
+            ensure!(GdiFlush() != 0, "提交端 GDI 同步失败");
             ensure!(
                 PrintWindow(hwnd, target.dc, PW_CLIENTONLY | PW_RENDERFULLCONTENT) != 0
                     && GdiFlush() != 0,
@@ -193,7 +197,15 @@ impl Probe {
             );
             // 位图存储长度由上述宽高检查保证，GDI 完成所有写入后再创建只读切片。
             let actual = std::slice::from_raw_parts(bits.cast::<u32>(), expected.len());
-            compare(expected, actual, size.width as usize)?;
+            compare(expected, actual, size.width as usize).with_context(|| {
+                format!(
+                    "客户区第 {}/{} 次抽检，尺寸 {}×{}",
+                    self.checked + 1,
+                    SAMPLES,
+                    width,
+                    height
+                )
+            })?;
         }
         self.checked += 1;
         self.pixels += expected.len();
@@ -245,11 +257,20 @@ fn compare(expected: &[u32], actual: &[u32], width: usize) -> Result<()> {
         .enumerate()
         .filter(|(_, (a, b))| (*a ^ *b) & RGB != 0);
     if let Some((index, _)) = differences.next() {
+        // 仅报告合成图的首个差异和反色哨兵计数。哨兵重合也可能是颜色
+        // 碰巧相反，因此不能据此将差异豁免或直接归因为未覆盖。
+        let inverted = expected
+            .iter()
+            .zip(actual)
+            .filter(|(a, b)| (**a ^ **b) & RGB == RGB)
+            .count();
         anyhow::bail!(
-            "客户区 RGB 差异 {} 像素，首处 ({},{})",
+            "客户区 RGB 差异 {} 像素，首处 ({},{}) 期望 {:06x} 实测 {:06x}，反色重合 {inverted}",
             1 + differences.count(),
             index % width,
-            index / width
+            index / width,
+            expected[index] & RGB,
+            actual[index] & RGB
         );
     }
     Ok(())
@@ -286,6 +307,10 @@ mod tests {
             changed[3] ^= 1 << bit;
             assert!(compare(&frame, &changed, 2).is_err());
         }
+        let report = compare(&frame, &[0, 0x123456, 0x12543210, 0xff000004], 2)
+            .unwrap_err()
+            .to_string();
+        assert!(report.contains("差异 1 像素，首处 (0,1) 期望 abcdef 实测 543210，反色重合 1"));
         assert!(compare(&frame, &frame[..3], 2).is_err());
         assert!(compare(&frame, &frame, 3).is_err());
         assert!(compare(&[], &[], 0).is_err());
