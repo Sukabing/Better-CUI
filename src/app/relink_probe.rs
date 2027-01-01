@@ -42,6 +42,13 @@ pub(crate) struct Replay {
     hits: [Option<Pos2>; 3],
 }
 
+impl Replay {
+    /// 分线手柄回放专门覆盖扩展接线。仅在隔离探针上下文中开启，避免改变用户设置。
+    pub(super) fn needs_reverse(self) -> bool {
+        self.scene == Scene::Reroute
+    }
+}
+
 mod batch_grid;
 #[path = "relink_probe/hand.rs"]
 mod hand;
@@ -1249,7 +1256,7 @@ impl App {
                     "悬空线头未按原路径接通"
                 );
             } else {
-                let expected = if all { json!([3, 2, 6]) } else { json!([3, 7]) };
+                let expected = if all { json!([3, 7, 8]) } else { json!([3, 7]) };
                 ensure!(
                     self.doc["nodes"][1]["outputs"][0]["links"] == expected && self.undo.len() == 1,
                     "拖线没有生效 · {}",

@@ -141,16 +141,23 @@ impl App {
     /// 把移动线转为悬空线也只能占一次撤销。先从副本断开原输入，避免
     /// 建立悬空边失败时丢掉旧线，或误断同端口的其它分支。
     fn park_menu(&mut self, start: LinkStart, at: Pos2) -> Result<()> {
-        let LinkStart::MoveInput(old) = start else {
+        if !matches!(start, LinkStart::MoveInput(_) | LinkStart::MoveOutput(_)) {
             return self.action(Action::Park(start, at));
-        };
+        }
         let mut doc = self.doc.clone();
         let g = graph_mut(&mut doc, self.sub);
-        let from = start.fixed(g)?[0];
-        let id = input_link(g, old).clone();
-        disconnect(g, &id);
-        let (mut next, point) =
-            crate::routes::floating::park(&doc, self.sub, LinkStart::Output(from), at)?;
+        // 1.58.5 对整组换源只挂起第一个下游输入，随后删除组里所有旧边。
+        // 必须先快照端点和边号，再开始拆线。单次撤销仍会还原全部支路。
+        let first = start.fixed(g)?[0];
+        let parked = if start.want_output() {
+            LinkStart::Input(first)
+        } else {
+            LinkStart::Output(first)
+        };
+        for id in moving(g, start) {
+            disconnect(g, &id);
+        }
+        let (mut next, point) = crate::routes::floating::park(&doc, self.sub, parked, at)?;
         legacy::after_links(&mut next, self.g());
         crate::primitive::after_links(&mut next, self.g());
         crate::autogrow::after_links(&mut next, self.g(), &self.catalog);
@@ -225,8 +232,13 @@ impl Picker {
                             if ui.selectable_label(categories, "添加节点").clicked() {
                                 state.category = (!categories).then(String::new);
                             }
-                            let park =
-                                start.can_park(app.g()) || matches!(start, LinkStart::MoveInput(_));
+                            let park = start.can_park(app.g())
+                                || (matches!(
+                                    start,
+                                    LinkStart::MoveInput(_) | LinkStart::MoveOutput(_)
+                                ) && start
+                                    .fixed(app.g())
+                                    .is_ok_and(|ends| ends.first().is_some_and(|e| e.0.is_some())));
                             if ui
                                 .add_enabled(park, egui::Button::selectable(false, "添加分线点"))
                                 .clicked()

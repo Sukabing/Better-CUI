@@ -43,6 +43,8 @@ fn display_settings_roundtrip_and_runtime_overrides() -> Result<()> {
             shift: release::Behavior::Search,
             count: 100,
         },
+        reverse_link: true,
+        park_on_ctrl: true,
         mode: 0,
         zoom: 1.35,
         quick: false,
@@ -141,6 +143,8 @@ fn bad_or_concurrently_changed_settings_cannot_be_overwritten() -> Result<()> {
         r#"{"Comfy.Canvas.NavigationMode":"unknown"}"#,
         r#"{"Comfy.Canvas.LeftMouseClickBehavior":"drag"}"#,
         r#"{"Comfy.Canvas.MouseWheelScroll":true}"#,
+        r#"{"BetterCUI.ReverseLink":"false"}"#,
+        r#"{"BetterCUI.ParkOnCtrl":1}"#,
         r#"{"Comfy.LinkRelease.Action":"other"}"#,
         r#"{"Comfy.LinkRelease.ActionShift":false}"#,
         r#"{"Comfy.NodeSuggestions.number":0}"#,
@@ -430,5 +434,76 @@ fn link_release_actions_are_independent_and_searchable() -> Result<()> {
         vec![Event::Text("Comfy.NodeSuggestions.number".to_owned())],
     );
     text_control(&ctx, &mut app, "节点建议数量", 0.);
+    Ok(())
+}
+
+#[test]
+fn reverse_link_is_opt_in_and_independent_of_release_actions() -> Result<()> {
+    check_link_extension(
+        "BetterCUI.ReverseLink",
+        "反向接线",
+        "启用反向接线（Ctrl+Alt+Shift）",
+        release::reverse_enabled,
+        "BetterCUI.ParkOnCtrl",
+        release::park_enabled,
+    )
+}
+
+#[test]
+fn park_on_ctrl_is_opt_in_and_independent_of_release_actions() -> Result<()> {
+    check_link_extension(
+        "BetterCUI.ParkOnCtrl",
+        "保留线头",
+        "按住 Ctrl 松线时保留线头",
+        release::park_enabled,
+        "BetterCUI.ReverseLink",
+        release::reverse_enabled,
+    )
+}
+
+/// 从旧设置升级时未配置的扩展默认关闭。让另一项始终开启，通过标签和 ID
+/// 各切换一次，确认两次重开都保留彼此的状态、原版松线动作与未知项。
+fn check_link_extension(
+    key: &str,
+    phrase: &str,
+    label: &str,
+    enabled: fn(&Context) -> bool,
+    other_key: &str,
+    other_enabled: fn(&Context) -> bool,
+) -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("settings.json");
+    let mut saved = json!({"Comfy.LinkRelease.ActionShift":"no action","other":42});
+    saved[other_key] = json!(true);
+    fs::write(&path, serde_json::to_vec(&saved)?)?;
+    for (before, query) in [(false, phrase), (true, key)] {
+        let (ctx, mut app) = setup();
+        let original = app.doc.clone();
+        assert!(!enabled(&ctx));
+        app.load_preferences(&ctx, &path);
+        assert_eq!(enabled(&ctx), before);
+        assert!(other_enabled(&ctx));
+        let actions = release::Options::read(&ctx);
+        assert_eq!(actions.shift, release::Behavior::None);
+        app.save_preferences(&ctx);
+        assert_eq!(serde_json::from_slice::<Value>(&fs::read(&path)?)?, saved);
+
+        app.shortcut_panel.begin_settings(&ctx);
+        click_setting(&ctx, &mut app, "搜索设置...");
+        tick(&ctx, &mut app, vec![Event::Text(query.to_owned())]);
+        click_setting(&ctx, &mut app, label);
+        assert_eq!(enabled(&ctx), !before);
+        assert!(other_enabled(&ctx));
+        assert_eq!(release::Options::read(&ctx), actions);
+        app.save_preferences(&ctx);
+        saved[key] = json!(!before);
+        assert_eq!(serde_json::from_slice::<Value>(&fs::read(&path)?)?, saved);
+        assert_eq!(app.doc, original);
+        assert!(app.undo.is_empty());
+    }
+    let (ctx, mut app) = setup();
+    app.load_preferences(&ctx, &path);
+    assert!(!enabled(&ctx));
+    assert!(other_enabled(&ctx));
     Ok(())
 }

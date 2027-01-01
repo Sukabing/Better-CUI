@@ -1,7 +1,11 @@
-"""用实际鼠标在本机原版画布对照八种拖放。只载入合成图，不发送任务。
-src/ui_tests.rs 的 relink_browser_and_fanout_preview 生成 Rust 侧结果。
+"""用原版鼠标手势核对八种拖放。浏览器从不提交任务。
+指定 --test-exe 会在隔离 CPU 服务中另行提交一次内置纯色图，核对全部预览像素。
 """
+import argparse
 import json
+import os
+import subprocess
+import compare as compiler
 import tempfile
 from pathlib import Path
 
@@ -10,15 +14,20 @@ from picker import edges
 from playwright.sync_api import sync_playwright
 
 
-def main():
-    with sync_playwright() as pw, tempfile.TemporaryDirectory(dir=ROOT / "target") as td:
+def main(exports, base):
+    with sync_playwright() as pw, tempfile.TemporaryDirectory(dir=exports) as td:
         browser = pw.chromium.launch(channel="msedge", headless=True,
                                      args=["--disable-gpu", "--disable-background-networking"])
-        page = browser.new_page()
-        page.route("**/*", lambda r: r.continue_() if r.request.url.startswith(BASE + "/") else r.abort())
-        page.goto(BASE + "/", wait_until="domcontentloaded")
+        page = browser.new_page(service_workers="block")
+        page.route("**/*", lambda r: r.continue_() if r.request.url.startswith(base + "/")
+                   and "/prompt" not in r.request.url else r.abort())
+        page.goto(base + "/", wait_until="domcontentloaded")
         page.wait_for_function("""() => Boolean(window.app?.graph && window.app?.graphToPrompt
             && window.LiteGraph?.registered_node_types?.EmptyImage)""")
+        page.wait_for_timeout(1600)
+        if page.locator("[role=dialog]").count():
+            page.keyboard.press("Escape")
+            page.wait_for_timeout(450)
         doc = json.loads((ROOT / "examples/gradient.json").read_text("utf8"))
         # 每个三元组表示节点编号、目标种类和槽号。0 输入，1 输出，2 标题。
         for name, src, dst, free, shift in [
@@ -55,14 +64,16 @@ def main():
                 page.keyboard.up("Shift")
             page.wait_for_timeout(160)
             ref = page.evaluate("()=>JSON.parse(JSON.stringify(app.graph.serialize()))")
-            rust = json.loads((ROOT / f"target/relink-{name}.json").read_text("utf8"))
+            rust = json.loads((exports / f"relink-{name}.json").read_text("utf8"))
             reopened = page.evaluate("""async d=>{
                 await app.loadGraphData(d,true,true)
                 return JSON.parse(JSON.stringify(app.graph.serialize()))
             }""", rust)
             if not edges(ref) == edges(rust) == edges(reopened):
                 raise ValueError((name, edges(ref), edges(rust), edges(reopened)))
-            print(f"gesture={name} edges={len(ref['links'])} topology=match reopened=match")
+            # 重接应与原版使用相同的边号。端口拓扑匹配仍不足以证明样式对应正确。
+            assert ref["links"] == rust["links"] == reopened["links"], (name, ref["links"], rust["links"])
+            print(f"gesture={name} edges={len(ref['links'])} topology=match ids=match reopened=match")
             # 移动 destination 到预览后合成节点缺少必要输入，只核对编辑状态。
             if name == "input":
                 continue
@@ -70,10 +81,45 @@ def main():
                 await app.loadGraphData(d,true,true)
                 return JSON.parse(JSON.stringify((await app.graphToPrompt()).output))
             }""", ref)
-            if compare(page, Path(td), f"relink-{name}", rust) != expected:
+            if compare(page, Path(td), f"relink-{name}", rust, base) != expected:
                 raise ValueError(f"{name} 的执行图不符")
         browser.close()
 
 
+def isolated(args):
+    from port_disconnect import backend, get
+
+    with tempfile.TemporaryDirectory(prefix="better-relink-") as tmp:
+        folder = Path(tmp)
+        exports = folder / "target"
+        exports.mkdir()
+        with backend(folder, args.no_wmi, port=18230) as base:
+            test = "app::tests::relink_browser_and_fanout_preview"
+            run = subprocess.run([args.test_exe.resolve(strict=True), "--ignored", "--exact", test,
+                                  "--nocapture"], cwd=folder, timeout=150, check=True,
+                                 env=dict(os.environ, BETTER_CUI_TEST_SERVER=base),
+                                 stdout=subprocess.PIPE)
+            output = run.stdout.decode("utf8", errors="replace")
+            print(output, flush=True)
+            assert "relink_fanout_pixels=393216 max_channel_error=0" in output
+            main(exports, base)
+            queue = get("/queue", base)
+            assert len(get("/history", base)) == 1
+            assert queue["queue_running"] == queue["queue_pending"] == []
+            print("relink gestures=8 reopened=8 api=7 submitted=1")
+
+
 if __name__ == "__main__":
-    main()
+    if not __debug__:
+        raise RuntimeError("请勿关闭断言")
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--test-exe", type=Path, help="启动临时后端并用内置纯色图检查预览")
+    parser.add_argument("--exe", type=Path, help="用于核对执行图的 Better-CUI 程序")
+    parser.add_argument("--no-wmi", action="store_true", help="仅在临时后端禁用 WMI")
+    args = parser.parse_args()
+    if args.exe:
+        compiler.EXE = args.exe.resolve(strict=True)
+    if args.test_exe:
+        isolated(args)
+    else:
+        main(ROOT / "target", BASE)

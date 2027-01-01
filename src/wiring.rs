@@ -7,7 +7,7 @@ impl Port {
         (self.idx, self.slot)
     }
 
-    pub(super) fn begin(self, g: &V, mods: egui::Modifiers) -> LinkStart {
+    pub(super) fn begin(self, g: &V, mods: egui::Modifiers, reverse_enabled: bool) -> LinkStart {
         let e = self.end();
         if self.out {
             if mods.shift && !output_links(g, e).is_empty() {
@@ -15,10 +15,17 @@ impl Port {
             } else {
                 LinkStart::Output(e)
             }
-        } else if !mods.alt && !input_link(g, e).is_null() {
-            LinkStart::MoveInput(e)
         } else {
-            LinkStart::Input(e)
+            // 原版按住三键仍拔出输入端，只有显式启用扩展才固定该输入。
+            // 子图边界没有可克隆节点，保留边界 Alt 单独换源的旧操作。
+            let command = mods.command || mods.ctrl;
+            let reverse = mods.alt
+                && ((reverse_enabled && command && mods.shift) || (!command && self.idx.is_none()));
+            if reverse || input_link(g, e).is_null() {
+                LinkStart::Input(e)
+            } else {
+                LinkStart::MoveInput(e)
+            }
         }
     }
 }

@@ -16,9 +16,19 @@ fn modifiers(key: &str) -> Modifiers {
 fn replay(zoom: f32, export: Option<&std::path::Path>) -> Result<()> {
     let cases: V = serde_json::from_str(include_str!("../../../scripts/compat/port_drag.json"))?;
     assert_eq!(list(&cases).len(), 29);
-    for case in list(&cases) {
+    // 先按默认配置回放，再单独导出两个启用快捷留线的扩展结果。
+    // 两套操作复用相同坐标与按键，防止自有扩展遮住原版的默认行为。
+    let defaults = list(&cases).iter().map(|case| (case, false));
+    let extra = list(&cases)
+        .iter()
+        .filter(|case| case[7] == "park")
+        .map(|case| (case, true));
+    for (case, shortcut) in defaults.chain(extra) {
         let name = text(&case[0]);
         let ctx = Context::default();
+        if shortcut {
+            crate::canvas::release::set_park(&ctx, true);
+        }
         let mut app = sample(&ctx, parse(crate::SAMPLE)?);
         // 搜索节点时禁用目录请求，整个回放只使用仓库样例。
         app.catalog = json!({});
@@ -54,7 +64,11 @@ fn replay(zoom: f32, export: Option<&std::path::Path>) -> Result<()> {
             pressed,
             modifiers,
         };
-        let kind = text(&case[7]);
+        let kind = if case[7] == "park" && !shortcut {
+            "search"
+        } else {
+            text(&case[7])
+        };
         let source = if case[1] == "in" { 4 } else { 0 };
         tick(
             &ctx,
@@ -92,6 +106,21 @@ fn replay(zoom: f32, export: Option<&std::path::Path>) -> Result<()> {
 
         verify_links(app.g())?;
         assert_eq!(app.search.is_some(), kind == "search", "{name} z={zoom}");
+        if kind == "search" && case[7] == "park" {
+            // 原版在鼠标松开后仍处于接线状态，搜索框收到焦点。Esc 完整取消，
+            // 不写入浮线、撤销点或空的扩展字段。
+            tick(
+                &ctx,
+                &mut app,
+                vec![Input::ModifiersChanged(Modifiers::NONE)],
+            );
+            tick(&ctx, &mut app, vec![]);
+            assert!(app.canvas.pending_link.is_some() && ctx.egui_wants_keyboard_input());
+            crate::app::release_tests::escape(&ctx, &mut app);
+            tick(&ctx, &mut app, vec![]);
+            assert!(app.search.is_none() && app.canvas.pending_link.is_none());
+            assert!(app.undo.is_empty() && !ctx.egui_wants_keyboard_input());
+        }
         let expected = match kind {
             "transfer" => [2, 2, 5],
             "append" => [1, 2, 1],
@@ -176,7 +205,10 @@ fn replay(zoom: f32, export: Option<&std::path::Path>) -> Result<()> {
         );
         if let Some(dir) = export {
             std::fs::write(
-                dir.join(format!("{name}-rust.json")),
+                dir.join(format!(
+                    "{name}-{}.json",
+                    if shortcut { "extra" } else { "rust" }
+                )),
                 serde_json::to_vec(&app.doc)?,
             )?;
         }
@@ -193,6 +225,7 @@ fn replay(zoom: f32, export: Option<&std::path::Path>) -> Result<()> {
 #[test]
 fn reverse_connected_input_after_clone_shortcut() -> Result<()> {
     let ctx = Context::default();
+    crate::canvas::release::set_reverse(&ctx, true);
     let mut app = sample(&ctx, parse(crate::SAMPLE)?);
     let before = app.doc.clone();
     let geometry = crate::canvas::Geometry::new(app.g(), &app.catalog, &[]);

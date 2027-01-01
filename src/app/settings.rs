@@ -23,6 +23,10 @@ pub(super) struct Values {
     controls: navigation::Options,
     #[serde(flatten)]
     release: release::Options,
+    #[serde(rename = "BetterCUI.ReverseLink")]
+    reverse_link: bool,
+    #[serde(rename = "BetterCUI.ParkOnCtrl")]
+    park_on_ctrl: bool,
     #[serde(rename = "Comfy.LinkRenderMode")]
     mode: i8,
     #[serde(rename = "Comfy.Graph.ZoomSpeed")]
@@ -69,6 +73,8 @@ impl Values {
             },
             controls: nav.controls,
             release: release::Options::read(ctx),
+            reverse_link: release::reverse_enabled(ctx),
+            park_on_ctrl: release::park_enabled(ctx),
             zoom: nav.wheel,
             quick: nav.ctrl_shift,
             pan: autopan::speed(ctx),
@@ -124,6 +130,8 @@ impl Values {
         }
         .set(ctx);
         self.release.set(ctx);
+        release::set_reverse(ctx, self.reverse_link);
+        release::set_park(ctx, self.park_on_ctrl);
         autopan::set_speed(ctx, self.pan);
         Grid {
             step: self.grid,
@@ -261,7 +269,7 @@ impl App {
 }
 
 impl Values {
-    /// 搜索同时匹配本地化标题、分组和原版设置 ID。只改当前命中的字段，
+    /// 搜索同时匹配本地化标题、分组和设置 ID。只改当前命中的字段，
     /// 在原有菜单、设置页和键盘之间切换时不使用可能过期的表单副本。
     pub(super) fn show(&mut self, ui: &mut Ui, search: &mut String) {
         ui.add(
@@ -510,6 +518,24 @@ impl Values {
                         ui.checkbox(target, text);
                     });
                 }
+                row(
+                    "Better-CUI 扩展",
+                    "BetterCUI.ReverseLink",
+                    "启用反向接线（Ctrl+Alt+Shift）",
+                    &mut |ui, text| {
+                        ui.checkbox(&mut self.reverse_link, text)
+                            .on_hover_text("按住组合键拖动已连接的输入，保留输入并另选上游。空输入不受此开关影响。");
+                    },
+                );
+                row(
+                    "Better-CUI 扩展",
+                    "BetterCUI.ParkOnCtrl",
+                    "按住 Ctrl 松线时保留线头",
+                    &mut |ui, text| {
+                        ui.checkbox(&mut self.park_on_ctrl, text)
+                            .on_hover_text("先从输出或空输入拉出线，再按住 Ctrl 在空白处松手。关闭时按普通松线设置处理。");
+                    },
+                );
                 if last.is_empty() {
                     ui.weak("未找到匹配的设置");
                 }

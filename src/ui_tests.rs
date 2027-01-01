@@ -4092,7 +4092,8 @@ fn picker_reverse_cancel_refresh_and_redo() {
     a.action(Action::AddNote("Note", pos2(0., 0.))).unwrap();
     a.history(false);
     let (src, end) = (point(&a, 628., 155.), point(&a, 400., 114.));
-    // 裸 Alt 会复制节点。三键组合从已占用输入反向搜索，取消后仍须保留原连线和重做栈。
+    crate::canvas::release::set_reverse(&ctx, true);
+    // 裸 Alt 会复制节点。启用扩展后，三键组合从已占用输入反向搜索，取消后仍须保留原连线和重做栈。
     let reverse = Modifiers::ALT | Modifiers::SHIFT | Modifiers::CTRL | Modifiers::COMMAND;
     tick(&ctx, &mut a, vec![Input::ModifiersChanged(reverse)]);
     picker_drop(&ctx, &mut a, src, end, "Wrong");
@@ -4345,7 +4346,7 @@ fn relink_case(name: &str) -> Result<V> {
         "free" => assert_eq!(n[4]["inputs"][1]["link"], 6),
         "input" => {
             assert!(n[4]["inputs"][0]["link"].is_null());
-            assert_eq!(n[5]["inputs"][0]["link"], 2);
+            assert_eq!(n[5]["inputs"][0]["link"], 6);
         }
         "to-out" => {
             assert_eq!(a.undo.len(), depth);
@@ -4353,8 +4354,8 @@ fn relink_case(name: &str) -> Result<V> {
             return Ok(original);
         }
         "reverse" => assert_eq!(n[1]["outputs"][0]["links"], json!([3, 6])),
-        "shift" | "shiftbody" => assert_eq!(n[1]["outputs"][0]["links"], json!([3, 2])),
-        "fanout" => assert_eq!(n[1]["outputs"][0]["links"], json!([3, 2, 6])),
+        "shift" | "shiftbody" => assert_eq!(n[1]["outputs"][0]["links"], json!([3, 6])),
+        "fanout" => assert_eq!(n[1]["outputs"][0]["links"], json!([3, 7, 8])),
         _ => unreachable!(),
     }
     let result = a.doc.clone();
@@ -4402,6 +4403,7 @@ fn relink_paths_shared_labels_and_rollback() -> Result<()> {
         (Some(5), 0),
     ))?;
     a.doc["extra"]["linkExtensions"][0]["label"] = json!("保留样式");
+    a.doc["extra"]["linkPresentation"] = json!({"2":{"color":"#123"},"6":{"label":"分支"}});
     let before = a.doc.clone();
     let depth = a.undo.len();
     let (start, bad, end) = (
@@ -4419,18 +4421,116 @@ fn relink_paths_shared_labels_and_rollback() -> Result<()> {
     assert_eq!(a.doc, before);
     gesture(&ctx, &mut a, start, end);
     let moved = a.doc.clone();
-    assert_eq!(moved["extra"], before["extra"]);
-    assert_eq!(moved["nodes"][1]["outputs"][0]["links"], json!([3, 2, 6]));
-    assert_eq!(Routes::read(a.g())?.points[0]["linkIds"], json!([2, 6]));
+    let mut expected = before["extra"].clone();
+    expected["linkExtensions"][0]["id"] = json!(7);
+    expected["linkExtensions"][1]["id"] = json!(8);
+    expected["reroutes"][0]["linkIds"] = json!([7, 8]);
+    expected["linkPresentation"] = json!({"7":{"color":"#123"},"8":{"label":"分支"}});
+    assert_eq!(moved["extra"], expected);
+    assert_eq!(moved["nodes"][1]["outputs"][0]["links"], json!([3, 7, 8]));
+    assert_eq!(Routes::read(a.g())?.points[0]["linkIds"], json!([7, 8]));
     let old = LinkStart::MoveInput((Some(4), 0));
     a.action(Action::Relink(old, (Some(4), 1)))?;
-    assert_eq!(a.g()["nodes"][4]["inputs"][1]["link"], 2);
-    assert_eq!(a.g()["extra"], before["extra"]);
+    assert_eq!(a.g()["nodes"][4]["inputs"][1]["link"], 9);
+    expected["linkExtensions"][0]["id"] = json!(9);
+    expected["reroutes"][0]["linkIds"] = json!([9, 8]);
+    expected["linkPresentation"] = json!({"9":{"color":"#123"},"8":{"label":"分支"}});
+    assert_eq!(a.g()["extra"], expected);
     verify_links(a.g())?;
     a.history(false);
     assert_eq!(a.doc, moved);
     a.history(false);
     assert_eq!(a.doc, before);
+    Ok(())
+}
+
+/// 同一输出上的两根悬空线，只有经过被迁移根点的支路需要改来源。
+#[test]
+fn relink_shared_tip_and_independent_tip() -> Result<()> {
+    use crate::{
+        relink::LinkStart,
+        routes::{Piece, Routes},
+    };
+    let (_, mut a) = setup();
+    a.action(Action::Bend(Piece { edge: 1, end: None }, pos2(319., 112.)))?;
+    a.action(Action::Park(
+        LinkStart::Branch(
+            Piece {
+                edge: 1,
+                end: Some(1),
+            },
+            true,
+        ),
+        pos2(426., 61.),
+    ))?;
+    a.action(Action::Park(
+        LinkStart::Output((Some(0), 0)),
+        pos2(426., 241.),
+    ))?;
+    let before = a.doc.clone();
+    a.action(Action::Relink(
+        LinkStart::MoveOutput((Some(0), 0)),
+        (Some(1), 0),
+    ))?;
+    let routes = Routes::read(a.g())?;
+    assert_eq!(routes.floating.len(), 2);
+    assert_eq!(routes.floating[0].path, [1, 2]);
+    assert_eq!(routes.floating[0].link["origin_id"], 2);
+    assert_eq!(routes.floating[0].link["id"], 6);
+    assert_eq!(routes.floating[1].link, before["floatingLinks"][1]);
+    assert_eq!(a.g()["nodes"][4]["inputs"][0]["link"], 8);
+    verify_links(a.g())?;
+    a.history(false);
+    assert_eq!(a.doc, before);
+    Ok(())
+}
+
+/// 端口分支顺序可以与边表不同。即使最后的计数器过期，也不能在换源
+/// 时重用现有边号，或把名称、颜色和非标准尾部数据分配给另一条分支。
+#[test]
+fn relink_fanout_respects_port_order_and_preserves_metadata() -> Result<()> {
+    use crate::relink::LinkStart;
+    let (_, mut app) = setup();
+    app.action(Action::Connect((Some(0), 0), (Some(5), 0)))?;
+    app.doc["nodes"][0]["outputs"][0]["links"] = json!([6, 2]);
+    app.doc["last_link_id"] = json!(1);
+    app.doc["links"][1]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({"custom":"kept"}));
+    app.doc["extra"]["linkPresentation"] =
+        json!({"2":{"label":"A"},"6":{"hidden":true},"4":{"label":"mask"}});
+    let before = app.doc.clone();
+    let move_all = || Action::Relink(LinkStart::MoveOutput((Some(0), 0)), (Some(1), 0));
+    app.action(move_all())?;
+    assert_eq!(app.g()["nodes"][1]["outputs"][0]["links"], json!([3, 7, 8]));
+    assert_eq!(app.g()["nodes"][5]["inputs"][0]["link"], 7);
+    assert_eq!(app.g()["nodes"][4]["inputs"][0]["link"], 8);
+    // 准备双支时替换了 PreviewImage 已占用的输入，旧 5 号边已经移除。
+    assert_eq!(list(&app.g()["links"]).len(), 5);
+    assert_eq!(app.g()["links"][3], json!([7, 2, 0, 6, 0, "IMAGE"]));
+    assert_eq!(
+        app.g()["links"][4],
+        json!([8,2,0,5,0,"IMAGE",{"custom":"kept"}])
+    );
+    assert_eq!(
+        app.g()["extra"]["linkPresentation"],
+        json!({"7":{"hidden":true},"8":{"label":"A"},"4":{"label":"mask"}})
+    );
+    assert_eq!(app.g()["last_link_id"], 8);
+    verify_links(app.g())?;
+    app.history(false);
+    assert_eq!(app.doc, before);
+    // 对失去所属边的样式记录不猜测归属。冲突或编号溢出都应完整回滚。
+    for counter in [1, u64::MAX - 1] {
+        app.doc["last_link_id"] = json!(counter);
+        app.doc["extra"]["linkPresentation"]["8"] = json!({"label":"orphan"});
+        let original = app.doc.clone();
+        let depth = app.undo.len();
+        assert!(app.action(move_all()).is_err());
+        assert_eq!(app.doc, original);
+        assert_eq!(app.undo.len(), depth);
+    }
     Ok(())
 }
 
@@ -4489,7 +4589,7 @@ fn relink_picker_moves_existing_connections() -> Result<()> {
     assert_eq!(a.doc, original);
     picker_drop(&ctx, &mut a, start, end, "Pair right");
     find_shortcut(&ctx, &mut a, Key::Enter, Modifiers::NONE);
-    assert_eq!(a.doc["nodes"][6]["inputs"][2]["link"], 2);
+    assert_eq!(a.doc["nodes"][6]["inputs"][2]["link"], 6);
     assert!(a.doc["nodes"][4]["inputs"][0]["link"].is_null());
     verify_links(a.g())?;
     a.history(false);
@@ -4502,7 +4602,7 @@ fn relink_picker_moves_existing_connections() -> Result<()> {
     );
     picker_drop(&ctx, &mut a, start, end, "Pair");
     find_shortcut(&ctx, &mut a, Key::Enter, Modifiers::NONE);
-    assert_eq!(a.doc["nodes"][6]["outputs"][1]["links"], json!([2]));
+    assert_eq!(a.doc["nodes"][6]["outputs"][1]["links"], json!([6]));
     verify_links(a.g())?;
     a.history(false);
     assert_eq!(a.doc, original);
@@ -4587,6 +4687,8 @@ fn relink_priority_widget_and_mixed_targets() -> Result<()> {
 /// 按原版终端小圆环发起续接。手柄距圆心 16.65 个世界单位，随画布缩放。
 fn floating_fixture() -> Result<(Context, App)> {
     let (ctx, mut a) = setup();
+    // 这里专测快捷留线扩展，默认设置的 Ctrl 松手另有原版回放。
+    crate::canvas::release::set_park(&ctx, true);
     a.action(Action::Detach(json!(3)))?;
     let before = a.doc.clone();
     let (src, first, second, input, third) = (

@@ -2,7 +2,8 @@
 
 与 Rust 共用 port_drag.json。每行依次是用例、起点、落点、按下偏移 x/y、
 按下时键、移动时键和预期动作。选择操作额外给出节点编号。AfterControl
-表示移动一段距离后才按 Ctrl。可选传入测试程序，在原版重开 Rust 保存的图。
+表示移动一段距离后才按 Ctrl。park 沿用旧用例名，默认在搜索中按 Esc 取消。
+传入测试程序时，在原版重开 29 份默认结果及 2 份启用 Ctrl 松线扩展的结果。
 """
 import argparse
 from importlib.metadata import version
@@ -42,6 +43,21 @@ def topology(doc, parked=None):
         assert not any(s.get("links") for s in copy.get("outputs", []))
         clone = (copy["type"], copy["pos"], copy.get("widgets_values"))
     return sorted(tuple(link[1:6]) for link in doc["links"]), clone
+
+
+def ctrl_search(page, name, opened):
+    """松手后的动画可能还在交接焦点。等画面稳定，检查搜索和画布连接状态。"""
+    page.wait_for_timeout(720 if opened else 500)
+    state = page.evaluate("""() => {
+        const el = document.activeElement
+        return {
+            connecting: app.canvas.linkConnector.isConnecting,
+            search: el.matches('input[role=combobox]') && !!el.placeholder && el.checkVisibility(),
+            canvas: el === app.canvas.canvas,
+            menu: !!document.querySelector('.litecontextmenu')
+        }
+    }""")
+    assert state == dict(connecting=opened, search=opened, canvas=not opened, menu=False), (name, state)
 
 
 def gesture(page, original, case):
@@ -103,13 +119,21 @@ def gesture(page, original, case):
     page.mouse.up()
     for key in reversed(moving):
         page.keyboard.up(key)
-    page.wait_for_timeout(200)
+    if kind == "park":
+        ctrl_search(page, name, True)
+    else:
+        page.wait_for_timeout(200)
     after = capture(page)
     if kind in ("clone", "select", "zoom"):
         selected = page.evaluate("() => Array.from(app.canvas.selectedItems, n => Number(n.id))")
         expected = case[8] if kind == "select" else ([7] if kind == "clone" else [])
         assert sorted(selected) == expected, (name, selected)
     page.keyboard.press("Escape")
+    if kind == "park":
+        ctrl_search(page, name, False)
+        # 只比较普通边不足以发现悬空线、孤立分线点或隐式改写。取消后整图应原样保留。
+        assert after == before == capture(page), name
+        print(name, "Ctrl release search -> Esc canvas, unchanged", flush=True)
     # 除被拖的端口外，所有其他连接也必须完好。负对照要求确实移动了节点或数值。
     remove, add = {
         "transfer": ([2], (2, 0, 5, 0, "IMAGE")),
@@ -142,6 +166,21 @@ def gesture(page, original, case):
     return links, clone
 
 
+def reopen(page, path, expected, *, extension=None, ctrl=False):
+    """先检查 Rust 导出本身，避免原版在重开时自动修复而掩盖异常。"""
+    def check(doc):
+        assert topology(doc, extension) == expected, path.name
+        if extension:
+            assert doc["floatingLinks"][0]["id"] == 6 and doc["extra"]["reroutes"][0]["id"] == 1, path.name
+        elif ctrl:
+            assert not doc.get("extra", {}).get("reroutes"), path.name
+
+    rust = json.loads(path.read_bytes())
+    check(rust)
+    page.evaluate("async d => { await app.loadGraphData(d, true, true) }", rust)
+    check(capture(page))
+
+
 def verify(folder, tests):
     with sync_playwright() as pw:
         browser = pw.chromium.launch(channel="msedge", headless=True,
@@ -160,22 +199,24 @@ def verify(folder, tests):
         original = json.loads((ROOT / "examples/gradient.json").read_bytes())
         graphs = {case[0]: gesture(page, original, case) for case in CASES}
         assert len(graphs) == 29
-        reopened = 0
+        reopened = extras = 0
         if tests:
             test = "app::link_tests::port_drag::export_for_browser"
             subprocess.run([tests, "--ignored", "--exact", test], check=True, cwd=folder,
                            env=dict(os.environ, BETTER_CUI_PORT_DRAG=str(folder)), timeout=90)
             for case in CASES:
                 name = case[0]
-                rust = json.loads((folder / f"{name}-rust.json").read_bytes())
-                parked = case[1] if case[7] == "park" else None
-                assert topology(rust, parked) == graphs[name], name
-                page.evaluate("async d => { await app.loadGraphData(d, true, true) }", rust)
-                assert topology(capture(page), parked) == graphs[name], name
+                reopen(page, folder / f"{name}-rust.json", graphs[name], ctrl=case[7] == "park")
                 reopened += 1
+            # 扩展只改变两例的悬空线，普通边、节点及连线方向仍应保持不变。
+            for name, start in (("ctrl_park", "out"), ("widget_park", "widget")):
+                reopen(page, folder / f"{name}-extra.json", graphs[name], extension=start)
+                extras += 1
         browser.close()
     assert not get("/history")
-    print(f"port_drag browser={len(graphs)} reopened={reopened} submitted=0")
+    queue = get("/queue")
+    assert queue["queue_running"] == queue["queue_pending"] == []
+    print(f"port_drag browser={len(graphs)} reopened={reopened} extensions={extras} submitted=0")
 
 
 if __name__ == "__main__":

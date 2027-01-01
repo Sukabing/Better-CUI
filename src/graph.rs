@@ -121,7 +121,7 @@ const FIELDS: [&str; 6] = [
 pub fn slot(l: &V, i: usize) -> &V {
     if l.is_object() { &l[FIELDS[i]] } else { &l[i] }
 }
-/// 修改连线只覆盖端点和类型，保留扩展字段、分线点路径及稳定编号。
+/// 只更新指定的标准字段，保留数组末尾或对象内的插件数据。
 pub fn set_slot(l: &mut V, i: usize, value: V) {
     if l.is_object() {
         l[FIELDS[i]] = value;
@@ -372,6 +372,13 @@ pub(crate) fn write_json_file(path: &Path, value: &V, compact_limit: Option<u64>
 }
 
 pub(crate) fn next_id(g: &mut V, node: bool) -> Result<V> {
+    Ok(json!(reserve_ids(g, node, 1)?))
+}
+
+/// 批量移线只扫描一次计数器、普通边与悬空边。返回连续区间的首个编号，
+/// 在断开目标旧线前预留，避免旧文档计数器落后时复用刚刚删除的最大编号。
+pub(crate) fn reserve_ids(g: &mut V, node: bool, count: usize) -> Result<u64> {
+    ensure!(count > 0, "不能预留空编号范围");
     let (legacy, modern) = if node {
         ("last_node_id", "lastNodeId")
     } else {
@@ -392,13 +399,13 @@ pub(crate) fn next_id(g: &mut V, node: bool) -> Result<V> {
             max = max.max(l["id"].as_u64().unwrap_or(0));
         }
     }
-    let id = json!(max.checked_add(1).context("ID 耗尽")?);
+    let id = json!(max.checked_add(count as u64).context("ID 耗尽")?);
     if num(&g["version"]) >= 1. || g["state"].is_object() {
         g["state"][modern] = id.clone();
     } else {
         g[legacy] = id.clone();
     }
-    Ok(id)
+    Ok(max + 1)
 }
 pub fn insert(g: &mut V, mut n: V) -> Result<usize> {
     n["id"] = next_id(g, true)?;

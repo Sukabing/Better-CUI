@@ -1,5 +1,5 @@
 //! 连线手势的方向和单次提交。预览、拖线搜索、最终写入共用相同的固定端。
-//! 挪动已有边时保留它的 ID，避免丢失共享分线点和插件记录的连线样式。
+//! 挪动已有边时按原版重新编号，同步迁移共享分线点和插件记录的连线样式。
 use crate::{
     graph::*,
     routes::{self, Piece},
@@ -107,6 +107,12 @@ impl LinkStart {
                         "端口无法兼容全部连线"
                     );
                 }
+                let ids = if out {
+                    output_links(g, old).to_vec()
+                } else {
+                    vec![input_link(g, old).clone()]
+                };
+                let first = reserve_ids(g, false, ids.len())?;
                 if out {
                     move_output(g, old, end, node, ty, &fixed)?;
                 } else {
@@ -118,6 +124,7 @@ impl LinkStart {
                         endpoint_port(g, fixed[0], true)["type"].clone(),
                     )?;
                 }
+                renew_links(g, &ids, first)?;
                 verify_links(g)?;
                 if routes::present(g) {
                     routes::Routes::read(g)?;
@@ -176,6 +183,26 @@ fn move_output(
 ) -> Result<()> {
     let ids = output_links(g, old).to_vec();
     let old_node = endpoint_id(g, old, true).clone();
+    // 尚未接入上游的 Reroute 输出本身仍为通配，边类型采用各自的具体下游类型。
+    let route = ty == "*"
+        && end
+            .0
+            .is_some_and(|i| g["nodes"][i]["type"] == legacy::CLASS);
+    let types: HashMap<_, _> = ids
+        .iter()
+        .zip(targets)
+        .map(|(id, &dst)| {
+            (
+                id,
+                if route {
+                    endpoint_port(g, dst, false)["type"].clone()
+                } else {
+                    ty.clone()
+                },
+            )
+        })
+        .collect();
+    move_shared_tips(g, &types, end, &node)?;
     let mut combined = output_links(g, end).to_vec();
     combined.extend_from_slice(&ids);
     *output_refs(g, old) = json!([]);
@@ -184,15 +211,115 @@ fn move_output(
         if slot(l, 1) == &old_node && port(l, 2)? == old.1 {
             set_slot(l, 1, node.clone());
             set_slot(l, 2, json!(end.1));
-            set_slot(l, 5, ty.clone());
+            let kind = types.get(slot(l, 0)).context("输出缺少连线引用")?.clone();
+            set_slot(l, 5, kind);
         }
     }
-    for (&dst, id) in targets.iter().zip(ids) {
+    for (&dst, id) in targets.iter().zip(&ids) {
+        let ty = &types[id];
         if let (Some(idx), slot) = dst {
-            loop_ports::check(g, idx, slot, &ty)?;
-            match_switch::check(&g["nodes"][idx], slot, &ty)?;
+            loop_ports::check(g, idx, slot, ty)?;
+            match_switch::check(&g["nodes"][idx], slot, ty)?;
         }
-        attach_input(g, dst, id, ty.clone());
+        attach_input(g, dst, id.clone(), ty.clone());
+    }
+    Ok(())
+}
+
+/// 共享路径必定共用根点。移走整组输出时，同根悬空分支也要换源，
+/// 而从同一端口独立拉出的线头不能跟着搬走。保留分线点和悬空边自己的编号。
+fn move_shared_tips(g: &mut V, types: &HashMap<&V, V>, end: Endpoint, node: &V) -> Result<()> {
+    if list(&g["floatingLinks"]).is_empty() {
+        return Ok(());
+    }
+    let routes = routes::Routes::read(g)?;
+    let mut roots = HashMap::new();
+    for (edge, path) in list(&g["links"]).iter().zip(&routes.paths) {
+        if let Some(root) = path.first()
+            && let Some(kind) = types.get(slot(edge, 0))
+            && let Some(prior) = roots.insert(root, kind)
+        {
+            ensure!(prior == kind, "共享分线点的目标类型冲突");
+        }
+    }
+    let tips = g["floatingLinks"].as_array_mut().context("无效悬空边表")?;
+    for (wire, path) in tips.iter_mut().zip(routes.floating) {
+        if let Some(kind) = path.path.first().and_then(|root| roots.get(root)) {
+            ensure!(
+                end.0.is_some() && path.out(),
+                "子图边界不能作为悬空线的固定端"
+            );
+            wire["origin_id"] = node.clone();
+            wire["origin_slot"] = json!(end.1);
+            wire["type"] = (*kind).clone();
+        }
+    }
+    Ok(())
+}
+
+/// 按输出端 links 的次序追加重接的边。不能先断开再创建，否则会丢失
+/// v0.4 的共享分线点、额外字段和 v1 对象上的 parentId。只在副本上调用。
+fn renew_links(g: &mut V, ids: &[V], first: u64) -> Result<()> {
+    let indices: HashMap<_, _> = ids.iter().enumerate().map(|(i, id)| (key(id), i)).collect();
+    let mut renewed = vec![V::Null; ids.len()];
+    let links = g["links"].as_array_mut().context("缺少连线表")?;
+    links.retain_mut(|edge| {
+        let Some(&i) = indices.get(&key(slot(edge, 0))) else {
+            return true;
+        };
+        set_slot(edge, 0, json!(first + i as u64));
+        renewed[i] = edge.take();
+        false
+    });
+    ensure!(renewed.iter().all(|v| !v.is_null()), "移线时丢失边");
+    links.extend(renewed);
+
+    fn array<'a>(v: &'a mut V, name: &str) -> impl Iterator<Item = &'a mut V> {
+        v.get_mut(name)
+            .and_then(V::as_array_mut)
+            .into_iter()
+            .flatten()
+    }
+    let patch = |id: &mut V| {
+        if !id.is_null()
+            && let Some(&i) = indices.get(&key(id))
+        {
+            *id = json!(first + i as u64);
+        }
+    };
+    for node in array(g, "nodes") {
+        for p in array(node, "inputs") {
+            if let Some(id) = p.get_mut("link") {
+                patch(id);
+            }
+        }
+        for p in array(node, "outputs") {
+            array(p, "links").for_each(patch);
+        }
+    }
+    for name in ["inputs", "outputs", "reroutes"] {
+        for p in array(g, name) {
+            array(p, "linkIds").for_each(patch);
+        }
+    }
+    if let Some(extra) = g.get_mut("extra") {
+        for p in array(extra, "reroutes") {
+            array(p, "linkIds").for_each(patch);
+        }
+        for ext in array(extra, "linkExtensions") {
+            if let Some(id) = ext.get_mut("id") {
+                patch(id);
+            }
+        }
+        if let Some(table) = extra.get_mut("linkPresentation").and_then(V::as_object_mut) {
+            for (i, id) in ids.iter().enumerate() {
+                let new = (first + i as u64).to_string();
+                ensure!(!table.contains_key(&new), "新连线编号已有样式记录");
+                if let Some(style) = table.remove(&key(id)) {
+                    table.insert(new, style);
+                }
+            }
+        }
     }
     Ok(())
 }

@@ -579,8 +579,10 @@ fn main() -> Result<()> {
     }
     if args.peek().is_some_and(|a| a == "--relink-probe") {
         args.next();
-        ensure!(args.next().is_none(), "--relink-probe 只能单独使用");
-        return native::run(native::Cpu::new(), app::App::relink_example()?, true);
+        // 连续回放在同一窗口循环执行拖动与撤销，隐藏运行不占用桌面焦点。
+        let hidden = args.next_if(|a| a == "--hidden").is_some();
+        ensure!(args.next().is_none(), "改线回放仅支持 --hidden");
+        return native::stress_probe(native::Cpu::new(), app::App::relink_example()?, hidden);
     }
     // 输入探针只打开内置示例，从不向本地工作流注入键盘事件。
     if args.peek().is_some_and(|a| a == "--text-probe") {

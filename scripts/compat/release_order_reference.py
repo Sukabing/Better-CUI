@@ -2,11 +2,14 @@
 
 只加载仓库示例及其双支副本。每次按下鼠标前、拖动期间、弹窗打开时和
 关闭后均核对边表与插槽，避免只看终态漏掉提前断线、复制或菜单方向错误。
+传入 --test-exe 时，Rust 通过 egui 回放同一操作表，原版重开每份导出图。
 """
 import argparse
 from importlib.metadata import version
 import json
+import os
 from pathlib import Path
+import subprocess
 import tempfile
 
 from playwright.sync_api import sync_playwright
@@ -92,6 +95,8 @@ def result(doc, original, name, change, double):
 
 def gesture(page, start, double, first, last, action, change, end="blank", early=False):
     original = sample(double)
+    # early 会改变移动阶段的修饰键，导出时仍要传给 Rust 鼠标按下那一刻的原始组合。
+    down = "+".join(first)
     name = (start, 2 if double else 1, "+".join(first), "+".join(last), action, end, early)
     page.evaluate("""async doc => {
         await app.loadGraphData(doc, true, true)
@@ -171,6 +176,13 @@ def gesture(page, start, double, first, last, action, change, end="blank", early
     doc = capture(page)
     result(doc, original, name, change, double)
     print(name, change, "links", [link[0] for link in doc["links"]], flush=True)
+    # PreviewImage 在当前后端有图像输出。另查原版自身重开，捕获缺少端口时
+    # 浏览器在序列化或重开阶段悄悄清理边的差异，不能将清理后的结果作为预期。
+    if change == "PreviewImage":
+        load(page, doc)
+        result(capture(page), original, name, change, double)
+    return dict(start=start, double=double, first=down, last="+".join(last), action=action,
+                change=change, end=end, early=early, links=sorted(doc["links"]))
 
 
 def cases():
@@ -202,7 +214,34 @@ def cases():
     yield "move", False, (), SHIFT, "esc", "keep", "near"
 
 
-def verify(base):
+def load(page, doc):
+    page.evaluate("async doc => { await app.loadGraphData(doc, true, true) }", doc)
+
+
+def reopen(page, base, tests, folder, records):
+    """导出目录和操作表只存在本次临时服务内。先查 Rust 原文件，再查前端重开结果。"""
+    folder.mkdir()
+    # 建议次序依赖原版目录的插入顺序，保留原始对象次序。
+    catalog = get("/object_info", base)
+    assert catalog["PreviewImage"]["output"][0] == "IMAGE", catalog["PreviewImage"]["output"]
+    for filename, data in (("object_info", catalog), ("cases", records)):
+        (folder / f"{filename}.json").write_text(json.dumps(data, ensure_ascii=False), encoding="utf8")
+    subprocess.run([tests, "--ignored", "--exact", "app::release_tests::order::release_order_browser_export",
+                    "--nocapture"], check=True, cwd=folder, timeout=300,
+                   env=dict(os.environ, BETTER_CUI_RELEASE_ORDER_DIR=str(folder)))
+    for index, case in enumerate(records):
+        original = sample(case["double"])
+        doc = json.loads((folder / f"{index}.json").read_bytes())
+        result(doc, original, case, case["change"], case["double"])
+        load(page, doc)
+        reopened = capture(page)
+        result(reopened, original, case, case["change"], case["double"])
+        assert sorted(doc["links"]) == sorted(reopened["links"]) == case["links"], case
+        print("reopened", index, case["action"], case["change"], flush=True)
+    return len(records)
+
+
+def verify(base, tests, folder):
     with sync_playwright() as pw:
         browser = pw.chromium.launch(channel="msedge", headless=True,
                                      args=["--disable-gpu", "--disable-background-networking"])
@@ -226,13 +265,13 @@ def verify(base):
         }""")
         sequence = list(cases())
         assert len(sequence) == 34
-        for case in sequence:
-            gesture(page, *case)
+        records = [gesture(page, *case) for case in sequence]
+        reopened = reopen(page, base, tests, folder, records) if tests else 0
         browser.close()
     assert not get("/history", base)
     queue = get("/queue", base)
     assert queue["queue_running"] == queue["queue_pending"] == []
-    print(f"release_order_reference passed={len(sequence)} submitted=0")
+    print(f"release_order_reference passed={len(sequence)} reopened={reopened} submitted=0")
 
 
 if __name__ == "__main__":
@@ -240,7 +279,9 @@ if __name__ == "__main__":
         raise RuntimeError("请勿关闭断言")
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--no-wmi", action="store_true", help="仅在隔离后端禁用 WMI 查询")
+    parser.add_argument("--test-exe", type=Path, help="启用 Rust 事件回放及原版重开检查")
     args = parser.parse_args()
+    tests = args.test_exe.resolve(strict=True) if args.test_exe else None
     with tempfile.TemporaryDirectory(prefix="better-release-order-") as tmp:
         with backend(Path(tmp), args.no_wmi, port=18229) as base:
-            verify(base)
+            verify(base, tests, Path(tmp) / "rust-order")

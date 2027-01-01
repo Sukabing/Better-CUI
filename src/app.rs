@@ -4357,6 +4357,12 @@ impl App {
         if let Some(receipt) = self.jobs.poll_history_write(&ctx) {
             self.status = receipt;
         }
+        if self
+            .relink_probe
+            .is_some_and(relink_probe::Replay::needs_reverse)
+        {
+            crate::canvas::release::set_reverse(&ctx, true);
+        }
         self.batch_grid_fixture(&ctx);
         self.drain_events(&ctx);
         self.alerts.show(&ctx);

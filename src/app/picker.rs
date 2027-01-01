@@ -422,7 +422,7 @@ impl App {
         connection: Option<(LinkStart, usize)>,
         select_new: bool,
     ) -> Result<()> {
-        let (mut g, idx, expanded) = if let Some(bp) = &e.blueprint {
+        let (g, idx, expanded) = if let Some(bp) = &e.blueprint {
             let (doc, idx) = crate::clipboard::place_blueprint(
                 &self.doc,
                 self.sub,
@@ -436,16 +436,7 @@ impl App {
             let idx = insert(&mut g, e.create(&self.catalog, pos))?;
             (g, idx, None)
         };
-        // 从菜单替换已接输入会重新分配边号。先在副本拆线，接线失败时原图不变。
-        let connection = match connection {
-            Some((LinkStart::MoveInput(old), slot)) if !select_new => {
-                let from = LinkStart::MoveInput(old).fixed(&g)?[0];
-                let id = input_link(&g, old).clone();
-                disconnect(&mut g, &id);
-                Some((LinkStart::Output(from), slot))
-            }
-            other => other,
-        };
+        // 通过统一移线入口换号，确保搜索和菜单都迁移已有分线点与样式。
         self.finish_insertion(g, idx, connection, expanded, select_new)?;
         if let Some(bp) = &e.blueprint {
             self.status = format!("已放置蓝图 · {}", e.name);
@@ -564,7 +555,11 @@ impl App {
                         && s.start.can_park(self.g())
                         && ui
                             .button("保留线头")
-                            .on_hover_text("也可按住 Ctrl 释放到空白处")
+                            .on_hover_text(if crate::canvas::release::park_enabled(ctx) {
+                                "也可先拉出线，再按住 Ctrl 在空白处松手"
+                            } else {
+                                "保留可续接的线头。可在画面设置中启用 Ctrl 留线"
+                            })
                             .clicked()
                     {
                         park = Some(s.start);

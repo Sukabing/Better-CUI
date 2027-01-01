@@ -3176,7 +3176,7 @@ impl Canvas {
         }
         let breaking = self.break_press;
         // 拖动画布模式下，按下时已有 Ctrl 会在端口前捕获框选。松键不能把本次操作
-        // 改成接线。Ctrl+Alt 断线、三键反向接线和更早捕获的缩放分别处理。
+        // 改成接线。Ctrl+Alt 断线、可选的三键反向接线和更早捕获的缩放分别处理。
         let ctrl_select = self.group_press_ctrl && !self.press_modifiers.alt;
         if !ui.input(|i| i.pointer.primary_down() && i.focused) {
             self.break_press = None;
@@ -3216,7 +3216,7 @@ impl Canvas {
                 })
             })
             // Alt 在输入、输出及控件圆点按下都复制节点。子图的边界插槽
-            // 没有可复制的节点，重选已接线输入的来源用 Ctrl+Alt+Shift。
+            // 没有可复制的节点。普通输入启用扩展后可用 Ctrl+Alt+Shift 重选来源。
             && press_socket(origin).is_none_or(|pt| pt.idx.is_some())
             && let Some(index) = hit(origin)
         {
@@ -3589,7 +3589,7 @@ impl Canvas {
             let mut keep_groups = false;
             // LiteGraph 在按下时决定是否框选。等到 egui 首次报告移动才读 Ctrl，
             // 会把原本的框选误变为移动节点、改尺寸或调值。子图边界与浮线手柄
-            // 仍有各自的续接入口，先开始连线后再按 Ctrl 可以在空白处保留线头。
+            // 仍有各自的续接入口。启用扩展后可先开始连线再按 Ctrl 在空白处留线。
             let marquee = if res.drag_started_by(primary) {
                 ctrl_select
                     && camera::Navigation::read(ui.ctx()).controls.left == navigation::Left::Panning
@@ -3657,7 +3657,10 @@ impl Canvas {
                     }
                 } else if let Some(src) = source {
                     self.points.clear();
-                    Drag::Wire(src.begin(g, pressed), src.at)
+                    Drag::Wire(
+                        src.begin(g, pressed, release::reverse_enabled(ui.ctx())),
+                        src.at,
+                    )
                 } else if let Some(idx) = hit(at) {
                     // 不能从固定节点发起拖动或调整尺寸，尤其不能移动选区中的其它节点。
                     // 命中插槽仍优先连线。失败的手势必须保留重做记录。
@@ -3965,7 +3968,10 @@ impl Canvas {
                                 && !self.left_disconnect_zone
                             {
                                 Action::ReleaseLink(wire, release::Behavior::None, options.count)
-                            } else if (released.command || released.ctrl) && start.can_park(g) {
+                            } else if (released.command || released.ctrl)
+                                && release::park_enabled(ui.ctx())
+                                && start.can_park(g)
+                            {
                                 Action::Park(start, world)
                             } else {
                                 let behavior = if released.shift {

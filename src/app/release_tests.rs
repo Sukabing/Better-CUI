@@ -6,6 +6,8 @@ use crate::canvas::release::{Behavior, Options};
 use egui::{Context, Event as Input, Modifiers, PointerButton, pos2};
 use std::fs;
 
+mod order;
+
 // 最后一项为弹窗动作或预期终态。None 表示没有触发空白松线，区别于设置里的“不执行”。
 type Case<'a> = (&'a str, &'a str, bool, Option<Behavior>, &'a str);
 
@@ -27,7 +29,7 @@ fn press(ctx: &Context, app: &mut App, key: Key, modifiers: Modifiers) {
     }
 }
 
-fn escape(ctx: &Context, app: &mut App) {
+pub(super) fn escape(ctx: &Context, app: &mut App) {
     press(ctx, app, Key::Escape, Modifiers::NONE);
 }
 
