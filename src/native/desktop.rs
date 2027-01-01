@@ -1,5 +1,6 @@
 //! Windows 诊断版专用。只回读本进程合成预览窗口的客户区，绝不读取桌面 DC、
 //! 其他窗口或保存图像。验证 GDI 提交结果，无法测量显示器扫描输出或 DWM 的显存。
+use super::{App, RawInput, keymap_probe};
 use anyhow::{Result, ensure};
 use std::ptr::null_mut;
 use windows_sys::Win32::{
@@ -13,11 +14,12 @@ use winit::{
     window::Window,
 };
 
-const SAMPLES: usize = 6;
+pub(super) const SAMPLES: usize = 6;
 const RGB: u32 = 0x00ff_ffff;
 
 #[derive(Default)]
 pub(super) struct Probe {
+    keymap: Option<keymap_probe::Replay>,
     checked: usize,
     pixels: usize,
     mesh_frames: usize,
@@ -49,6 +51,41 @@ impl Intervals {
 }
 
 impl Probe {
+    /// 只在可见的内置预览探针中启用，正常窗口和普通显存测量不接受测试键位。
+    pub(super) fn visible() -> Self {
+        let enabled = std::env::var_os("BETTER_CUI_KEYMAP_PROBE").as_deref()
+            == Some(std::ffi::OsStr::new("1"));
+        Self {
+            keymap: enabled.then(keymap_probe::Replay::default),
+            ..Self::default()
+        }
+    }
+
+    pub(super) fn input(&mut self, seconds: f32, app: &mut App, raw: &mut RawInput) -> Result<()> {
+        if let Some(replay) = &mut self.keymap {
+            replay.input(self.checked, seconds, app, raw)?;
+        }
+        Ok(())
+    }
+
+    /// 快捷键回放的每个抽检点必须发生在正确的面板状态且按键已松开之后。
+    /// 仍需同一帧有合成预览网格，不能用上一帧图像代替本次窗口提交。
+    pub(super) fn sample(
+        &mut self,
+        seconds: f32,
+        app: &App,
+        pixels: &[u32],
+    ) -> Result<Option<Vec<u32>>> {
+        let count = app.preview_probe.as_ref().map_or(0, |(_, count)| *count);
+        if let Some(replay) = &self.keymap
+            && !replay.ready(self.checked, app.shortcut_panel_open())?
+        {
+            self.mesh_frames = count;
+            return Ok(None);
+        }
+        Ok(self.before(seconds, count, pixels))
+    }
+
     /// 用网格计数的增量确认这一帧确实包含指定预览。仅抽检时复制提交前的
     /// softbuffer，present 会消费缓冲区，回读时不能再借用其底层指针。
     pub(super) fn before(
@@ -156,6 +193,9 @@ impl Probe {
         );
         self.ordinary.report("ordinary");
         self.readback.report("readback");
+        if let Some(replay) = &self.keymap {
+            replay.verify()?;
+        }
         println!(
             "client_rgb_exact={} pixels={} foreground_samples=0",
             self.checked, self.pixels

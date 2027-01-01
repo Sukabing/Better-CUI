@@ -345,6 +345,8 @@ impl Cpu {
 
 #[cfg(all(windows, feature = "metrics"))]
 mod desktop;
+#[cfg(all(windows, feature = "metrics"))]
+mod keymap_probe;
 mod repaint;
 mod resize;
 
@@ -479,6 +481,10 @@ impl Host {
         let mut b = surf.buffer_mut().map_err(|e| anyhow!("{e}"))?;
         let mut timer = acquire.map(FrameTimer::acquired);
         let mut raw = state.take_egui_input(win);
+        #[cfg(all(windows, feature = "metrics"))]
+        if let (Some(check), Some(start)) = (&mut self.desktop, self.probe) {
+            check.input(start.elapsed().as_secs_f32(), &mut self.app, &mut raw)?;
+        }
         self.app.text_probe_input(&mut raw)?;
         self.app.relink_input(&mut raw)?;
         self.app.embedded_input(&mut raw)?;
@@ -497,10 +503,11 @@ impl Host {
         // 仍完整提交可用像素。窗口被遮挡后恢复也会收到 RedrawRequested，
         // 此时系统要求重绘的区域可能大于本帧界面自身的变化区域。
         #[cfg(all(windows, feature = "metrics"))]
-        let sample = self.desktop.as_mut().and_then(|check| {
-            let count = self.app.preview_probe.as_ref()?.1;
-            check.before(self.probe?.elapsed().as_secs_f32(), count, &b)
-        });
+        let sample = if let (Some(check), Some(start)) = (&mut self.desktop, self.probe) {
+            check.sample(start.elapsed().as_secs_f32(), &self.app, &b)?
+        } else {
+            None
+        };
         let submit = timer.as_ref().map(|_| Instant::now());
         b.present().map_err(|e| anyhow!("{e}"))?;
         if let (Some(timer), Some(start)) = (&mut timer, submit) {
@@ -801,7 +808,7 @@ pub(crate) fn preview_probe(visible: bool) -> Result<()> {
         #[cfg(all(windows, feature = "metrics"))]
         {
             let mut host = Host::new(cpu, app, true, None, false)?;
-            host.desktop = Some(desktop::Probe::default());
+            host.desktop = Some(desktop::Probe::visible());
             return host.run();
         }
         #[cfg(not(all(windows, feature = "metrics")))]
@@ -819,7 +826,10 @@ pub fn stress_probe(cpu: Cpu, app: App, hidden: bool) -> Result<()> {
     run_window(cpu, app, true, None, hidden)
 }
 
-pub fn run(cpu: Cpu, app: App, probe: bool) -> Result<()> {
+pub fn run(cpu: Cpu, mut app: App, probe: bool) -> Result<()> {
+    if !probe {
+        app.load_user_shortcuts();
+    }
     run_window(cpu, app, probe, None, false)
 }
 

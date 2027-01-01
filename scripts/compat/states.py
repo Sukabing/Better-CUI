@@ -82,7 +82,18 @@ def keyboard(page):
         c.setDirty(true,true)
     }""", doc)
     page.wait_for_timeout(600)
-    page.mouse.click(275,225)
+    # 初次打开会显示欢迎对话框，且新布局的画布可能从工具栏下方开始。
+    # 使用当前画布的 CSS 坐标点击节点标题，保留真实点击和选中断言。
+    if page.get_by_role("dialog").count():
+        page.keyboard.press("Escape")
+        page.wait_for_function("() => !document.querySelector('[role=dialog]')")
+    x, y = page.evaluate("""() => {
+        const c = app.canvas, node = app.graph.getNodeById(1)
+        const rect = c.canvas.getBoundingClientRect()
+        return [rect.left + (node.pos[0]+75+c.ds.offset[0])*c.ds.scale,
+                rect.top + (node.pos[1]-15+c.ds.offset[1])*c.ds.scale]
+    }""")
+    page.mouse.click(x, y)
     page.wait_for_function("() => [...app.canvas.selectedItems].some(n=>Number(n.id)===1)")
     for combo, pinned, collapsed, mode in [
         ("p",True,False,0), ("Alt+c",True,False,0), ("p",False,False,0),

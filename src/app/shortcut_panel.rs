@@ -1,85 +1,93 @@
-//! 只读的画布快捷键速查。面板属于窗口，切换文档或暂时关闭都保留所选页。
-//! Ctrl+Shift+K 仍在统一入口按实际按下事件分发，面板不截获画布键盘命令。
+//! 窗口级快捷键速查和设置。切换文档保留键位，载入画布不能触发设置导入。
 use super::*;
+mod bindings;
+#[cfg(test)]
+mod checks;
+mod editor;
+mod storage;
+pub(super) use bindings::ActionId;
+use bindings::{Bindings, Chord, ENTRIES};
+use editor::Manager;
 
 #[derive(Default)]
 pub(super) struct Shortcuts {
     pub(super) open: bool,
     view: bool,
+    map: Bindings,
+    storage: Option<storage::Storage>,
+    manager: Option<Manager>,
+    load_error: Option<String>,
 }
 
-type Section = (&'static str, &'static [(&'static str, &'static str)]);
-
-// 按原版桌面端的分组排列，只列出本程序实际响应的组合。此处没有可编辑的键位映射。
-const COMMON: &[Section] = &[
-    (
-        "工作流",
-        &[
-            ("打开工作流", "Ctrl+O"),
-            ("保存工作流", "Ctrl+S"),
-            ("中断本窗口任务", "Ctrl+Alt+Enter"),
-            ("将选区转换为子图", "Ctrl+Shift+E"),
-        ],
-    ),
-    (
-        "节点",
-        &[
-            ("刷新节点定义", "R"),
-            ("将选中节点分组", "Ctrl+G"),
-            ("禁用或恢复", "Ctrl+M"),
-            ("旁路或恢复", "Ctrl+B"),
-            ("固定或解除固定", "P"),
-            ("折叠或展开", "Alt+C"),
-        ],
-    ),
-    (
-        "队列",
-        &[
-            ("运行工作流", "Ctrl+Enter"),
-            ("优先排队", "Ctrl+Shift+Enter"),
-        ],
-    ),
-];
-const VIEW: &[Section] = &[
-    (
-        "视图",
-        &[
-            ("放大", "Alt+="),
-            ("缩小", "Alt+-"),
-            ("适应选区或整图", "."),
-            ("手形工具", "H"),
-            ("选择工具", "V"),
-            ("适应整图", "F"),
-        ],
-    ),
-    (
-        "面板控制",
-        &[
-            ("显示或隐藏快捷键", "Ctrl+Shift+K"),
-            ("资产", "A"),
-            ("节点库", "N"),
-            ("模型库", "M"),
-            ("工作流库", "W"),
-            ("小地图", "Alt+Shift+M"),
-        ],
-    ),
-];
-
-fn section(ui: &mut Ui, (title, keys): Section) {
-    ui.strong(title);
-    ui.separator();
-    for &(label, key) in keys {
-        // 窄列允许键位换到下一行，不截断组合键或缩短操作名称。
-        ui.horizontal_wrapped(|ui| {
-            ui.label(label);
-            ui.add_space((ui.available_width() - 146.).max(0.));
-            ui.code(key);
-        });
+impl App {
+    /// 仅实际用户窗口读取配置。导出、批处理、诊断和单元测试均从确定的默认表开始。
+    pub(crate) fn load_user_shortcuts(&mut self) {
+        let result = storage::path()
+            .context("无法确定用户配置目录")
+            .and_then(|path| self.shortcut_panel.load(&path));
+        if let Err(e) = result {
+            let message = format!("快捷键配置未载入，使用默认键位 · {e:#}");
+            self.status = message.clone();
+            self.shortcut_panel.load_error = Some(message);
+        }
     }
-    ui.add_space(12.);
+
+    #[cfg(all(windows, feature = "metrics"))]
+    pub(crate) fn probe_keybindings(&mut self, path: &std::path::Path) -> Result<()> {
+        self.shortcut_panel.load(path)
+    }
+    #[cfg(all(windows, feature = "metrics"))]
+    pub(crate) fn shortcut_panel_open(&self) -> bool {
+        self.shortcut_panel.open
+    }
 }
 
 impl Shortcuts {
+    fn load(&mut self, path: &std::path::Path) -> Result<()> {
+        let (storage, bytes) = storage::Storage::open(path)?;
+        let map = bytes
+            .as_deref()
+            .map(Bindings::decode)
+            .transpose()?
+            .unwrap_or_default();
+        self.map = map;
+        self.storage = Some(storage);
+        self.load_error = None;
+        Ok(())
+    }
+
+    pub(super) fn manager_closed(&self) -> bool {
+        self.manager.is_none()
+    }
+    pub(super) fn lookup(&self, key: Key, mods: egui::Modifiers) -> Option<ActionId> {
+        self.map.owner(Chord::event(key, mods))
+    }
+
+    pub(super) fn label(&self, id: ActionId, base: &str) -> String {
+        self.map
+            .keys(id)
+            .next()
+            .map_or_else(|| base.to_owned(), |c| format!("{base}   {}", c.label()))
+    }
+
+    fn section(&self, ui: &mut Ui, title: &str) {
+        ui.strong(title);
+        ui.separator();
+        for entry in ENTRIES.iter().filter(|e| e.group == title) {
+            ui.horizontal_wrapped(|ui| {
+                ui.label(entry.label);
+                ui.add_space((ui.available_width() - 146.).max(0.));
+                let mut keys = self.map.keys(entry.action).peekable();
+                if keys.peek().is_none() {
+                    ui.weak("未绑定");
+                }
+                for chord in keys {
+                    ui.code(chord.label());
+                }
+            });
+        }
+        ui.add_space(12.);
+    }
     pub(super) fn toggle(&mut self) {
         self.open = !self.open;
     }
@@ -88,7 +96,6 @@ impl Shortcuts {
         if !self.open {
             return;
         }
-        // 原版首次占工作区的一半。限制拖动上限，避免缩小窗口时挤掉整个画布。
         let height = ui.available_height();
         Panel::bottom("keyboard-shortcuts")
             .default_size(height * 0.5)
@@ -100,28 +107,38 @@ impl Shortcuts {
                     ui.selectable_value(&mut self.view, false, "常用");
                     ui.selectable_value(&mut self.view, true, "视图控制");
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        if ui.button("关闭").on_hover_text("Ctrl+Shift+K").clicked() {
+                        if ui
+                            .button("关闭")
+                            .on_hover_text(self.label(ActionId::Panel, "显示或隐藏快捷键"))
+                            .clicked()
+                        {
                             self.open = false;
                             ui.ctx().request_repaint();
+                        }
+                        if ui.button("管理快捷键").on_hover_text("Ctrl+,").clicked() {
+                            self.begin_manage(ui.ctx());
                         }
                     });
                 });
                 ui.separator();
-                let sections = if self.view { VIEW } else { COMMON };
+                let groups: &[&str] = if self.view {
+                    &["视图", "面板控制"]
+                } else {
+                    &["工作流", "节点", "队列"]
+                };
                 egui::ScrollArea::vertical()
                     .id_salt(("shortcut-list", self.view))
                     .auto_shrink([false, false])
                     .show(ui, |ui| {
-                        // 保留第三列空位，让两页的章节标题在同一位置。
                         if ui.ctx().content_rect().width() >= 768. {
                             ui.columns(3, |cols| {
-                                for (col, &item) in cols.iter_mut().zip(sections) {
-                                    section(col, item);
+                                for (col, group) in cols.iter_mut().zip(groups) {
+                                    self.section(col, group)
                                 }
                             });
                         } else {
-                            for &item in sections {
-                                section(ui, item);
+                            for group in groups {
+                                self.section(ui, group);
                             }
                         }
                     });

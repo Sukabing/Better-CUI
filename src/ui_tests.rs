@@ -1536,7 +1536,22 @@ fn find_shortcut(ctx: &Context, app: &mut App, key: Key, mods: Modifiers) {
         ..Default::default()
     };
     ctx.run_ui(raw, |ui| app.ui(ui)).textures_delta.clear();
-    tick(ctx, app, vec![Input::ModifiersChanged(Modifiers::NONE)]);
+    // 一次调用代表一次完整击键。仅松开修饰键会让 egui 把下一次
+    // 同键按下识别为长按重复，无法测试连续两次切换状态。
+    tick(
+        ctx,
+        app,
+        vec![
+            Input::Key {
+                key,
+                physical_key: None,
+                pressed: false,
+                repeat: false,
+                modifiers: mods,
+            },
+            Input::ModifiersChanged(Modifiers::NONE),
+        ],
+    );
 }
 
 #[test]

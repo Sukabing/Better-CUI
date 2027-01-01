@@ -78,6 +78,7 @@ mod reuse_probe;
 mod sections;
 pub(crate) mod segments;
 mod shortcut_panel;
+use shortcut_panel::ActionId;
 mod show_cache;
 mod states;
 mod story;
@@ -2434,6 +2435,7 @@ impl App {
     /// 文本框仍由 egui 处理普通粘贴，不能把节点元数据作为提示词插入。
     pub(crate) fn canvas_clipboard(&self, ctx: &egui::Context) -> bool {
         !ctx.egui_wants_keyboard_input()
+            && self.shortcut_panel.manager_closed()
             && self.inline.is_none()
             && self.upgrade_rules.is_none()
             && self.board_dialog.is_none()
@@ -2592,31 +2594,30 @@ impl App {
         {
             return;
         }
-        if mods.command && key(Key::S) {
-            self.save(mods.shift);
-        }
-        if mods.command && key(Key::O) {
-            self.choose();
+        // 修改键位后不能继续执行旧快捷键。命令按按下事件中的修饰键匹配，
+        // 不按本帧末尾的键盘状态推断，避免松开 Ctrl 后误触其它工具。
+        let canvas = self.canvas_clipboard(ctx) && !egui::Popup::is_any_open(ctx);
+        if canvas
+            && ctx.input(|i| {
+                i.events.iter().any(|event| {
+                    matches!(event, egui::Event::Key {
+                    key: Key::Comma, pressed: true, repeat: false, modifiers, ..
+                } if modifiers.command && !modifiers.alt && !modifiers.shift)
+                })
+            })
+        {
+            self.shortcut_panel.begin_manage(ctx);
             return;
         }
-        // 筛选期间 Enter 由候选列表处理，防止组合键误提交工作流。
+        if mods.command && mods.shift && !mods.alt && pressed_once(Key::S) {
+            self.save(true);
+            return;
+        }
         if self.widget.is_some() && self.choice_list.opened {
             return;
         }
-        // 只响应实际按键沿。长按中断键不能在下一项启动时继续取消。
-        if let Some(mods) = ctx.input(|i| {
-            i.events.iter().find_map(|e| match e {
-                egui::Event::Key {
-                    key: Key::Enter,
-                    pressed: true,
-                    repeat: false,
-                    modifiers,
-                    ..
-                } if modifiers.command => Some(*modifiers),
-                _ => None,
-            })
-        }) {
-            self.run_shortcut(mods);
+        if self.dispatch_binding(ctx, canvas) {
+            return;
         }
         if ctx.egui_wants_keyboard_input() || self.widget.is_some() {
             return;
@@ -2628,75 +2629,6 @@ impl App {
                 self.find_node();
             }
             return;
-        }
-        // 句号和加减号也常用于输入参数。只在画布接收键盘时响应，
-        // 不能抢占文本编辑、文件名、输入法或弹出菜单的按键。
-        if self.canvas_clipboard(ctx) && !egui::Popup::is_any_open(ctx) {
-            // 只看非重复的按键沿及其当时的修饰键。松开 Ctrl 后才处理
-            // 同批事件时，Ctrl+V 也不能误切回选择工具。
-            let tool = ctx.input(|i| {
-                i.events.iter().find_map(|event| {
-                    let egui::Event::Key {
-                        key,
-                        pressed: true,
-                        repeat: false,
-                        modifiers: m,
-                        ..
-                    } = event
-                    else {
-                        return None;
-                    };
-                    match key {
-                        Key::H | Key::V if m.is_none() && !i.pointer.any_down() => Some((*key, *m)),
-                        Key::N | Key::M | Key::W | Key::R | Key::A if m.is_none() => {
-                            Some((*key, *m))
-                        }
-                        Key::M if *m == (egui::Modifiers::ALT | egui::Modifiers::SHIFT) => {
-                            Some((*key, *m))
-                        }
-                        Key::E | Key::K if m.command && m.shift && !m.alt => Some((*key, *m)),
-                        _ => None,
-                    }
-                })
-            });
-            if let Some((key, m)) = tool {
-                match key {
-                    Key::R => {
-                        // 原版 R 只刷新定义。复用工具栏的忙碌与离线保护，不取快照
-                        // 记住的旧地址，也不让无服务的画布发送请求或弹出连接窗口。
-                        if !self.base.is_empty() {
-                            self.start(false);
-                        }
-                    }
-                    Key::A => self.toggle_assets(),
-                    Key::N => self.toggle_nodes(),
-                    Key::W => self.toggle_library(),
-                    Key::M if m.is_none() => self.toggle_models(),
-                    Key::M => self.minimap.visible = !self.minimap.visible,
-                    Key::K => self.shortcut_panel.toggle(),
-                    Key::E => {
-                        if let Err(e) = self.action(Action::Pack) {
-                            self.status = e.to_string();
-                        }
-                    }
-                    _ => self.canvas.set_hand_mode(ctx, key == Key::H),
-                }
-                return;
-            }
-            if mods.is_none() && key(Key::Period) {
-                self.canvas.frame_selection();
-                return;
-            }
-            if mods.alt && !mods.command && !mods.ctrl {
-                if key(Key::Plus) || key(Key::Equals) {
-                    self.canvas.step_zoom(true);
-                    return;
-                }
-                if !mods.shift && key(Key::Minus) {
-                    self.canvas.step_zoom(false);
-                    return;
-                }
-            }
         }
         let duplicate = mods.command && key(Key::D);
         let (copy, cut, pasted) = ctx.input(|state| {
@@ -2797,9 +2729,6 @@ impl App {
                 .unwrap_or_default();
             self.canvas.selected = (0..list(&self.g()["nodes"]).len()).collect();
         }
-        if key(Key::F) {
-            self.canvas.fit = true;
-        }
         if (pressed_once(Key::Delete) || pressed_once(Key::Backspace))
             && let Err(e) = self.action(if self.canvas.wires.is_some() {
                 Action::DeleteWires
@@ -2809,36 +2738,93 @@ impl App {
         {
             self.status = e.to_string();
         }
+        // Ctrl+Shift+G 和 Ctrl+Alt+G 是额外的打包、展开命令，独立于 Ctrl+G 分组。
         if mods.command
+            && (mods.shift || mods.alt)
             && key(Key::G)
             && let Err(e) = self.action(if mods.shift {
                 Action::Pack
-            } else if mods.alt {
-                Action::Unpack
             } else {
-                Action::GroupNew(crate::layout::grid::Grid::read(ctx))
+                Action::Unpack
             })
         {
             self.status = e.to_string();
         }
-        // 只匹配原版的精确组合。输入框聚焦时上方已返回，不抢走拼音和复制。
+    }
+
+    /// 单键和 Shift 组合留给编辑器。工作流保存与队列允许 Ctrl 组合，
+    /// 画布内多行输入另在 inline_commands 中等文本落地后再提交。
+    fn dispatch_binding(&mut self, ctx: &egui::Context, canvas: bool) -> bool {
         use crate::canvas::StateChange;
-        let change = if mods.is_none() && key(Key::P) {
-            Some(StateChange::Pin)
-        } else if mods == egui::Modifiers::ALT && key(Key::C) {
-            Some(StateChange::Collapse)
-        } else if mods.command && !mods.shift && !mods.alt && key(Key::M) {
-            Some(StateChange::Mute)
-        } else if mods.command && !mods.shift && !mods.alt && key(Key::B) {
-            Some(StateChange::Bypass)
-        } else {
-            None
+        let action = ctx.input(|i| {
+            i.events.iter().find_map(|event| {
+                let egui::Event::Key {
+                    key,
+                    modifiers,
+                    pressed: true,
+                    repeat: false,
+                    ..
+                } = event
+                else {
+                    return None;
+                };
+                let id = self.shortcut_panel.lookup(*key, *modifiers)?;
+                let global = matches!(
+                    id,
+                    ActionId::Open
+                        | ActionId::Save
+                        | ActionId::Run
+                        | ActionId::Front
+                        | ActionId::Interrupt
+                );
+                if !(canvas || global && modifiers.command) {
+                    return None;
+                }
+                if matches!(id, ActionId::Hand | ActionId::Select) && i.pointer.any_down() {
+                    return None;
+                }
+                Some(id)
+            })
+        });
+        let Some(action) = action else {
+            return false;
         };
-        if let Some(change) = change
-            && let Err(e) = self.change_state(change)
-        {
-            self.status = e.to_string();
-        }
+        use ActionId::*;
+        match action {
+            Open => self.choose(),
+            Save => self.save(false),
+            Run | Front | Interrupt => self.run_shortcut(action.run_mods().unwrap()),
+            Refresh => {
+                if !self.base.is_empty() {
+                    self.start(false);
+                }
+            }
+            Assets => self.toggle_assets(),
+            Nodes => self.toggle_nodes(),
+            Workflows => self.toggle_library(),
+            Models => self.toggle_models(),
+            Minimap => self.minimap.visible = !self.minimap.visible,
+            Panel => self.shortcut_panel.toggle(),
+            Hand | Select => self.canvas.set_hand_mode(ctx, action == Hand),
+            Fit => self.canvas.frame_selection(),
+            FitAll => self.canvas.fit = true,
+            ZoomIn | ZoomOut => self.canvas.step_zoom(action == ZoomIn),
+            _ => {
+                let edit = match action {
+                    Pack => self.action(Action::Pack),
+                    Group => self.action(Action::GroupNew(crate::layout::grid::Grid::read(ctx))),
+                    Pin => self.change_state(StateChange::Pin),
+                    Collapse => self.change_state(StateChange::Collapse),
+                    Mute => self.change_state(StateChange::Mute),
+                    Bypass => self.change_state(StateChange::Bypass),
+                    _ => unreachable!(),
+                };
+                if let Err(e) = edit {
+                    self.status = e.to_string();
+                }
+            }
+        };
+        true
     }
     pub fn open_models(&mut self, ctx: &egui::Context, snapshot: bool, probe: bool) -> Result<()> {
         self.require_server()?;
@@ -3120,7 +3106,7 @@ impl App {
                     self.close_current();
                     ui.close();
                 }
-                if ui.button("打开…   Ctrl+O").clicked() {
+                if ui.button(self.shortcut_panel.label(ActionId::Open,"打开…")).clicked() {
                     self.choose();
                     ui.close();
                 }
@@ -3188,7 +3174,7 @@ impl App {
                         ui.close();
                     }
                 });
-                if ui.button("保存     Ctrl+S").clicked() {
+                if ui.button(self.shortcut_panel.label(ActionId::Save,"保存")).clicked() {
                     self.save(false);
                     ui.close();
                 }
@@ -3269,7 +3255,7 @@ impl App {
                     self.branch_menu(ui);
                 }
                 let front=ui.input(|i|i.modifiers.shift);
-                let label=if front {"优先运行"}else{"运行   Ctrl+Enter"};
+                let label=if front {"优先运行".to_owned()}else{self.shortcut_panel.label(ActionId::Run,"运行")};
                 if ui
                     .add_enabled(
                         online && !self.busy,
@@ -3277,7 +3263,7 @@ impl App {
                             .fill(C::from_rgb(44, 100, 208)),
                     )
                     .on_disabled_hover_text(if online {"请等待当前操作"} else {"当前使用离线目录，请先连接后端"})
-                    .on_hover_text("Shift+单击或 Ctrl+Shift+Enter 优先排队 · 不打断正在运行的任务")
+                    .on_hover_text(self.shortcut_panel.label(ActionId::Front,"Shift+单击优先排队 · 不打断正在运行的任务"))
                     .clicked()
                 {
                     self.enqueue(front);
@@ -3764,7 +3750,7 @@ impl App {
         } else if crate::board::mismatch(&n, meta) {
             ui.colored_label(C::LIGHT_YELLOW, crate::board::MISMATCH);
             if self.sub.is_none() {
-                ui.weak("按 Ctrl+Enter 可临时从搜索页抽取，只用于本批次。也可在下方保存候选列表。");
+                ui.weak("运行时可临时从搜索页抽取，只用于本批次。也可在下方保存候选列表。");
                 if ui.button("搜索抽取候选…").clicked() {
                     match crate::board::conversion::plan(&self.doc, idx, meta) {
                         Ok(_) => self.open_board(idx, crate::board::conversion::SELECTION),
@@ -4462,9 +4448,14 @@ impl App {
         // 同一批输入中可能既有提交快捷键又有切页。延后执行的文本命令
         // 必须留在原文档，不能误运行刚切到的工作流。
         let command_owner = self.tabs.id();
-        let (save_text, run_text) = self.inline_commands(&ctx);
-        self.cancel_placement(&ctx);
-        self.shortcuts(&ctx);
+        let (save_text, run_text) = if self.shortcut_panel.manage(&ctx) {
+            (None, None)
+        } else {
+            let commands = self.inline_commands(&ctx);
+            self.cancel_placement(&ctx);
+            self.shortcuts(&ctx);
+            commands
+        };
         Panel::top("bar")
             .exact_size(48.)
             .show(ui, |ui| self.toolbar(ui));
@@ -4495,14 +4486,23 @@ impl App {
                     },
                     |ui| {
                         if ui
-                            .selectable_label(hand, "手形工具   H")
+                            .selectable_label(
+                                hand,
+                                self.shortcut_panel.label(ActionId::Hand, "手形工具"),
+                            )
                             .on_hover_text("拖动平移 · Ctrl 可选中 · 删除等键盘操作仍生效")
                             .clicked()
                         {
                             self.canvas.set_hand_mode(&ctx, true);
                             ui.close();
                         }
-                        if ui.selectable_label(!hand, "选择工具   V").clicked() {
+                        if ui
+                            .selectable_label(
+                                !hand,
+                                self.shortcut_panel.label(ActionId::Select, "选择工具"),
+                            )
+                            .clicked()
+                        {
                             self.canvas.set_hand_mode(&ctx, false);
                             ui.close();
                         }
@@ -4511,21 +4511,33 @@ impl App {
                         crate::gallery::Gallery::size_menu(ui);
                         ui.separator();
                         if ui
-                            .selectable_label(self.shortcut_panel.open, "快捷键   Ctrl+Shift+K")
+                            .selectable_label(
+                                self.shortcut_panel.open,
+                                self.shortcut_panel.label(ActionId::Panel, "快捷键"),
+                            )
                             .clicked()
                         {
                             self.shortcut_panel.toggle();
                             ui.close();
                         }
-                        if ui.button("适应选区或整图   .").clicked() {
+                        if ui
+                            .button(self.shortcut_panel.label(ActionId::Fit, "适应选区或整图"))
+                            .clicked()
+                        {
                             self.canvas.frame_selection();
                             ui.close();
                         }
-                        if ui.button("放大   Alt + =").clicked() {
+                        if ui
+                            .button(self.shortcut_panel.label(ActionId::ZoomIn, "放大"))
+                            .clicked()
+                        {
                             self.canvas.step_zoom(true);
                             ui.close();
                         }
-                        if ui.button("缩小   Alt + -").clicked() {
+                        if ui
+                            .button(self.shortcut_panel.label(ActionId::ZoomOut, "缩小"))
+                            .clicked()
+                        {
                             self.canvas.step_zoom(false);
                             ui.close();
                         }
@@ -4533,12 +4545,13 @@ impl App {
                 )
                 .response
                 .on_hover_text(if hand {
-                    "V 返回选择工具 · 删除等键盘操作仍生效"
+                    self.shortcut_panel
+                        .label(ActionId::Select, "返回选择工具 · 删除等键盘操作仍生效")
                 } else {
-                    "H 切换手形工具 · 英文句号适应选区，F 适应整图"
+                    self.shortcut_panel.label(ActionId::Hand, "切换手形工具")
                 });
                 ui.toggle_value(&mut self.minimap.visible, "小地图")
-                    .on_hover_text("切换小地图   Alt+Shift+M");
+                    .on_hover_text(self.shortcut_panel.label(ActionId::Minimap, "切换小地图"));
                 if self.catalog.is_object() {
                     let report = self.report();
                     let count = report.missing.len();

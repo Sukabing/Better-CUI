@@ -208,14 +208,24 @@ impl App {
                 } = e
                     && modifiers.command
                 {
-                    match key {
-                        Key::S => save = Some(modifiers.shift),
-                        Key::Enter => {
-                            if !repeat {
-                                run = Some(*modifiers);
-                            }
+                    if *key == Key::S && modifiers.shift && !modifiers.alt {
+                        if !repeat {
+                            save = Some(true);
                         }
-                        _ => return true,
+                    } else if let Some(action) = self.shortcut_panel.lookup(*key, *modifiers) {
+                        if action == super::ActionId::Save {
+                            if !repeat {
+                                save = Some(false);
+                            }
+                        } else if let Some(intent) = action.run_mods() {
+                            if !repeat {
+                                run = Some(intent);
+                            }
+                        } else {
+                            return true;
+                        }
+                    } else {
+                        return true;
                     }
                     return false;
                 }
