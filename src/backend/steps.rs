@@ -45,13 +45,33 @@ struct Series {
 }
 
 #[derive(Default)]
-pub(super) struct Clock(Option<Series>);
+pub(super) struct Clock {
+    series: Option<Series>,
+    last: Option<(String, f64, f64)>,
+}
+
+/// 还原浏览器 Object.entries 的顺序。数组索引键先按数值排序，复合 ID 再按
+/// 原始插入顺序。只遍历运行中的节点，避免给已完成的节点重放 100%。
+fn running(data: &V) -> Option<(&str, &V)> {
+    let (id, state) = data["nodes"]
+        .as_object()?
+        .iter()
+        .filter(|(_, v)| v["state"] == "running")
+        .min_by_key(|(k, _)| {
+            if k.len() > 1 && k.starts_with('0') || k.starts_with('+') {
+                u32::MAX
+            } else {
+                k.parse::<u32>().unwrap_or(u32::MAX)
+            }
+        })?;
+    Some((id, state))
+}
 
 impl Clock {
     /// 只有正整数总量和合法计数可以用于估时。部分插件上报浮点百分比，
     /// 继续走原有比例条。节点切换、重启、回退或总量变化均开启新的一段。
     fn advance(&mut self, node: &str, value: u32, total: u32, now: Instant) -> Counts {
-        if let Some(s) = self.0.as_mut()
+        if let Some(s) = self.series.as_mut()
             && s.node == node
             && s.latest.total == total
             && value >= s.latest.value
@@ -73,7 +93,7 @@ impl Clock {
                 total,
                 remaining: None,
             };
-            self.0 = Some(Series {
+            self.series = Some(Series {
                 node: node.to_owned(),
                 first: value,
                 since: now,
@@ -83,7 +103,48 @@ impl Clock {
         }
     }
 
-    pub(super) fn event(&mut self, data: &V, current: &str, now: Instant) -> Event {
+    /// 后端可能对同一步同时发送 progress_state 与 progress，中间还会夹预览帧。
+    /// 用原始执行 ID 合并相同读数，展开节点在画布上定位到可见的父节点。
+    pub(super) fn message(
+        &mut self,
+        state: bool,
+        data: &V,
+        current: &str,
+        now: Instant,
+    ) -> Option<Event> {
+        let (id, visible, data) = if state {
+            let (key_id, node) = running(data)?;
+            let id = text(&node["node_id"]);
+            let id = if id.is_empty() { key_id } else { id };
+            let display = text(&node["display_node_id"]);
+            (
+                id.to_owned(),
+                if display.is_empty() { id } else { display },
+                node,
+            )
+        } else {
+            let id = if data["node"].is_null() {
+                current.to_owned()
+            } else {
+                key(&data["node"])
+            };
+            (id, current, data)
+        };
+        if let (Some(value), Some(max)) = (data["value"].as_f64(), data["max"].as_f64()) {
+            let reading = (id, value, max);
+            if self.last.as_ref() == Some(&reading) {
+                return None;
+            }
+            self.last = Some(reading);
+        } else if state {
+            return None;
+        } else {
+            self.last = None;
+        }
+        Some(self.event(data, visible, now))
+    }
+
+    fn event(&mut self, data: &V, current: &str, now: Instant) -> Event {
         let node = if data["node"].is_null() {
             current.to_owned()
         } else {
@@ -97,7 +158,7 @@ impl Clock {
                 Some(self.advance(&node, value, total, now))
             }
             _ => {
-                self.0 = None;
+                self.series = None;
                 None
             }
         };
@@ -108,6 +169,35 @@ impl Clock {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn state_and_legacy_share_a_step_even_for_dynamic_nodes() {
+        let mut clock = Clock::default();
+        let now = Instant::now();
+        let data = json!({"nodes":{
+            "1":{"state":"finished","value":1,"max":1},
+            "10":{"state":"running","value":0.0,"max":1.0},
+            "2":{"state":"running","node_id":"2","display_node_id":"7:3","value":1,"max":4}
+        }});
+        let Some(Event::Progress(id, f, Some(counts))) = clock.message(true, &data, "", now) else {
+            panic!("缺少状态进度")
+        };
+        assert_eq!((id.as_str(), f, counts.value), ("7:3", 0.25, 1));
+        assert!(
+            clock
+                .message(false, &json!({"node":"2","value":1,"max":4}), "", now)
+                .is_none()
+        );
+        let other = json!({"nodes":{"9:7":{"state":"running","value":0.0,"max":1.0},"1:2":{"state":"running","value":1,"max":1}}});
+        assert!(
+            matches!(clock.message(true,&other,"",now),Some(Event::Progress(id,0.,None)) if id=="9:7")
+        );
+        assert!(
+            clock
+                .message(true, &json!({"nodes":{"1":{"state":"finished"}}}), "", now)
+                .is_none()
+        );
+    }
+
     #[test]
     fn node_eta_skips_startup_handles_duplicate_jump_and_restart() {
         let mut c = Clock::default();

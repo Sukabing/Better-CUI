@@ -202,6 +202,7 @@ pub struct App {
 
     active: String,
     progress: f32,
+    overall: Option<crate::backend::overall::Snapshot>,
 }
 impl App {
     pub fn new(doc: V, path: Option<PathBuf>, base: String) -> Self {
@@ -304,6 +305,7 @@ impl App {
             pixel_frames: None,
             active: String::new(),
             progress: 0.,
+            overall: None,
         }
     }
     /// 当前实际显示的画布。巡检也通过此处取图，避免把请求的子图当作已显示的子图。
@@ -1213,6 +1215,11 @@ impl App {
             Event::Queued(id) => {
                 self.status = format!("已排队 · {id}");
             }
+            Event::Overall(Some(count)) => self.overall = Some(count),
+            Event::Overall(None) => {
+                self.clear_progress();
+                self.status = "执行结束 · 正在取得结果".into();
+            }
             Event::Progress(id, f, counts) => {
                 self.active = id;
                 self.progress = f;
@@ -1253,8 +1260,10 @@ impl App {
             }
             Event::Error(s) | Event::Finished(s) => {
                 self.busy = false;
-                self.active.clear();
-
+                // 上传和连接失败也走这里。已有任务的进度由它自己的回执清理。
+                if !self.runs.contains_key(&self.visible) {
+                    self.clear_progress();
+                }
                 self.status = s;
             }
             Event::Notice(s) => self.status = s,
@@ -1557,8 +1566,7 @@ impl App {
             {
                 self.visible = seq;
                 self.visible_start = stamp;
-                self.active.clear();
-                self.progress = 0.;
+                self.clear_progress();
             }
             Event::Started(_) => {}
             Event::Issues(items) => self.receive_issues(seq, items),
@@ -1600,7 +1608,7 @@ impl App {
                     // 取消排队项或提交失败不代表它曾占用画布。保留正在
                     // 执行的前一项的高亮与预览资格，直到真正收到新任务事件。
                     if seq == self.visible {
-                        self.active.clear();
+                        self.clear_progress();
                     }
                     self.status = msg;
                 }
@@ -1610,6 +1618,10 @@ impl App {
             // 入队回执独立于预览权，否则上一张仍在生成时会丢失下一张的递增值。
             Event::Seeds(used) if seq >= self.first_visible => self.gallery.seeds.extend(used),
             e if visible => {
+                // 缺时间戳的旧后端可能直接从缓存或节点事件开始。
+                if self.visible != seq {
+                    self.clear_progress();
+                }
                 self.visible = seq;
                 // 允许旧任务在新任务排队时继续预览。新任务开始输出后，
                 // 丢弃晚到的旧包，尤其不能把两个任务的 append 批次拼接起来。
@@ -4565,6 +4577,7 @@ impl App {
                     ui.colored_label(BLUE, "Ctrl+↑/↓ 调权   Esc 完成");
                     ui.separator();
                 }
+                self.overall_bar(ui);
                 if !self.active.is_empty() {
                     self.execution_link(ui);
                 }

@@ -1136,6 +1136,14 @@ fn progress_pixels_reset_on_finish() -> Result<()> {
             .unwrap_or_default()
     };
     let mut widths = vec![];
+    // 节点可能重启。底栏 2/6 的全图进度应保持，不随当前节点在 25% 和 75% 间回退。
+    app.event(
+        &cpu.ctx,
+        Event::Overall(Some(crate::backend::overall::Snapshot {
+            done: 2,
+            total: 6,
+        })),
+    );
     for fraction in [0.25, 0.75, 0.25] {
         // 同一帧的底栏应显示计数和节点级估算。最后退回第一阶段时清掉旧时间。
         let counts = crate::backend::steps::Counts {

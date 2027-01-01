@@ -972,6 +972,8 @@ pub fn hidden_inference(app: App, device: &str) -> Result<()> {
     anyhow::ensure!(app.inference.is_some(), "缺少推理探针");
     if device == "paired-anima" {
         println!("paired_anima_hidden=true");
+    } else if matches!(device, "cpu" | "cuda") {
+        println!("tiny_hidden=true");
     } else {
         println!("checkpoint_hidden=true");
     }

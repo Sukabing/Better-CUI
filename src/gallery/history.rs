@@ -574,6 +574,116 @@ mod tests {
     use super::*;
     use serde_json::json;
 
+    /// 只观察 egui 平台命令，不改测试机的剪贴板。原件和预览都在内存生成，
+    /// 两个槽位均已准备好，历史查看器不会请求任何远程资源。
+    #[test]
+    fn history_image_copy_click_and_switch() -> Result<()> {
+        use egui::{
+            Event, Key, Modifiers, OutputCommand, PointerButton, Pos2, RawInput, Rect, vec2,
+        };
+        let ctx = Context::default();
+        let assets = ["a.png", "b.png"].map(|name| Asset {
+            node: "7".into(),
+            name: name.into(),
+            url: name.into(),
+            owner: String::new(),
+            kind: Kind::Still,
+        });
+        let mut viewer = History::request("", "offline", assets[1].clone(), false);
+        viewer.setup(&ctx, assets.to_vec(), false);
+        for (i, (width, rgba)) in [(37, [255u8, 0, 0, 255]), (5001, [0u8, 255, 0, 128])]
+            .into_iter()
+            .enumerate()
+        {
+            let mut png = std::io::Cursor::new(Vec::new());
+            image::RgbaImage::from_pixel(width, 17, image::Rgba(rgba))
+                .write_to(&mut png, image::ImageFormat::Png)?;
+            let (pixels, size) = backend::decode_scaled(png.get_ref(), 160)?;
+            let original = super::super::Original::store(png.get_ref(), size)?;
+            let frame = &mut viewer.gallery.nodes.get_mut("offline").unwrap()[i];
+            replace(&ctx, frame, pixels, Some(Arc::new(original)));
+            viewer.files.as_mut().unwrap().slots[i].thumbnail = true;
+        }
+        let draw = |viewer: &mut History, events| {
+            ctx.run_ui(
+                RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1440., 900.))),
+                    events,
+                    ..Default::default()
+                },
+                |ui| {
+                    assert!(viewer.show(ui, None, None).is_none());
+                },
+            )
+        };
+        let copied = |out: egui::FullOutput| {
+            out.platform_output.commands.into_iter().find_map(|cmd| {
+                if let OutputCommand::CopyImage(img) = cmd {
+                    Some(img)
+                } else {
+                    None
+                }
+            })
+        };
+        for _ in 0..4 {
+            let _ = draw(&mut viewer, vec![]);
+        }
+        let pos = draw(&mut viewer, vec![])
+            .shapes
+            .iter()
+            .find_map(|s| {
+                if let egui::Shape::Text(t) = &s.shape
+                    && t.galley.text() == "复制图片"
+                {
+                    Some(t.pos + t.galley.size() * 0.5)
+                } else {
+                    None
+                }
+            })
+            .expect("没有图片复制按钮");
+        let press = |pressed| Event::PointerButton {
+            pos,
+            pressed,
+            button: PointerButton::Primary,
+            modifiers: Modifiers::NONE,
+        };
+        assert!(
+            copied(draw(
+                &mut viewer,
+                vec![Event::PointerMoved(pos), press(true)]
+            ))
+            .is_none()
+        );
+        let mut image = copied(draw(&mut viewer, vec![press(false)]));
+        for _ in 0..400 {
+            if image.is_some() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+            image = copied(draw(&mut viewer, vec![]));
+        }
+        let image = image.expect("大图解码后没有发送剪贴板命令");
+        assert_eq!(image.resolution(), [5001, 17]);
+        assert_eq!(image.pixels()[0], C::from_rgba_unmultiplied(0, 255, 0, 128));
+        assert!(!viewer.gallery.actual_size && !viewer.gallery.full_detail);
+        assert!(copied(draw(&mut viewer, vec![])).is_none());
+
+        // 切图与复制同时发生时不把晚到的大图写入剪贴板。下一次复制应选新图。
+        let left = Event::Key {
+            key: Key::ArrowLeft,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: Modifiers::NONE,
+        };
+        assert!(copied(draw(&mut viewer, vec![Event::Copy, left])).is_none());
+        assert!(viewer.gallery.copy_image.is_none());
+        let next = copied(draw(&mut viewer, vec![Event::Copy])).expect("快捷键未复制新图");
+        assert_eq!(next.resolution(), [37, 17]);
+        assert_eq!(next.pixels()[0], C::RED);
+        Ok(())
+    }
+
     #[test]
     fn history_media_items() {
         let a = json!({"filename":"测试+#.png","type":"temp","url":"https://invalid.example/img"});

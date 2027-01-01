@@ -139,6 +139,38 @@ impl App {
         Ok(())
     }
 
+    /// 清除当前任务的两条进度。其他标签和排队中的任务均不受影响。
+    pub(super) fn clear_progress(&mut self) {
+        self.active.clear();
+        self.progress = 0.;
+        self.overall = None;
+    }
+
+    /// 分支运行只提交所选输出及上游。按任务区分，避免后续排队或其他标签改变当前口径。
+    pub(super) fn progress_scope(&self) -> &'static str {
+        if self.branches.contains_key(&self.visible) {
+            "分支"
+        } else {
+            "全图"
+        }
+    }
+
+    /// 执行节点可随时切换或暂时为空。进度独立显示，不覆盖步数与预计时间。
+    pub(super) fn overall_bar(&self, ui: &mut Ui) {
+        if let Some(count) = self.overall {
+            let pct = count.percent();
+            ui.add(
+                egui::ProgressBar::new(count.done as f32 / count.total.max(1) as f32)
+                    .desired_width(108.)
+                    .text(format!("{} {pct}%", self.progress_scope())),
+            )
+            .on_hover_text(format!(
+                "已报告完成或命中缓存的节点 {}/{}\n按本次提交的执行图计算。部分中间节点不回报完成事件。",
+                count.done, count.total
+            ));
+        }
+    }
+
     pub(super) fn execution_link(&mut self, ui: &mut Ui) {
         if ui
             .button("定位执行节点")

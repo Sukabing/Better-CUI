@@ -33,6 +33,20 @@
 
 小模型用于检验设备分工与数据传输。仅凭这一组数据无法判断大型权重加载、用户插件、显存紧张时的流畅性或实际画质。采样预览采用后端传来的图片，客户端在 CPU 上解码、缩放和绘制。这里后端将 32×24 潜空间转换成 512×384 预览。预览尺寸可能随后端设置而变化。
 
+## 一次性 CPU 复测
+
+已有下述 Python 环境与 ComfyUI 源码时，可用 [tiny_progress.py](../scripts/compat/tiny_progress.py) 自动启动临时服务并清理。需要空闲回环端口 18190。普通推理窗口的手工操作方式保持不变。以下命令使用 PowerShell 7，从 Cargo 消息取得本轮测试程序路径。
+
+```powershell
+$python = '.\target\test-venv\Scripts\python.exe'
+cargo build --locked --release --features metrics --target-dir target/probe
+$artifacts = cargo test --locked --release --features metrics --no-run --message-format=json |
+    ForEach-Object { $_ | ConvertFrom-Json } | Where-Object { $_.profile.test -and $_.executable }
+& $python -B -s -X utf8 scripts/compat/tiny_progress.py --no-wmi --probe-exe target/probe/release/Better-CUI.exe --test-exe $artifacts.executable
+```
+
+脚本依次运行隐藏窗口、Rust 离屏回放和 Edge 原版独立重跑。核对 8 个采样步、6 个节点中 2 个明确回报的完成事件、结束复位、原生窗口的进程显存采样与 49,152 个成图像素。三份任务和截图保存在临时目录，不会覆盖手工复测文件。
+
 ## 复测步骤
 
 在 Windows 项目根目录操作。使用独立的 ComfyUI v0.45.0 副本 `target/comfy-test` 和已安装其依赖的 Python 3.12 环境 `target/test-venv`。本机前端包为 1.58.5。另需 Playwright、Edge 和 Rust 工具链。服务仅监听本机，测试会提交三次固定任务并在测试目录写入临时文件。请勿将测试节点复制到日常后端。

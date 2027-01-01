@@ -1,0 +1,26 @@
+{
+  "1": {
+    "class_type": "EmptyImage",
+    "inputs": {"width": 96, "height": 64, "batch_size": 1, "color": 1645127},
+    "_meta": {"title": "主图 · 96 × 64"}
+  },
+  "2": {
+    "class_type": "SolidMask",
+    "inputs": {"value": 1.0, "width": 48, "height": 32},
+    "_meta": {"title": "参考遮罩 · 48 × 32"}
+  },
+  "3": {
+    "class_type": "ResizeImageMaskNode",
+    "inputs": {
+      "input": ["1", 0],
+      "resize_type": "match size",
+      "resize_type.match": ["2", 0],
+      "resize_type.crop": "center",
+      "scale_method": "area"
+    }
+  },
+  "4": {
+    "class_type": "PreviewImage",
+    "inputs": {"images": ["3", 0]}
+  }
+}

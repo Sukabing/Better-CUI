@@ -339,10 +339,16 @@ fn main() -> Result<()> {
             "请指定 cpu、cuda、cuda-subgraph、cuda-nested、checkpoint、checkpoint-subgraph、checkpoint-1024 或 paired-anima",
         )?;
         // 只有内置双层 SDXL 图允许在隔离服务上回传原图。禁止传入文件、节点或服务地址。
-        let reuse = match args.next() {
-            None => false,
-            Some(flag) if flag == "--reuse-input" && device == "checkpoint-1024" => true,
-            _ => anyhow::bail!("仅 checkpoint-1024 可附加 --reuse-input"),
+        let (reuse, hidden) = match args.next() {
+            None => (false, false),
+            Some(flag) if flag == "--reuse-input" && device == "checkpoint-1024" => (true, true),
+            // 小模型回归可在后台跑，不改变手工检查时默认显示窗口的行为。
+            Some(flag) if flag == "--hidden" && matches!(device.as_str(), "cpu" | "cuda") => {
+                (false, true)
+            }
+            _ => anyhow::bail!(
+                "仅 checkpoint-1024 可附加 --reuse-input，cpu 或 cuda 可附加 --hidden"
+            ),
         };
         ensure!(args.next().is_none(), "推理测量不接受其他参数");
         ensure!(
@@ -353,7 +359,7 @@ fn main() -> Result<()> {
         if reuse {
             app.begin_reuse_probe()?;
         }
-        if matches!(device.as_str(), "checkpoint-1024" | "paired-anima") {
+        if hidden || matches!(device.as_str(), "checkpoint-1024" | "paired-anima") {
             return native::hidden_inference(app, &device);
         }
         return native::run(native::Cpu::new(), app, true);

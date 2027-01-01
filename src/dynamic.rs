@@ -153,6 +153,40 @@ pub fn layout<'a>(node: &V, meta: &'a V) -> Vec<(String, &'a V)> {
         .map(|field| (field.name, field.spec))
         .collect()
 }
+/// 参考图只提供尺寸，不能和主输入共用 MatchType 模板，也不占控件值数组。
+/// 核对完整分支声明，避免对同名插件或缺少该选项的旧目录凭空补口。
+pub(crate) fn resize_schema(meta: &V) -> bool {
+    let mode = prompt::spec(meta, "resize_type");
+    mode[0] == TYPE
+        && prompt::options(mode).iter().any(|opt| {
+            opt["key"] == "match size" && opt["inputs"]["required"]["match"][0] == "IMAGE,MASK"
+        })
+}
+
+/// LiteGraph 切换到 match size 后把参考端口放在模式和裁剪控件之间。
+/// 同时搬移旧槽映射，保留尾部插槽的普通连线和悬空线。
+fn arrange_reference(ports: &mut Vec<V>, mapping: &mut [Option<usize>]) {
+    if !ports.iter().any(|p| p["name"] == "resize_type.match") {
+        ports.push(json!({"name":"resize_type.match","type":"IMAGE,MASK","link":null}));
+    }
+    let mut order: Vec<_> = ports.drain(..).enumerate().collect();
+    order.sort_by_key(|(_, p)| match text(&p["name"]) {
+        "input" => 0,
+        "resize_type" => 1,
+        "resize_type.match" => 2,
+        "resize_type.crop" => 3,
+        _ => 4,
+    });
+    let mut positions = vec![0; order.len()];
+    for (old, port) in order {
+        positions[old] = ports.len();
+        ports.push(port);
+    }
+    for slot in mapping.iter_mut().flatten() {
+        *slot = positions[*slot];
+    }
+}
+
 /// 在节点副本上重建，返回每个旧输入的目标槽号。调用者必须同步图中的接线，
 /// 新建且没有接线的节点可直接丢弃映射。
 pub fn rebuild(node: &mut V, meta: &V, old: &[String]) -> Result<Vec<Option<usize>>> {
@@ -191,6 +225,11 @@ pub fn rebuild(node: &mut V, meta: &V, old: &[String]) -> Result<Vec<Option<usiz
     // 否则会把 mode.list 当成旧分支遗留输入，或者挤掉缓存开关。
     let loop_start = node["type"] == "StartLoop" && crate::graph::loop_ports::start_schema(meta);
     let list_mode = loop_start && out.iter().any(|f| f.name == "mode" && f.value == "List");
+    let resize = node["type"] == "ResizeImageMaskNode" && resize_schema(meta);
+    let reference = resize
+        && out
+            .iter()
+            .any(|f| f.name == "resize_type" && f.value == "match size");
     let previous = list(&node["inputs"]);
     // 普通输入保持相对顺序。不能单按名字回查，插件可能提供同名端口。
     let mut mapping = Vec::with_capacity(previous.len());
@@ -198,7 +237,8 @@ pub fn rebuild(node: &mut V, meta: &V, old: &[String]) -> Result<Vec<Option<usiz
     for p in previous {
         let name = text(&p["name"]);
         let unused = (old.iter().any(|k| k == name) && !out.iter().any(|f| f.name == name))
-            || (loop_start && name == "mode.list" && !list_mode);
+            || (loop_start && name == "mode.list" && !list_mode)
+            || (resize && name == "resize_type.match" && !reference);
         ensure!(
             p["link"].is_null() || !unused,
             "请先断开受动态选项影响的输入连线"
@@ -220,6 +260,9 @@ pub fn rebuild(node: &mut V, meta: &V, old: &[String]) -> Result<Vec<Option<usiz
     }
     if loop_start {
         crate::graph::loop_ports::arrange(&mut inputs, &mut mapping, list_mode);
+    }
+    if reference {
+        arrange_reference(&mut inputs, &mut mapping);
     }
     node["inputs"] = V::Array(inputs);
     Ok(mapping)
@@ -273,3 +316,6 @@ pub fn changed(graph: &V, idx: usize, mut node: V, meta: &V, old: &[String]) -> 
     next["nodes"][idx] = node;
     Ok(next)
 }
+
+#[cfg(test)]
+mod resize_tests;

@@ -11,6 +11,7 @@ use std::{
 use tungstenite::Message;
 use ureq::Agent;
 
+pub(crate) mod overall;
 pub(crate) mod steps;
 pub(crate) mod transport;
 
@@ -55,6 +56,8 @@ pub enum Event {
     MediaOpened(String, egui::ColorImage, crate::gallery::Original),
     // 本地预览失败不能清除另一个正在运行的后端任务的高亮。
     MediaFailed(String),
+    // 总进度独立于采样条。None 表示后端已结束执行，结果还可能在下载。
+    Overall(Option<overall::Snapshot>),
     Progress(String, f32, Option<steps::Counts>),
     // 最后一项记录实际收到的协议，便于区分新格式与旧服务器的回退路径。
     Live(String, egui::ColorImage, bool),
@@ -526,6 +529,7 @@ pub(crate) fn execute_filtered(
     let started = last;
     let mut current = String::new();
     let mut steps = steps::Clock::default();
+    let mut overall = overall::Tracker::new(prompt);
     let mut cancelled_check = false;
     let mut timed = false;
     let mut delivery = crate::notification::Delivery::default();
@@ -547,6 +551,12 @@ pub(crate) fn execute_filtered(
                                     timed = true;
                                     send(Event::Started(stamp));
                                 }
+                                send(Event::Overall(Some(overall.snapshot())));
+                            }
+                            "execution_cached" => {
+                                if let Some(count) = overall.record(list(&d["nodes"])) {
+                                    send(Event::Overall(Some(count)));
+                                }
                             }
                             "executing" if !d["node"].is_null() => {
                                 current = key(&d["node"]);
@@ -554,8 +564,20 @@ pub(crate) fn execute_filtered(
                                 steps = steps::Clock::default();
                                 send(Event::Progress(current.clone(), 0., None));
                             }
-                            "progress" => send(steps.event(d, &current, Instant::now())),
+                            kind @ ("progress" | "progress_state") => {
+                                if let Some(event) = steps.message(
+                                    kind == "progress_state",
+                                    d,
+                                    &current,
+                                    Instant::now(),
+                                ) {
+                                    send(event);
+                                }
+                            }
                             "executed" => {
+                                if let Some(count) = overall.record([&d["node"]]) {
+                                    send(Event::Overall(Some(count)));
+                                }
                                 delivery.output(prompt, &key(&d["node"]), &d["output"], &mut send)
                             }
                             "execution_error" => {
@@ -563,7 +585,10 @@ pub(crate) fn execute_filtered(
                                 bail!("{}", text(&d["exception_message"]))
                             }
                             "execution_interrupted" => bail!("任务已中止"),
-                            "execution_success" | "executing" => done = true,
+                            "execution_success" | "executing" => {
+                                send(Event::Overall(None));
+                                done = true;
+                            }
                             _ => {}
                         }
                     }

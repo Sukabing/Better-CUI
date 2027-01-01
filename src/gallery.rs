@@ -84,6 +84,7 @@ impl Original {
 }
 mod batch_grid;
 pub(crate) mod history;
+mod image_copy;
 pub use batch_grid::GridHit;
 
 pub struct Frame {
@@ -160,6 +161,8 @@ pub struct Gallery {
     full_detail: bool,
     pan: Vec2,
     pending: Option<Pending>,
+    // 只记录发起复制时的静态原件。切图、关闭或替换批次时撤销尚未完成的写入。
+    copy_image: Option<Arc<Original>>,
     detail: Option<Arc<egui::ColorImage>>,
     pub blit: Option<crate::blit::Blit>,
     pub(crate) notice: String,
@@ -504,6 +507,7 @@ impl Gallery {
         }
     }
     fn select(&mut self, id: String, index: usize) {
+        self.copy_image = None;
         self.popup_video = None;
         self.player = None;
         self.current = id;
@@ -610,6 +614,7 @@ impl Gallery {
         }
     }
     pub fn close(&mut self) {
+        self.copy_image = None;
         self.blit = None;
         self.popup_video = None;
         self.hover = None;
@@ -657,7 +662,16 @@ impl Gallery {
     }
 
     fn edge(&self) -> u32 {
-        if self.full_detail { 16384 } else { 4096 }
+        if self.full_detail
+            || self
+                .copy_image
+                .as_ref()
+                .is_some_and(|source| source.size[0].max(source.size[1]) > 4096)
+        {
+            16384
+        } else {
+            4096
+        }
     }
     fn decode(source: &Original, edge: u32) -> Result<egui::ColorImage> {
         let (pixels, size) = backend::decode_scaled(&std::fs::read(&source.path)?, edge)?;
@@ -680,9 +694,19 @@ impl Gallery {
                 {
                     match result {
                         Ok(pixels) => {
-                            self.detail = Some(Arc::new(pixels));
+                            // 仅为复制解码的大图直接交给平台，不改变原来的适应、缩放和预览预算。
+                            if self.copy_image.is_some() && edge > 4096 && !self.full_detail {
+                                self.send_pixels(ctx, pixels);
+                                // 复制可能抢在普通预览之前完成，空闲时仍需补齐 4096 档。
+                                if self.detail.is_none() {
+                                    ctx.request_repaint();
+                                }
+                            } else {
+                                self.detail = Some(Arc::new(pixels));
+                            }
                         }
                         Err(e) => {
+                            self.copy_image = None;
                             let fallback = frame.pixels.clone();
                             self.reset_view();
                             self.notice = e.to_string();
@@ -711,7 +735,7 @@ impl Gallery {
             return;
         }
         if source.size == frame.thumb.resolution()
-            || self.detail.is_some()
+            || (self.detail.is_some() && self.copy_image.is_none())
             || self.pending.is_some()
         {
             return;
@@ -807,6 +831,7 @@ impl Gallery {
         let mut exit = false;
         let mut reset = false;
         let mut pixels = false;
+        let mut copy = false;
         let mut save = ctx.input(|i| i.modifiers.command && i.key_pressed(Key::S));
         let frame = &self.nodes[&self.current][self.index];
         let [width, height] = frame.size();
@@ -923,6 +948,13 @@ impl Gallery {
             }
             // 采样中间帧只有缩略图，动图和视频也不能悄悄退化成封面上传。
             if let Some(still) = frame.still() {
+                let enabled = Self::within_budget(still.source.size);
+                copy = ui
+                    .add_enabled(enabled, egui::Button::new("复制图片"))
+                    .on_hover_text("Ctrl+C  复制原始尺寸的图片像素，不含工作流和文件元数据")
+                    .on_disabled_hover_text("原图展开后超过 256 MiB")
+                    .clicked()
+                    || (enabled && Self::copy_shortcut(&ctx));
                 ui.add_enabled_ui(upload_server.is_some(), |ui| {
                     ui.menu_button("用作输入", |ui| {
                         ui.weak(format!("上传原图至 {}", upload_server.unwrap_or_default()));
@@ -968,6 +1000,10 @@ impl Gallery {
         if save {
             self.export();
         }
+        if copy {
+            self.copy_image = self.nodes[&self.current][self.index].original.clone();
+            self.notice = "正在读取原图以复制…".into();
+        }
         if node != self.current {
             target_index = Some(0);
         }
@@ -978,7 +1014,10 @@ impl Gallery {
             self.select(node, index);
             ctx.request_repaint();
         }
+        // 优先复用已有全尺寸像素，解码回执到达时再检查一次，避免另等一帧。
+        self.copy_ready(&ctx);
         self.detail(&ctx);
+        self.copy_ready(&ctx);
         let batch = &self.nodes[&self.current];
         let controls = if self.player.is_some() { 48. } else { 0. };
         let height =

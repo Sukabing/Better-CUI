@@ -1103,6 +1103,20 @@ fn check_inputs(api: &V, catalog: &V) -> Result<()> {
         crate::autogrow::check(m, input, id, required)
             .map_err(|e| crate::issues::Issue::local(id, class, "", format!("{e:#}")))?;
         if required {
+            // match 是模式专属的数据输入，顶层 required 不包含它。
+            // 未连接到输出的草稿节点仍遵循外层可达性规则。
+            if class == "ResizeImageMaskNode"
+                && input["resize_type"] == "match size"
+                && crate::dynamic::resize_schema(m)
+                && input.get("resize_type.match").is_none()
+            {
+                bail!(crate::issues::Issue::local(
+                    id,
+                    class,
+                    "resize_type.match",
+                    format!("#{id} {class} 缺少参考图像或遮罩输入 resize_type.match")
+                ))
+            }
             if class == "StartLoop"
                 && crate::graph::loop_ports::start_schema(m)
                 && input["mode"] == "List"

@@ -27,6 +27,9 @@ pub struct Inference {
     tagged: usize,
     // 进度消息与预览分开计数。首步和末步都不展示估时。
     counted_steps: u8,
+    // 保存最后一条非空计数，另记后端是否撤下进度，便于同一轮对照实际采样步数。
+    last_overall: Option<crate::backend::overall::Snapshot>,
+    overall_cleared: bool,
     estimates: usize,
     resolution: [usize; 2],
     progress: f32,
@@ -264,6 +267,11 @@ impl Inference {
             Event::Queued(id) => {
                 self.first_job.get_or_insert_with(|| id.clone());
             }
+            Event::Overall(Some(value)) => {
+                self.last_overall = Some(*value);
+                self.overall_cleared = false;
+            }
+            Event::Overall(None) => self.overall_cleared = true,
             Event::Finished(_) => self.ended = true,
             Event::Error(_) => {
                 self.failed = true;
@@ -399,6 +407,12 @@ impl Inference {
             self.counted_steps.count_ones(),
             self.estimates
         );
+        if let Some(v) = self.last_overall {
+            println!(
+                "overall={}/{} overall_cleared={}",
+                v.done, v.total, self.overall_cleared
+            );
+        }
         let [w, h] = self.resolution;
         println!("preview_size={w}x{h}");
         if self.exposed {

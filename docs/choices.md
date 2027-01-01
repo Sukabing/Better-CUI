@@ -9,6 +9,23 @@
 - 已由连线控制的输入保留断线后的备用值。切换动态分支或视频格式若会破坏已有连线，编辑会被拒绝，工作流及撤销记录保持不变。
 - 种子生成策略按原版前端的 `fixed`、`increment`、`decrement`、`randomize` 排列。选择策略不会立即执行生成。插件的专用面板和多选数据不使用单选箭头。
 
+## 用参考图片或遮罩决定缩放尺寸
+
+连接提供 `ResizeImageMaskNode` 的后端，打开[参考缩放 API 样例](../examples/api/resize-reference.json)，按 Ctrl+Enter 运行，在预览中查看 48×32 的纯色图。尝试将参考遮罩的宽改为 80，再次运行后图片会变为 80×32。这个工作流不需要模型。
+
+手动搭建时，把要缩放的图片或遮罩接到 `input`，再把 `resize_type` 切到 `match size`。模式和裁剪选项之间会出现 `resize_type.match` 端口。它只提供尺寸，例如把 96×64 的图片接到主输入、48×32 的遮罩接到参考端口，输出仍是图片，尺寸为 48×32。调换两种输入也可以。离线编辑需读取对应版本的节点目录。
+
+参考端口已接线时，先断开它再切换到其他模式，避免误删连线。切走后空端口会移除。参与执行的节点缺少参考图时，预检会指出具体节点及 `resize_type.match`。只对原版目录声明为 `IMAGE,MASK` 的该分支启用此行为。
+
+[对照脚本](../scripts/compat/resize_reference.py)临时启动 18221 端口的隔离 CPU 服务，用 Edge 调用原版 LiteGraph 的动态菜单回调，检查切入、切出、再切入后的端口，然后分别执行图片和遮罩两组无模型缩放。传入 `--exe` 时，还会让 Rust 导入、导出执行图，由原版重开生成的工作流，再检查输出尺寸。需要项目的 ComfyUI 测试环境、Playwright 和 Pillow。
+
+```powershell
+cargo test --locked --release dynamic::resize_tests::
+& .\target\test-venv\Scripts\python.exe -B -s -X utf8 scripts/compat/resize_reference.py --no-wmi --exe .\target\release\Better-CUI.exe
+```
+
+本机 ComfyUI 0.45.0、前端 1.58.5、Edge 159.0.4402.78 对照结果如下。修复前，原版导出的样例在导入时提示「#3 找不到输入 resize_type.match」。修复后，图片主输入的 4 节点 3 条连线和遮罩主输入的 5 节点 4 条连线都通过 Rust 导入、导出和原版重开。两份执行图的节点类型和参数均保持一致，CPU 运行后均得到 48×32 预览。遮罩在预览前经 `MaskToImage` 转换。
+
 ## 复测
 
 在项目根目录执行。浏览器对照需要 Playwright、本机 Edge 和项目的 18189 隔离服务。下列命令中的 `--execute-gradient` 仅向隔离服务提交内置缩放示例三次，比较修改前、Rust 修改后和原版修改后的 RGB 数据。去掉此参数即可只比较编辑、导出和重开。带采样器的用例只构造执行图。

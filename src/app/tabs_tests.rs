@@ -69,14 +69,24 @@ fn tabs_background_callbacks_and_reopening() -> Result<()> {
         app.run_event(
             &ctx,
             seq,
+            Event::Overall(Some(crate::backend::overall::Snapshot {
+                done: seq as usize,
+                total: 4,
+            })),
+        );
+        app.run_event(
+            &ctx,
+            seq,
             Event::Progress("6".into(), seq as f32 * 0.25, None),
         );
     }
     assert_eq!(app.gallery.text["6"], "B");
     assert_eq!(app.progress, 0.5);
+    assert_eq!(app.overall.unwrap().percent(), 50);
     app.activate(0)?;
     assert_eq!(app.gallery.text["6"], "A");
     assert_eq!(app.progress, 0.25);
+    assert_eq!(app.overall.unwrap().percent(), 25);
     app.close_current();
     assert_eq!(app.tab_count(), 1);
     assert_eq!(app.gallery.text["6"], "B");
@@ -88,10 +98,50 @@ fn tabs_background_callbacks_and_reopening() -> Result<()> {
     assert_eq!(app.status, "工作流已打开");
     app.activate(0)?;
     assert_eq!(app.status, "B done");
+    assert!(app.overall.is_none());
     app.close_current();
     app.close_current();
     assert_eq!(app.tab_count(), 1);
     assert!(list(&app.doc["nodes"]).is_empty());
+    Ok(())
+}
+
+/// 插队后按服务端开始时间接管。过期的完成、失败或重复包都不能清空当前进度。
+#[test]
+fn overall_follows_actual_execution_order() -> Result<()> {
+    let mut app = setup()?;
+    let ctx = Context::default();
+    let count = |done| Event::Overall(Some(crate::backend::overall::Snapshot { done, total: 4 }));
+    for seq in 1..=3 {
+        app.runs.insert(seq, format!("id-{seq}"));
+        app.tabs.bind(seq);
+    }
+    app.run_event(&ctx, 3, Event::Started(100));
+    app.run_event(&ctx, 3, count(3));
+    app.run_event(&ctx, 2, Event::Started(200));
+    assert!(app.overall.is_none());
+    assert_eq!(app.progress_scope(), "全图");
+    app.run_event(
+        &ctx,
+        2,
+        Event::Branch(["6".to_string()].into_iter().collect()),
+    );
+    app.run_event(&ctx, 2, count(1));
+    assert_eq!(app.progress_scope(), "分支");
+    app.run_event(&ctx, 2, Event::Progress("6".into(), 0.75, None));
+    app.event(&ctx, Event::Error("上传失败".into()));
+    app.run_event(&ctx, 3, count(4));
+    app.run_event(&ctx, 3, Event::Overall(None));
+    app.run_event(&ctx, 3, Event::Finished("late".into()));
+    app.run_event(&ctx, 1, Event::Error("canceled".into()));
+    assert_eq!(app.overall.unwrap().percent(), 25);
+    assert_eq!(app.progress, 0.75);
+    app.run_event(&ctx, 2, Event::Overall(None));
+    assert!(app.overall.is_none() && app.active.is_empty());
+    assert_eq!(app.progress, 0.);
+    app.run_event(&ctx, 2, Event::Finished("done".into()));
+    app.run_event(&ctx, 2, count(4));
+    assert!(app.overall.is_none());
     Ok(())
 }
 

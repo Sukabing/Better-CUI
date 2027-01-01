@@ -1,4 +1,5 @@
 """原版完整图与 Rust 分支对照。隔离后端只执行仓库内的两份合成示例。"""
+import argparse
 import json
 import subprocess
 import tempfile
@@ -102,5 +103,28 @@ def verify():
 
 
 if __name__ == "__main__":
-    verify()
+    if not __debug__:
+        raise RuntimeError("需要启用断言进行逐像素比较")
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--isolated", action="store_true", help="新建临时 CPU 实例并核对队列和历史")
+    parser.add_argument("--no-wmi", action="store_true")
+    parser.add_argument("--exe", type=Path, help="指定参与导出对照的 Better-CUI")
+    args = parser.parse_args()
+    if args.exe:
+        EXE = args.exe.resolve(strict=True)
+    if args.isolated:
+        from progress_reference import isolated, require
+
+        # 只替换本次命令的回环端口。6 种选择各执行两次，分别提交原版与 Rust 执行图。
+        with tempfile.TemporaryDirectory(dir=ROOT / "target") as folder:
+            with isolated(Path(folder), args.no_wmi) as server:
+                BASE = f"http://127.0.0.1:{server.port}"
+                verify()
+                entries = server.request("/history")
+                require(server.snapshot() == ([], []) and len(entries) == 12
+                        and all(e["status"]["status_str"] == "success" for e in entries.values()),
+                        "分支对照未获得 12 份成功回执")
+                print("partial=12 success=12 idle=1")
+    else:
+        verify()
 
