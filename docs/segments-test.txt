@@ -1,0 +1,99 @@
+Better-CUI 分段、混流与图库验收
+2027-01-01  Windows x64  ComfyUI 0.45.0  原版前端 1.58.5
+普通版 SHA256 736F2BDE46E409AC42812BB72DA14801B06D5137F28CE2A5BC4DE18798F18060
+metrics SHA256 F6A440B29EAD9660CB8297A1CC5B744B0965BCDA454E3D2095694B73271DC291
+
+一、构建与本机工作流
+
+cargo test --release --features metrics --offline --locked -j 2 -- --test-threads=1
+748 passed, 0 failed, 116 ignored
+cargo fmt --all -- --check 通过
+cargo clippy -j 2 --release --locked --offline --all-targets --all-features -- -D warnings 通过
+另行执行 16 项并通过，余下 100 项未重跑。涵盖本机补全、参数、收藏、分区、
+三项标准时间线、折叠宽度、两项端口布局、纹理、Alt 拖动、显存正对照和三项联机检查。
+条件测试中另行执行的项目独立计数。测试冷启动时 Windows 内存提交额度不足，
+中断过一次并行回归及 Clippy。改为串行执行各阶段。Windows 系统信息查询
+无响应时，仅在隔离 Python 进程禁用可选 _wmi 扩展，未调整系统服务或页面文件。
+本机输出顺序、参数、图层测试使用 BETTER_CUI_TEXT_WORKFLOWS 以及
+BETTER_CUI_IMPORT_CATALOG、BETTER_CUI_PORT_CATALOG、BETTER_CUI_BRANCH_CATALOG。
+标准时间线三项初次漏传 BRANCH_CATALOG，补齐后重跑全部通过。
+
+普通版 --audit examples
+PASS files=81 graphs=92 nodes=474 links=417
+普通版 --audit DIR --check --catalog ORIGINAL
+compiled=12/17
+PASS files=17 graphs=28 nodes=495 links=541
+scripts/compat/bridge_catalog.py 隔离 CPU 后端
+bridge_catalog isolated=4 added=4 replaced=0 submitted=0
+相对上轮四项补充声明，H3ConcatManifest.is_input_list 和 MMAudioMuxToSource.output_node
+由 false 变为 true。其余 1178 项节点声明一致。
+普通版 --audit DIR --check --catalog EXTENDED
+compiled=13/17
+compat_copies additional=4 original_or_copy=17/17 submitted=0
+branch_audit root_outputs=41 direct=30 awaiting_page=5 files_with_direct=14/17
+普通版仅检查五份副本
+compiled=5/5 root_outputs=17 direct=17 required_types=0 inactive_only_types=4
+PASS files=5 graphs=9 nodes=123 links=148
+
+二、五份副本的定向任务
+
+普通版逐份导出执行图，仅将以下节点及相关输入提交到独立回环 CPU 后端。
+使用临时目录、合成素材和白名单，禁止运行原件中的模型链及删源操作。5 个任务均成功。
+1 H3ConcatManifest 使用副本已保存的目录、命名、校验和删源开关。
+  通过 PrimitiveString 提供与上游协议一致的合成报告，报告含乱序记录及中间稿。
+  两段各 16 帧，PreviewAny 返回实际输出路径，FFprobe 核对成片 32 帧。
+2 MMAudioMuxToSource 使用副本的源路径与参数，在临时目录用蓝色色卡和 880 Hz
+  测试音替代输入。用 FFmpeg 比较原片与成片的压缩视频包，一致。
+3 MossJSONPage 和 PreviewAny 使用副本内容与工作流尺寸，报告包含 1024 和 1536。
+4 DanbooruGalleryNode 仅用固定文本，ShowText 返回与候选相同的文字。
+5 两路空白文本和选择开关整图运行，PreviewAny 返回预期的空字符串。
+
+三、公开样例和可重复验证
+
+scripts/compat/h3_manifest_test.py 及 --cpu
+31 个异常输入被拒绝。独立后端 7 次入队，验证中断 1 次、重名和删源拒绝，
+合成导演报告两段、实际 VHS 插件两批、历史和任务详情、/view 字节一致。
+导演协议依据 19b6a73，VHS 插件 4ee72c0。源文件保持原样。
+scripts/compat/mmaudio_real.py
+MMAudio 上游 841b307，CUDA FP16，小模型推理两段各两步，约 77 秒。
+50 帧、44100 Hz、88200 个采样点，两段均非静音，历史成片与 /view 字节一致。
+此后补充了本地 YAML 配置复用和非 H.264 的格式标记，未再加载该模型。
+scripts/compat/mmaudio_mux_test.py
+13 passed，含 MPEG-4 Part 2 与 H.264 两种预览格式、视频包、默认音轨、双声道和时间线。
+scripts/compat/local_mux.py --exe EXE
+video=packet_match alternate=packet_match default=new pad=ok trim=ok refused=3 sources=unchanged
+
+scripts/compat/director_export.py
+固定版导演台 JS，真实 Rust 控件和原版控件切换。graphToPrompt 与 Rust 导出及原版重开比较。
+director_export mode=segments rust=match native_reopen=match submitted=0
+director_export mode=all rust=match native_reopen=match submitted=0
+scripts/compat/segments_live.py
+segments_live clips=2 jobs=1 outputs=1 first_frame=red
+segments history=2 new_tasks=1 api=match order=red-blue frames=16 audio=present sources=unchanged
+scripts/compat/board_live.py
+board_direct prompt_only=true tasks=2 seed=42,43 next=44 text=match
+board_direct prompt_only=false tasks=2 seed=42,43 next=44 text=match
+board_direct tasks=4 queries=2 pages=6 thumbnails=0 synthetic_images=2 histories=match
+只访问合成图库。整图仍有图片连线时以保留该输出为准。未核对原扩展的随机分布。
+
+四、进程显存
+
+Windows 隐藏窗口，metrics 构建，2160×1350，检测本进程的本地和非本地显存。
+模型、桌面合成和浏览器进程不计入。帧数含复用已绘制画面的循环，不代表交互帧率。
+导演台 12 秒，54845 个样本，本地与非本地峰值均 0 B。
+拼接节点属性 12 秒，8882 个样本，本地与非本地峰值均 0 B。
+独立进程 alt 拖动复制 alt_clone_cpu_frames，62 个样本，本地与非本地峰值均 0 B。
+--probe-dir 回放五份副本、9 张画布，31514 个样本，本地与非本地峰值均 0 B。
+带双轨的本地混流测得主进程 199 个样本，FFmpeg 和 FFprobe 共 112 个有效样本，
+两项峰值均为 0 B。子进程启动时 65 次尚不可读，5 次结束退出，均未当作零值计入。
+CUDA 正对照主动申请 33554432 字节，子进程整体观察值含 CUDA 初始化开销。
+positive_control_bytes=33554432 observed=[595591168, 318767104] samples=1 missing=0
+
+五、H3 模型与验收范围
+
+scripts/compat/h3_tiny.py --no-wmi
+H3 tiny OK  cpu fp32  params=1225152  video=(1, 24, 2, 4, 4)  audio=(1, 32, 2, 8)
+加载隔离后端的 MiniMaxH3Model，单层随机参数。验证关键帧、参考音视频、文本缓存、
+分路条件扰动和遮罩。此项没有加载生产权重、文本编码器、VAE 或运行导演完整工作流。
+尚未核对原版 MossJSONPage 的排版和报告、扩展图库随机算法、长片音效质量，
+也没有按用户全部素材及插件运行 17 份原图。以上数据不构成完整原版等价证明。

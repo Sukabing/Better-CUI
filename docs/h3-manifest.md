@@ -10,7 +10,7 @@
 
 1. 在 ComfyUI 进程的 PATH 中提供 `ffmpeg` 和 `ffprobe`，要求支持 MOV/MP4、libx264 和 AAC。输出目录所在卷需支持硬链接。
 2. 将片段放入服务端输出目录中的 `clips` 子目录，将 `segment_dir` 设为 `clips`。`output_dir` 可设为 `joined`。两个目录和 `manifest_path` 都相对于 ComfyUI 配置的输出目录，留空目录表示该根目录。路径不得越界。
-3. 在 `manifest_json` 填写下方 JSON，或只在 `manifest_path` 指定一份 UTF-8 JSON 文件。格式来自[仓库样例](../examples/saved-controls.json)。如果两项均为空，`after` 必须直接传入同格式的 JSON 字符串。已有显式清单时，`after` 只用于等待上游完成。应保证片段已写完，导演报告本身不能保证独立的视频保存分支已完成。
+3. 在 `manifest_json` 填写下方 JSON，或只在 `manifest_path` 指定一份 UTF-8 JSON 文件。格式来自[仓库样例](../examples/saved-controls.json)。如果两项均为空，`after` 可直接传入同格式的 JSON 字符串，或使用下方经过核对的上游输出。已有显式清单时，`after` 只用于等待上游完成。应保证片段已写完，导演报告本身不能保证独立的视频保存分支已完成。
 4. 关闭 `delete_sources` 和 `skip_signature_check`，建议打开 `verify`。文件名可用 `daylight.mp4` 或 `daylight_%Y%m%d_%H%M%S`，省略后缀时自动追加 `.mp4`。已有目标不会被覆盖。
 
 ```json
@@ -18,6 +18,18 @@
 ```
 
 清单只支持一个 `segments` 字段，最多 256 KiB，按数组顺序拼接 1 到 64 个 MP4 文件。只支持单路 8 位 yuv420p 视频和可选的单路音频。各段的编解码器、尺寸、像素格式、帧率和音频参数等需一致。FFmpeg 在 CPU 上解码并重新编码为 H.264 和可选的 AAC，可能产生有损压缩。始终按容器声明核对总视频帧数与音轨数量，`verify` 额外对输入和输出逐帧解码计数。此处的流参数检查只覆盖以上媒体属性，未知原插件的额外签名协议未复现。
+
+## 直接连接上游
+
+**导演分段导出。** 将 MiniMax H3 Director 的 `report` 输出接到 `after`，清空两个清单控件。选择完整的分段导出，保存前关闭删源和跳过检查。导演的 `timeline_data` 中，`output.exportMode` 应为 `segments`，不要开启局部运行。该接法使用导演自己保存的 MP4，与其他独立的视频保存节点无关。仅返回图片、普通说明或局部重跑结果时，兼容节点会停止。
+
+[导演执行器](https://github.com/AIMixer/ComfyUI_MiniMaxH3_Director/blob/19b6a7325b1abdd8706b3c2f7d8ecf70a1126181/director/executor_core.py#L1407-L1411)在报告中给出每份终稿的序号、总数和路径。[分段导出代码](https://github.com/AIMixer/ComfyUI_MiniMaxH3_Director/blob/19b6a7325b1abdd8706b3c2f7d8ecf70a1126181/director/segment_mp4_export.py#L32-L65)为每次运行单独建目录。兼容节点要求报告中 1 到 N 的终稿序号完整且唯一，再按编号拼接。文件编号可统一从 0 或 1 开始。初稿、精修轮次和连续性修剪回执不会被当成新片段。仅允许同一个本轮目录，最多 64 段，报告上限 256 KiB。
+
+`segment_dir` 可留空，或填写 `minimax_seg_export`、`minimax_seg_export/latest`、与报告完全一致的本轮相对子目录。斜线和反斜线均可。`latest` 在这里指向本次报告里的目录，不读取磁盘上的同名目录或链接，也不查找时间最近的文件。
+
+**多份 VHS 成片。** 将按片段排序的图像批次列表送入 `VHS_VideoCombine`，选择 H.264 MP4 并开启 `save_output`，然后将 `Filenames` 接到 `after`，清空两项清单。`segment_dir` 可留空，也可设为所有片段共有的输出子目录。需要 2 到 64 份有序输出，其他控件只接受单值。[固定版 VHS](https://github.com/Kosinkadink/ComfyUI-VideoHelperSuite/blob/4ee72c065db22c9d96c2427954dc69e7b908444b/videohelpersuite/nodes.py#L566-L633)每次会返回封面、视频和可选的带声成片。兼容节点只取每份最后的 MP4，保留外层批次顺序，拒绝单份输出、临时文件和不匹配的同名文件组。
+
+**预览与历史。** 成片发布后通过 `ui.gifs` 返回文件名、相对子目录、输出类型和视频格式。节点自身的预览数据不含绝对路径。`output_path` 字符串端口保留后端绝对路径，连接到文字预览节点会显示该路径。
 
 ## 执行限制与中断
 
@@ -30,4 +42,4 @@
 
 从仓库根目录运行 `python -B scripts/compat/h3_manifest_test.py`。只使用临时目录中的红蓝色卡、合成音轨和静音短片，逐字节比较所有源文件。测试还覆盖拒绝删除、覆盖、越界和不匹配的输入，并用较小的测试预算检查累计时长、像素上限、子进程超时、超量输出、编码中断和发布前取消。无需启动 ComfyUI，不提交工作流。
 
-在已有[隔离环境](compatibility.md)中可运行 `target/test-venv/Scripts/python.exe -B -s -X utf8 scripts/compat/h3_manifest_test.py --cpu`。此项独占本机 18199 端口，使用临时用户、内存数据库和仓库兼容插件。除拼接、重名与删源拒绝外，还会在清单任务开始处理后按任务编号发送中断，核对历史记录和临时文件清理，再运行独立的音轨替换任务。
+在已有[隔离环境](compatibility.md)中可运行 `target/test-venv/Scripts/python.exe -B -s -X utf8 scripts/compat/h3_manifest_test.py --cpu`。请先按[测试环境](vhs.md)准备固定版 VHS。此项独占本机 18199 端口，使用临时用户、内存数据库、仓库兼容插件和校验后的 VHS 测试副本。测试使用合成的导演分段报告和真实 VHS 批次导出，核对历史、任务详情及下载内容，不加载 H3 模型。除拼接、重名与删源拒绝外，还会在清单任务开始处理后按任务编号发送中断，核对历史记录和临时文件清理，再运行独立的音轨替换任务。

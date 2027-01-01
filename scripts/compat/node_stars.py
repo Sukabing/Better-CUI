@@ -65,7 +65,7 @@ def browser_check(account, mode):
         return result
 
 
-def check(root, exercise=None, *, mmaudio=False, compat=False):
+def check(root, exercise=None, *, mmaudio=False, compat=False, vhs=False):
     account = "shelf_" + uuid4().hex
     profiles = {account:"镜头组",account+"_ref":"原版对照", account+"_b":"原画组","default":"默认组"}
     user = root / 'user'
@@ -96,6 +96,24 @@ def check(root, exercise=None, *, mmaudio=False, compat=False):
         for name in ("__init__.py", "h3.py", "mmaudio.py", "story.py"):
             (plugins/module/name).write_bytes((ROOT/"integrations"/module/name).read_bytes())
         extra = ["--whitelist-custom-nodes", module]
+    if vhs:
+        # 仅为 H3 的真实多片段回归引入 stage_vhs.py 固定版的 Python 与 H.264 格式。
+        # 测试不联网，按 LF 校验源文件和相对路径，不复制用户插件、网页或字节码。
+        from hashlib import sha256
+        from stage_vhs import DEST
+        if not compat:
+            raise ValueError("VHS 对照需要同时启用兼容包")
+        sources = sorted([DEST/"__init__.py", *(DEST/"videohelpersuite").glob("*.py"),
+                          DEST/"video_formats/h264-mp4.json"], key=lambda f: f.as_posix())
+        pinned = {p.relative_to(DEST).as_posix(): p.read_text("utf8").encode() for p in sources}
+        digest = sha256(b"".join(k.encode()+b"\0"+v+b"\0" for k, v in pinned.items()))
+        if digest.hexdigest() != "41f3716fee618caf9ef98855c71e9ffee4c803a1183902df1dedd883d4dc2495":
+            raise ValueError("请核对 stage_vhs.py 固定版本的测试副本")
+        for rel, data in pinned.items():
+            copy = plugins/DEST.name/rel
+            copy.parent.mkdir(parents=True, exist_ok=True)
+            copy.write_bytes(data)
+        extra.append(DEST.name)
     if mmaudio:
         # 仅准入 stage_mmaudio 生成的四份静态声明。先校验再写入全新的测试目录，
         # 避免复制已安装的推理代码、缓存字节码或用户扩展。

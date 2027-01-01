@@ -321,7 +321,7 @@ def _mux(audio, source_video, output_name, audio_bitrate, keep_original_audio, i
 
     # 强制 MOV 解复用器并禁用外部引用，拒绝伪装成视频的播放列表和 URL。
     options = ["-protocol_whitelist", "file", "-f", "mov", "-enable_drefs", "0", "-i", str(source)]
-    probe = _run("ffprobe", ["-select_streams", "V:0", "-show_entries", "stream=duration",
+    probe = _run("ffprobe", ["-select_streams", "V:0", "-show_entries", "stream=duration,codec_name",
                              "-of", "json", *options])
     streams = json.loads(probe)["streams"]
     if not streams or streams[0].get("duration") in (None, "N/A"):
@@ -346,11 +346,14 @@ def _mux(audio, source_video, output_name, audio_bitrate, keep_original_audio, i
         staged = Path(work) / "mux.mp4"
         _run("ffmpeg", [*args, str(staged)], pcm)
         os.link(staged, target)
-    return str(target)
+    # 复用探测到的源编码。视频采用码流复制，其他 MP4 编码不能标作 H.264。
+    kind = "video/h264-mp4" if streams[0].get("codec_name") == "h264" else "video/mp4"
+    return str(target), kind
 
 
 class MMAudioMuxToSource:
     CATEGORY = "Better-CUI/compat"
+    OUTPUT_NODE = True
     RETURN_TYPES = ("STRING",)
     RETURN_NAMES = ("output_path",)
     FUNCTION = "mux"
@@ -372,9 +375,13 @@ class MMAudioMuxToSource:
     def mux(self, audio, source_video, output_name, audio_bitrate, keep_original_audio=False):
         import folder_paths
 
-        path = _mux(audio, source_video, output_name, audio_bitrate, keep_original_audio,
+        path, kind = _mux(audio, source_video, output_name, audio_bitrate, keep_original_audio,
                     folder_paths.get_input_directory(), folder_paths.get_output_directory())
-        return (path,)
+        # 和 VHS 一样向前端发布相对输出描述。下游旧工作流仍用 result 里的路径，
+        # 库和历史查看器只需 filename 即可通过 ComfyUI 的 /view 读取成片。
+        preview = {"filename": Path(path).name, "subfolder": "", "type": "output",
+                   "format": kind}
+        return {"ui": {"gifs": [preview]}, "result": (path,)}
 
 
 NODE_CLASS_MAPPINGS = {

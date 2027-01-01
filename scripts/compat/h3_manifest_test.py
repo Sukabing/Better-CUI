@@ -7,6 +7,7 @@ from pathlib import Path
 import subprocess
 import sys
 import time
+from urllib.parse import urlencode
 from urllib.request import Request, urlopen
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
@@ -33,6 +34,29 @@ def verify_join(path):
     assert len(rgb) == 16 * 3 and rgb[0] > 220 and rgb[2] < 25 and rgb[-1] > 220 and rgb[-3] < 25
     pcm = media("-i", path, "-map", "0:a:0", "-ac", "1", "-ar", "48000", "-f", "s16le", "-")
     assert len(pcm) >= 2 * 2 * 47000
+
+
+def preview(path, root):
+    return {"gifs": [{"filename": path.name, "subfolder": "/".join(path.parent.relative_to(root).parts),
+                      "type": "output", "format": "video/h264-mp4"}]}
+
+
+def director_case(root, clips, red, blue):
+    """合成两段真实 MP4 和官方执行器的文本协议，乱序列出终稿并夹入其他轮次。"""
+    folder = root / "minimax_seg_export/20260101_120000_002"
+    folder.mkdir(parents=True)
+    for i, source in enumerate((red, blue)):
+        (folder / f"seg_{i:04}.mp4").write_bytes((clips / source).read_bytes())
+    report = "\n".join([
+        "Execution path: ComfyUI official MiniMax H3",
+        f"Segment mp4 export dir: {folder}",
+        f"Segment 2/2: mp4 saved → {folder / 'seg_0001.mp4'}",
+        f"Segment 1/2: 一采 mp4 saved → {folder / 'seg_0000_pre.mp4'}",
+        f"Segment 1/2: mp4 saved → {folder / 'seg_0000.mp4'}",
+        f"Segment 1: mp4 updated after continuity trim → {folder / 'seg_0000.mp4'}",
+    ])
+    return folder, report
+
 
 def resource_checks(module, run, request, root):
     """使用很小的预算验证上限，不为故障用例分配超大视频。"""
@@ -136,7 +160,9 @@ def check(root):
     text = json.dumps({"segments": [red, blue]})
     request = dict(manifest_json=text, manifest_path="", output_dir="out", filename="test",
                    segment_dir="clips", delete_sources=False, skip_signature_check=False, verify=True)
-    report, path = run(**request, after="上游已完成")
+    result = run(**request, after="上游已完成")
+    report, path = result["result"]
+    assert result["ui"] == preview(Path(path), root)
     assert "16" in report and Path(path) == root / "out/test.mp4"
     first = Path(path).read_bytes()
     verify_join(path)
@@ -146,7 +172,7 @@ def check(root):
     (root / "list.json").write_text(silent, "utf8")
     for overrides in (dict(filename="silent.mp4", manifest_path="list.json"),
                       dict(filename="report_%Y%m%d", after=silent)):
-        _, output = run(**{**request, "verify": False, "manifest_json": "", **overrides})
+        _, output = run(**{**request, "verify": False, "manifest_json": "", **overrides})["result"]
         assert Path(output).is_file()
 
     # 任一失败不得留下半个输出文件或修改已有结果。不要把失败误判成重名拦截。
@@ -159,6 +185,30 @@ def check(root):
         dict(manifest_json=json.dumps({"segments": [red, "silent.mp4"]})),
         dict(delete_sources=True), dict(skip_signature_check=True),
     ]
+    # VHS 的先后顺序取自外层。内层是同一段的多份文件，封面、无声中间件可已被清理。
+    batches = [(True, [str((clips / name).with_suffix(".png")), str(clips / name)]) for name in (red, blue)]
+    assert module._vhs_segments(clips, batches) == [red, blue]
+    assert module._vhs_segments(clips, batches[::-1]) == [blue, red]
+    invalid.extend(dict(manifest_json="", after=entries) for entries in (
+        batches[:1], [], [batches[0], (False, batches[1][1])], [batches[0], (True, [])],
+        [batches[0], (True, [*batches[1][1], str(clips / red)])], [text, text],
+        [(True, [str(root / "other.png"), str(root / "other.mp4")]), batches[1]],
+    ))
+    invalid.append(dict(filename=["one", "two"]))
+    folder, report = director_case(root, clips, red, blue)
+    for alias in ("", "minimax_seg_export", "minimax_seg_export/latest",
+                  "minimax_seg_export\\latest", folder.relative_to(root).as_posix()):
+        assert module._director_segments(root, alias, report) == (folder, ["seg_0000.mp4", "seg_0001.mp4"])
+    newer = report.replace("seg_0001.mp4", "seg_0002.mp4").replace("seg_0000.mp4", "seg_0001.mp4")
+    assert module._director_segments(root, "", newer)[1] == ["seg_0001.mp4", "seg_0002.mp4"]
+    invalid.extend(dict(manifest_json="", segment_dir="", after=bad) for bad in (
+        report + "\nPartial run: output contains 1 re-generated clip(s) only.",
+        report + "\n" + report.splitlines()[2], report.replace("Segment 2/2:", "Segment 2/3:"),
+        report.replace("seg_0001.mp4", "seg_0002.mp4"), report.replace("2/2: mp4", "2/2: 一采 mp4"),
+        report.replace("seg_0001.mp4", "../seg_0001.mp4"), report.replace("1: mp4 updated", "2: mp4 updated"),
+        report.replace("seg_0001.mp4", "seg_0001_p2.mp4"),
+    ))
+    invalid.append(dict(manifest_json="", after=report, segment_dir="minimax_seg_export/other"))
     for case in invalid:
         try:
             run(**{**request, "filename": "blocked", **case})
@@ -173,7 +223,7 @@ def check(root):
 
 
 def cpu_check(root):
-    """随机用户与独立目录由 node_stars 创建，服务只允许加载仓库的兼容包。"""
+    """随机用户与独立目录由 node_stars 创建，仅加载仓库兼容包和固定版 VHS。"""
     import node_stars
 
     inputs, outputs = root / "input", root / "output"
@@ -199,7 +249,7 @@ def cpu_check(root):
                     return None
                 return json.load(response)
 
-        def queue(prompt, refusal=None, *, interrupt=False):
+        def queue(prompt, refusal=None, *, interrupt=False, node_id="2"):
             ticket = api("/prompt", {"prompt": prompt})
             assert not ticket.get("node_errors"), ticket.get("node_errors")
             key = ticket["prompt_id"]
@@ -228,7 +278,21 @@ def cpu_check(root):
                         ), status
                         return
                     assert status["status_str"] == "success" and status["completed"], status
-                    return job["outputs"]
+                    # 两个 API 均需记录同一份可直接下载的视频；不能只检查文字输出。
+                    history = job["outputs"]
+                    detail = api("/api/jobs/" + key)
+                    assert detail["id"] == key and detail["outputs"][node_id] == history[node_id]
+                    entry, = history[node_id]["gifs"]
+                    if "VHS_VideoCombine" not in {n["class_type"] for n in prompt.values()}:
+                        assert detail["preview_output"] == {**entry, "nodeId": node_id, "mediaType": "gifs"}
+                    path = outputs / entry["subfolder"] / entry["filename"]
+                    assert path.resolve().is_relative_to(outputs.resolve())
+                    # 后端会补上视频尺寸与时长，客户端只需四个受控字段。
+                    plain = {k: v for k, v in entry.items() if k != "metadata"}
+                    assert {"gifs": [plain]} == preview(path, outputs), entry
+                    with urlopen(node_stars.URL + "/view?" + urlencode(plain), timeout=15) as response:
+                        assert response.read() == path.read_bytes()
+                    return history
                 time.sleep(.25)
             raise TimeoutError("未收到隔离 CPU 任务的执行记录")
 
@@ -238,6 +302,7 @@ def cpu_check(root):
                               "MMAudioTimelineSampler"}, registered
         h3 = catalog["H3ConcatManifest"]
         assert h3["output_node"] and h3["output_name"] == ["report", "output_path"]
+        assert h3["is_input_list"] and catalog["VHS_VideoCombine"]["output"] == ["VHS_FILENAMES"]
         assert h3["input"]["optional"]["after"][0] == "*"
         # 真实接线传递 JSON，两个 PreviewAny 从执行历史中读回报告与成片路径。
         graph = {
@@ -263,6 +328,41 @@ def cpu_check(root):
         queue(graph, interrupt=True)
         assert list(target.parent.iterdir()) == [target] and target.read_bytes() == published
 
+        folder, report = director_case(outputs, clips, red, blue)
+        graph["1"]["inputs"]["value"] = report
+        graph["2"]["inputs"].update(filename="from_director", segment_dir="minimax_seg_export/latest")
+        rendered = queue(graph)
+        assert "16" in rendered["3"]["text"][0]
+        verify_join(outputs / "joined/from_director.mp4")
+        for i, name in enumerate((red, blue)):
+            assert (folder / f"seg_{i:04}.mp4").read_bytes() == originals[clips / name]
+
+        # 两个有序批次通过实际 VideoCombine 分别导出。每批含封面、无声 MP4 和带声成片，
+        # 最终必须只得到两个片段的 16 帧，保留声音，不能误把中间文件当成额外片段。
+        settings = {**graph["2"]["inputs"], "filename": "from_vhs", "segment_dir": "parts",
+                    "after": ["6", 0]}
+        vhs = queue({
+            "1": {"class_type": "EmptyImage", "inputs": {
+                "width": 64, "height": 48, "batch_size": 8, "color": 0xff0000}},
+            "2": {"class_type": "EmptyImage", "inputs": {
+                "width": 64, "height": 48, "batch_size": 8, "color": 0x0000ff}},
+            "3": {"class_type": "ImageBatch", "inputs": {"image1": ["1", 0], "image2": ["2", 0]}},
+            "4": {"class_type": "RebatchImages", "inputs": {"images": ["3", 0], "batch_size": 8}},
+            "5": {"class_type": "LoadAudio", "inputs": {"audio": red}},
+            "6": {"class_type": "VHS_VideoCombine", "inputs": {
+                "images": ["4", 0], "audio": ["5", 0], "frame_rate": 8, "loop_count": 0,
+                "filename_prefix": "parts/clip", "format": "video/h264-mp4", "pingpong": False,
+                "save_output": True, "pix_fmt": "yuv420p", "crf": 19, "save_metadata": False,
+                "trim_to_audio": False}},
+            "7": {"class_type": "H3ConcatManifest", "inputs": settings},
+        }, node_id="7")
+        assert len(vhs["6"]["gifs"]) == 2
+        assert all((outputs / item["subfolder"] / item["filename"]).is_file()
+                   and item["filename"].endswith("-audio.mp4") for item in vhs["6"]["gifs"])
+        combined = outputs / "joined/from_vhs.mp4"
+        assert vhs["7"]["gifs"][0]["filename"] == combined.name
+        verify_join(combined)
+
         # 将蓝片的 880 Hz 音轨送进红片。检查解码画面相同，音频主频已替换原来的 440 Hz。
         mux = queue({
             "1": {"class_type": "LoadAudio", "inputs": {"audio": blue}},
@@ -273,6 +373,7 @@ def cpu_check(root):
         })
         mixed = Path(mux["3"]["text"][0])
         assert mixed.parent == outputs and mixed.is_file()
+        assert mux["2"]["gifs"][0]["filename"] == mixed.name
 
         def video(path):
             return media("-i", path, "-map", "0:v:0", "-c:v", "copy", "-f", "h264", "-")
@@ -284,10 +385,11 @@ def cpu_check(root):
         crossings = sum(a <= 0 < b for a, b in zip(middle, middle[1:]))
         assert len(middle) == 38400 and abs(crossings / .8 - 880) < 5
         assert all(path.read_bytes() == data for path, data in originals.items())
-        print("h3_cpu registered=4 queued=5 interrupted=1 frames=16 order=red-blue collision=refused "
-              "delete=refused sources=unchanged mux=video-copy audio=880Hz", flush=True)
+        print("h3_cpu registered=4 queued=7 interrupted=1 frames=16 order=red-blue collision=refused "
+              "delete=refused sources=unchanged mux=video-copy audio=880Hz "
+              "director=2 vhs=2 history=match jobs=match view=bytes", flush=True)
 
-    node_stars.check(root, exercise, compat=True)
+    node_stars.check(root, exercise, compat=True, vhs=True)
 
 
 if __name__ == "__main__":

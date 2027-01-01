@@ -42,6 +42,21 @@ impl Query {
             .join(",")
     }
 
+    /// 自动运行没有人工复核缩略图的步骤。即使服务忽略查询里的分级，
+    /// 单选/部分选时也不接收未知分级。空选与全选沿用插件的不限规则。
+    fn allows_rating(&self, value: &V) -> bool {
+        if !self.ratings.contains(&true) || !self.ratings.contains(&false) {
+            return true;
+        }
+        match text(value).trim().to_ascii_lowercase().as_str() {
+            "g" | "general" | "safe" => self.ratings[0],
+            "s" | "sensitive" => self.ratings[1],
+            "q" | "questionable" => self.ratings[2],
+            "e" | "explicit" => self.ratings[3],
+            _ => false,
+        }
+    }
+
     pub(super) fn params(&self, base: &str, page: u32, detail: Option<&str>) -> Result<Url> {
         // 详情按唯一 ID 查询，不能再附加列表日期或起始页。
         let mut url = Url::parse(&format!("{base}/danbooru_gallery/posts"))?;
@@ -108,6 +123,7 @@ pub struct Post {
     pub(super) original: String,
     tags: [Vec<String>; 5],
 }
+#[derive(Clone)]
 pub struct Format {
     pub categories: [bool; 5],
     pub spaces: bool,
@@ -139,6 +155,23 @@ impl Format {
 }
 
 impl Post {
+    /// 手动页每帧都要计算绿色序号。只检查分类和可见字符，避免为每张图反复组装长文本。
+    pub(super) fn has_prompt(&self, fmt: &Format) -> bool {
+        self.tags.iter().enumerate().any(|(i, tags)| {
+            (fmt.categories[i] || !fmt.categories.contains(&true))
+                && tags.iter().any(|tag| {
+                    tag.chars()
+                        .any(|c| !c.is_whitespace() && (!fmt.spaces || c != '_'))
+                })
+        })
+    }
+
+    /// 固定版后端见到 image_url 就会读取原图。纯文本任务只允许两个必要字段，
+    /// 不能复用编辑时保存的完整图片对象或旧列表中的其他字段。
+    pub(super) fn prompt_only(&self, fmt: &Format) -> V {
+        json!({"post_id": self.id, "prompt": self.selection(fmt)["prompt"]})
+    }
+
     /// 去重发生在分类筛选之前，空分类集合与全选相同。只保存原图地址，
     /// 不能让缩略图在真正推理时悄悄替代原图。
     pub fn selection(&self, fmt: &Format) -> V {
@@ -332,12 +365,53 @@ pub fn search(
             };
             p.as_object_mut().context("无效条目")?.extend(item.clone());
         }
-        if let Some(post) = rules.parse(&p) {
+        if q.allows_rating(&p["rating"])
+            && let Some(post) = rules.parse(&p)
+        {
             out.push(post)
         }
     }
     // 有记录但全部被黑名单过滤时，仍允许翻页。只有后端确实返回空数组才到末页。
     Ok((out, !list(&data).is_empty()))
+}
+
+/// 每批从当前筛选起点取最多三页。只读帖子数据，不请求缩略图。输出仍交给
+/// 统一的列表抽取器按每轮种子无放回选择，不能提前消耗种子或恢复历史提示词。
+pub(super) fn candidates(
+    client: &Agent,
+    base: &str,
+    query: &Query,
+    format: &Format,
+    prompts_only: bool,
+    cancelled: impl Fn() -> bool,
+) -> Result<V> {
+    let first = query.filter.search()?.0;
+    let mut posts_seen = HashSet::new();
+    let mut urls = HashSet::new();
+    let mut entries = Vec::new();
+    for page in first..=first.saturating_add(2) {
+        ensure!(!cancelled(), "已取消抽取");
+        let (items, more) = search(client, base, query, page, &cancelled)?;
+        for post in items {
+            if !posts_seen.insert(post.id.clone()) || !urls.insert(post.original.clone()) {
+                continue;
+            }
+            let item = if prompts_only {
+                if !post.has_prompt(format) {
+                    continue;
+                }
+                post.prompt_only(format)
+            } else {
+                post.selection(format)
+            };
+            entries.push(item);
+        }
+        if !more {
+            break;
+        }
+    }
+    ensure!(!cancelled(), "已取消抽取");
+    Ok(json!({"selections": entries}))
 }
 
 pub fn thumbnail(client: &Agent, base: &str, p: &Post) -> Result<egui::ColorImage> {
@@ -356,6 +430,37 @@ pub fn thumbnail(client: &Agent, base: &str, p: &Post) -> Result<egui::ColorImag
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn board_draw_respects_rating_after_lookup() {
+        let mut query = Query::default();
+        assert!(query.allows_rating(&json!("g")));
+        assert!(query.allows_rating(&json!("safe")));
+        assert!(!query.allows_rating(&json!("sensitive")));
+        assert!(!query.allows_rating(&V::Null));
+        query.ratings = [false, true, true, false];
+        assert!(query.allows_rating(&json!("S")));
+        assert!(query.allows_rating(&json!("questionable")));
+        assert!(!query.allows_rating(&json!("explicit")));
+        query.ratings = [false; 4];
+        assert!(query.allows_rating(&V::Null));
+    }
+
+    #[test]
+    fn gallery_prompt_only_omits_image_but_editor_preserves_it() {
+        let post = Post {
+            id: "12".into(),
+            preview: "preview".into(),
+            original: "original".into(),
+            tags: [vec!["a".into()], vec![], vec![], vec!["___".into()], vec![]],
+        };
+        let mut fmt = Format::default();
+        assert!(!post.has_prompt(&fmt));
+        fmt.categories = [true, false, false, false, false];
+        assert!(post.has_prompt(&fmt));
+        assert_eq!(post.prompt_only(&fmt), json!({"post_id":"12","prompt":"a"}));
+        assert_eq!(post.selection(&fmt)["image_url"], "original");
+    }
+
     #[test]
     fn gallery_filters_media_and_tag_categories() {
         let rules = Rules {

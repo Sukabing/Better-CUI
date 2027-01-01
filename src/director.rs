@@ -16,6 +16,21 @@ const TRACK: usize = 11;
 const TOTAL: usize = 10;
 const LIMIT: usize = 100_000;
 
+/// 与导演后端的 plan.py 保持一致。旧工作流可能使用下划线字段和历史别名，
+/// 打开和预检只读，不主动把原始字段改成新的拼写。
+pub(crate) fn exports_segments(root: &V) -> bool {
+    let output = &root["output"];
+    let mode = ["exportMode", "export_mode"]
+        .iter()
+        .map(|k| text(&output[*k]))
+        .find(|s| !s.is_empty())
+        .unwrap_or_default();
+    matches!(
+        mode.to_ascii_lowercase().as_str(),
+        "segments" | "segment" | "per_segment" | "by_segment"
+    )
+}
+
 pub fn known(n: &V) -> bool {
     if n["type"] != CLASS {
         return false;
@@ -1008,6 +1023,29 @@ impl Editor {
         self.strip(ui);
         ui.add_space(6.);
         ui.horizontal_wrapped(|ui| {
+            // 所有当前可编辑的视频任务都支持这两种导出。切换只修改草稿，
+            // 不启动拼接、运行模型或碰触其他模式的素材及工作区。
+            let segments = exports_segments(&self.root);
+            ui.label("导出方式");
+            ui.add_enabled_ui(
+                self.root["output"].is_object() || self.root["output"].is_null(),
+                |ui| {
+                    for (label, value) in [("全部导出", false), ("分段导出", true)] {
+                        if ui.selectable_label(segments == value, label).clicked()
+                            && segments != value
+                        {
+                            let mode = json!(if value { "segments" } else { "all" });
+                            let output = &mut self.root["output"];
+                            if output.get("export_mode").is_some() {
+                                output["export_mode"] = mode.clone();
+                            }
+                            output["exportMode"] = mode;
+                            self.dirty = true;
+                        }
+                    }
+                },
+            );
+            ui.separator();
             let count = self.clips.len();
             if ui
                 .add_enabled(

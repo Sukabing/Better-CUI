@@ -1,6 +1,6 @@
 # MossJSONPage 分镜兼容节点
 
-当 ComfyUI 缺少 `MossJSONPage`，又希望保留八个输出端口及其连线时，可使用 [Better-CUI 兼容包](../integrations/better_cui_compat/)。它按 [Rust 分镜副本](../src/app/story/portable.rs) 的顺序生成单页文字提示词，逐格写入场景、构图、出场名单和台词。它不生成分格坐标，也不重现原插件的报告或版式算法。尚未与原插件对照画面效果。
+当 ComfyUI 缺少 `MossJSONPage`，又希望保留八个输出端口及其连线时，可使用 [Better-CUI 兼容包](../integrations/better_cui_compat/)。它按 [Rust 分镜副本](../src/app/story/portable.rs) 的顺序生成单页文字提示词，逐格写入场景、构图、出场名单和台词。它不生成分格坐标，也不重现原插件的报告或版式算法。样本中三个输入和八个输出的名称、顺序、类型与兼容声明一致。工作流没有记录原插件包名与版本，尚未对照原版画面效果。
 
 需要让工作流脱离兼容包运行时，参见[在编辑器中制作通用副本](json-page.md)。
 

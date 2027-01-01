@@ -72,6 +72,7 @@ mod relink_probe;
 pub(crate) mod reuse;
 mod reuse_probe;
 mod sections;
+pub(crate) mod segments;
 mod states;
 mod story;
 mod structured;
@@ -171,6 +172,7 @@ pub struct App {
     preview_choices: Option<outputs::Dialog>,
     mux: Option<mux::Dialog>,
     recovery: Option<recovery::Dialog>,
+    segments: Option<segments::Dialog>,
     branch_check: Option<branch_check::Dialog>,
     path_check: Option<path_check::Dialog>,
     board_probe: Option<usize>,
@@ -239,6 +241,7 @@ impl App {
             preview_choices: None,
             mux: None,
             recovery: None,
+            segments: None,
             branch_check: None,
             path_check: None,
             board_probe: None,
@@ -310,6 +313,7 @@ impl App {
         self.api_dialog = None;
         self.preview_choices = None;
         self.recovery = None;
+        self.segments = None;
         self.branch_check = None;
         self.path_check = None;
         // 搜索持有节点与分线下标，编辑图后必须重新定位源头。
@@ -1387,12 +1391,14 @@ impl App {
         let (base, tx) = (self.base.clone(), self.tx.clone());
         let previous_seeds = self.gallery.seeds.clone();
         let (tab, scope, prefix) = (self.tabs.id(), self.sub, self.canvas.prefix.clone());
-        let compile = |doc: &V, catalog: &V, ids: &[String]| {
-            if ids.is_empty() {
+        let compile = |doc: &V, catalog: &V, ids: &[String]| -> Result<V> {
+            let api = if ids.is_empty() {
                 prompt::compile(doc, catalog)
             } else {
                 prompt::compile_outputs(doc, catalog, ids)
-            }
+            }?;
+            segments::before_submit(&api, catalog)?;
+            Ok(api)
         };
         let compiled = (!first).then(|| compile(&doc, &self.catalog, &targets));
         std::thread::spawn(move || {
@@ -2356,6 +2362,7 @@ impl App {
             && self.api_dialog.is_none()
             && self.preview_choices.is_none()
             && self.mux.is_none()
+            && self.segments.is_none()
             && self.recovery.is_none()
             && self.branch_check.is_none()
             && self.path_check.is_none()
@@ -2427,6 +2434,7 @@ impl App {
             || self.api_dialog.is_some()
             || self.preview_choices.is_some()
             || self.mux.is_some()
+            || self.segments.is_some()
             || self.recovery.is_some()
             || self.branch_check.is_some()
             || self.path_check.is_some()
@@ -3023,6 +3031,7 @@ impl App {
                         ui.close();
                     }
                 }
+                self.segments_button(ui);
                 if ui.add_enabled(!self.working() && !crate::media::internal_only(),Button::new("合并视频与音轨…"))
                     .on_disabled_hover_text("请等待当前操作完成，并允许使用外部 FFmpeg")
                     .clicked(){
@@ -3403,6 +3412,10 @@ impl App {
             .clicked()
         {
             self.sync_triggers(idx);
+        }
+        if class == crate::h3::MANIFEST && self.catalog[&class]["category"] == "Better-CUI/compat" {
+            self.segments_button(ui);
+            ui.weak("仅拼接已有输出时请新建拼接工作流。自动拼接要求导演台分段导出并完整运行。");
         }
         if crate::upload::media_field(&class).is_some() {
             ui.add_enabled_ui(!self.busy && self.reconnect.is_none(), |ui| {
@@ -4619,6 +4632,7 @@ impl App {
         }
         self.api_window(&ctx);
         self.mux_window(&ctx);
+        self.segments_window(&ctx);
         self.recovery_window(&ctx);
         self.branch_window(&ctx);
         self.timing_window(&ctx);

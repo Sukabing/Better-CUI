@@ -199,7 +199,7 @@ pub(crate) fn prepare(source: &V, catalog: &V) -> Result<CopyPlan> {
                 changes.push(
                     concat!(
                         "H3 兼容节点保留源片段。运行前核对后端输出目录和有序分段清单。",
-                        "没有明确清单时拼接会停止。"
+                        "导演台请选择分段导出并完整运行。已有片段可用「文件 → 按顺序拼接视频…」。"
                     )
                     .into(),
                 );

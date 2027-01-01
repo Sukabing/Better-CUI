@@ -16,7 +16,13 @@ use std::{
     },
 };
 
+// 只由运行按钮创建，不接受工作流属性或历史记录恢复的自动提交授权。
+enum Automatic {
+    Waiting,
+    Ready(V),
+}
 enum Message {
+    Candidates(V),
     Page(Vec<Post>, bool),
     Thumb(usize, Option<egui::ColorImage>),
     Failure,
@@ -33,6 +39,7 @@ impl Drop for Request {
 
 /// 仅由用户点击运行触发。不会从工作流属性恢复这一授权。
 struct Run {
+    prompts_only: bool,
     id: String,
     repeat: usize,
     front: bool,
@@ -46,6 +53,7 @@ struct Run {
 
 pub struct Picker {
     run: Option<Run>,
+    automatic: Option<Automatic>,
     pub slot: usize,
     pub(crate) conversion: Option<super::conversion::Plan>,
     base: String,
@@ -84,6 +92,7 @@ impl Picker {
         Self {
             slot,
             run: None,
+            automatic: None,
             conversion: None,
             saved: (slot == super::conversion::SELECTION).then(|| Settings::read(node)),
             loaded: false,
@@ -111,7 +120,7 @@ impl Picker {
     /// 浏览已保存的条件不等于同意联网。保持补全关闭，直到显式搜索。
     pub(crate) fn for_run(
         &mut self,
-        n: &V,
+        (n, links): (&V, &V),
         repeat: usize,
         front: bool,
         number: usize,
@@ -139,6 +148,7 @@ impl Picker {
         self.format.categories = settings.categories;
         self.loaded = true;
         self.run = Some(Run {
+            prompts_only: super::draw::prompts_only(n, links),
             id: key(&n["id"]),
             repeat,
             front,
@@ -160,24 +170,28 @@ impl Picker {
             count: count as usize,
             seed: v[2].as_u64().context("种子无效")?,
         });
-        self.status = "核对分级与条件后点击「搜索图片」".into();
+        self.status = "核对分级后可直接抽取，或先搜索预览".into();
         Ok(())
     }
 
-    /// 页面按原图地址去重，与 write_items 顺序一致。返回首轮抽中的网格下标，
-    /// 不能把网格下标误当作去重后的候选位置。
+    /// 先按原图地址去重，再按本次提示词分类排空。预览标号和确认写入共用同一顺序，
+    /// 否则空提示词被剔除后，种子可能选到与绿色序号不一致的条目。
+    fn page_indices(&self, prompts_only: bool) -> Vec<usize> {
+        let mut seen = std::collections::HashSet::new();
+        self.items
+            .iter()
+            .enumerate()
+            .filter(|(_, p)| seen.insert(p.original.as_str()))
+            .filter_map(|(i, p)| (!prompts_only || p.has_prompt(&self.format)).then_some(i))
+            .collect()
+    }
+
     fn run_picks(&self) -> Option<Vec<usize>> {
         let plan = self.run.as_ref()?;
         if !self.page_ready() {
             return None;
         }
-        let mut seen = std::collections::HashSet::new();
-        let index: Vec<_> = self
-            .items
-            .iter()
-            .enumerate()
-            .filter_map(|(i, p)| seen.insert(p.original.as_str()).then_some(i))
-            .collect();
+        let index = self.page_indices(plan.prompts_only);
         if index.len() < plan.count {
             return None;
         }
@@ -303,10 +317,53 @@ impl Picker {
         });
     }
 
+    /// 本次点击授权先查询再提交。等待期间锁定查询选项，取消后丢弃接收端，
+    /// 防止晚到的结果写入下一次运行。手动预览流程仍要求每一张缩略图可用。
+    fn start_draw(&mut self, ctx: &Context) -> Result<()> {
+        let plan = self.run.as_ref().context("需要先发起运行")?;
+        self.query.filter.search()?;
+        let prompts_only = plan.prompts_only;
+        let (query, format) = (self.query.clone(), self.format.clone());
+        let (base, ctx) = (self.base.clone(), ctx.clone());
+        self.hints.dismiss();
+        self.active = None;
+        self.items.clear();
+        self.textures.clear();
+        self.failed = 0;
+        let (tx, rx) = mpsc::sync_channel(1);
+        let cancelled = Arc::new(AtomicBool::new(false));
+        self.request = Some(Request {
+            rx,
+            cancelled: cancelled.clone(),
+        });
+        self.automatic = Some(Automatic::Waiting);
+        std::thread::spawn(move || {
+            let stop = || cancelled.load(Ordering::Relaxed);
+            let result =
+                posts::candidates(&backend::http(), &base, &query, &format, prompts_only, stop);
+            // 网络错误可能包含查询参数，状态栏不显示站点、地址和标签。
+            let _ = tx.send(result.map_or(Message::Failure, Message::Candidates));
+            ctx.request_repaint();
+        });
+        Ok(())
+    }
+
     fn poll(&mut self, ctx: &Context) {
         let Some(job) = &self.request else { return };
         loop {
             match job.rx.try_recv() {
+                Ok(Message::Candidates(data)) => {
+                    let available = list(&data["selections"]).len();
+                    if let Some(run) = &self.run
+                        && available >= run.count
+                    {
+                        self.automatic = Some(Automatic::Ready(data));
+                    } else {
+                        self.automatic = None;
+                        self.status =
+                            format!("筛选后只剩 {available} 项，未提交。请调整条件或数量。");
+                    }
+                }
                 Ok(Message::Page(page, more)) => {
                     self.has_next = more;
                     self.textures = vec![None; page.len()];
@@ -329,10 +386,15 @@ impl Picker {
                     }
                 }
                 Ok(Message::Failure) => {
+                    self.automatic = None;
                     self.status = "查询失败，请检查插件、站点与网络后重试。".into()
                 }
                 Err(mpsc::TryRecvError::Empty) => return,
                 Err(mpsc::TryRecvError::Disconnected) => {
+                    if matches!(self.automatic, Some(Automatic::Waiting)) {
+                        self.automatic = None;
+                        self.status = "抽取中断，未提交。".into();
+                    }
                     self.request = None;
                     return;
                 }
@@ -361,7 +423,24 @@ impl Picker {
     }
 
     pub fn apply_page(&self, raw: &mut V) -> Result<usize> {
+        if let Some(Automatic::Ready(data)) = &self.automatic {
+            ensure!(self.run.is_some(), "抽取窗口已关闭");
+            *raw = V::String(data.to_string());
+            return Ok(list(&data["selections"]).len());
+        }
         ensure!(self.page_ready(), "请先搜索并核对完整页面");
+        if let Some(plan) = &self.run
+            && plan.prompts_only
+        {
+            let rows = self.page_indices(true);
+            ensure!(rows.len() >= plan.count, "有效提示词不足，请调整分类或数量");
+            let entries: Vec<_> = rows
+                .iter()
+                .map(|&i| self.items[i].prompt_only(&self.format))
+                .collect();
+            *raw = V::String(serde_json::json!({"selections":entries}).to_string());
+            return Ok(rows.len());
+        }
         self.write_items(raw, true, self.items.iter())
     }
 
@@ -475,6 +554,7 @@ impl Picker {
 
     /// 在模态框内显示写入错误，避免状态栏被遮挡后看不出失败原因。
     pub fn failed_write(&mut self, e: &anyhow::Error) {
+        self.automatic = None;
         self.status = e.to_string();
     }
 
@@ -485,6 +565,16 @@ impl Picker {
         let modal = egui::Modal::new(egui::Id::unique("board-picker")).show(ctx, |ui| {
             let width = (ctx.content_rect().width() - 56.).clamp(280., 850.);
             ui.set_width(width);
+            if let Some(mode) = &self.automatic {
+                ui.heading("正在按条件抽取…");
+                ui.spinner();
+                if ui.button("取消运行").clicked() {
+                    result = Outcome::Cancel;
+                } else if matches!(mode, Automatic::Ready(_)) {
+                    result = Outcome::RunPage;
+                }
+                return;
+            }
             ui.horizontal_wrapped(|ui| {
                 if let Some(plan)=&self.run {
                     ui.heading("本批次图库抽取");
@@ -501,7 +591,7 @@ impl Picker {
                 if self.run.is_none(){self.query_buttons(ui,&mut result);}
             });
             if self.run.is_some(){
-                ui.colored_label(C::LIGHT_YELLOW,"后端仅支持固定列表。搜索会经后端访问站点，本批次按种子从当前页抽取。");
+                ui.colored_label(C::LIGHT_YELLOW,"搜索经后端访问站点。可先预览一页再确认，或按下方条件直接抽取。");
                 ui.weak("候选与搜索设置仅进入本批次历史和输出元数据。原列表不变，排队成功后照常推进种子。");
             }
             if let Some(plan)=self.conversion {
@@ -588,7 +678,7 @@ impl Picker {
                 self.start(ctx, page);
             }
             let picks=self.run_picks();
-            let height = ((ctx.content_rect().height() - if running {410.}else{350.}).clamp(100., if running {320.}else{435.})-hint_height).max(36.);
+            let height = ((ctx.content_rect().height() - if running {450.}else{350.}).clamp(100., if running {320.}else{435.})-hint_height).max(36.);
             let cols = ((width - 12.) / 145.).floor().max(1.) as usize;
             let w = (width - 14. - (cols - 1) as f32 * ui.spacing().item_spacing.x) / cols as f32;
             egui::ScrollArea::vertical()
@@ -679,14 +769,24 @@ impl Picker {
                 } else {
                     ui.weak("完整加载后将标出首轮结果。更改搜索条件后需重新搜索。");
                 }
+                let direct = if plan.number == plan.total {"按条件抽取并运行"} else {"按条件抽取，继续下一节点"};
+                let note = if plan.prompts_only {"两种运行方式均仅提交提示词，不下载原图。手动搜索会加载缩略图。"} else {"按整图接线判断，两种运行方式均会下载抽中的原图，即使只运行部分分支。"};
+                let mut start = false;
+                ui.horizontal_wrapped(|ui|{
+                    start = ui.add_enabled(self.request.is_none(),egui::Button::new(direct)).clicked();
+                    ui.weak("联网取最多 3 页，本批按种子抽取，不预览。");
+                });
                 ui.horizontal_wrapped(|ui|{
                     let action=if plan.number==plan.total {"确认抽取并运行"}else{"确认本页，继续下一节点"};
                     if ui.add_enabled(picks.is_some(),egui::Button::new(action).fill(C::from_rgb(40,90,178))).clicked(){
                         result=Outcome::RunPage;
                     }
                     if ui.button("取消运行").clicked(){result=Outcome::Cancel;}
-                    ui.weak("取消会丢弃本批次全部临时候选。");
+                    ui.weak(note);
                 });
+                if start && let Err(e) = self.start_draw(ctx) {
+                    self.status = e.to_string();
+                }
                 return;
             }
             let summary = if let Some(first) = self.chosen.values().next() {

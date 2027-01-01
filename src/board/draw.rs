@@ -5,6 +5,26 @@ use super::*;
 const KEY: &str = "better_cui_gallery_draw";
 const VERSION: &str = "list-v1";
 
+/// 仅当输出索引与边表都排除图片消费者时，才可省略图片地址。
+/// 即使只执行部分输出，也保守检查整图，避免历史恢复时出现缺图的分支。
+pub(super) fn prompts_only(n: &V, links: &V) -> bool {
+    let images = &n["outputs"][0]["links"];
+    if !(images.is_null() || images.as_array().is_some_and(Vec::is_empty)) {
+        return false;
+    }
+    let mut prompts = false;
+    for edge in list(links)
+        .iter()
+        .filter(|l| key(slot(l, 1)) == key(&n["id"]))
+    {
+        if !matches!(port(edge, 2), Ok(1)) {
+            return false;
+        }
+        prompts = true;
+    }
+    prompts
+}
+
 pub(crate) fn requested(n: &V) -> bool {
     n["type"] == CLASS && n["properties"].get(KEY).is_some()
 }
@@ -183,5 +203,20 @@ mod tests {
                 assert_eq!(all, (0..len).collect::<Vec<_>>());
             }
         }
+    }
+    #[test]
+    fn board_draw_prompt_needs_no_image_consumers() {
+        let mut n = json!({"id":1,"outputs":[{"links":null},{"links":[2]}]});
+        let mut links = json!([[2, 1, 1, 9, 0, "STRING"]]);
+        assert!(prompts_only(&n, &links));
+        assert!(!prompts_only(&n, &json!([])));
+        n["outputs"][0]["links"] = json!([3]);
+        assert!(!prompts_only(&n, &links));
+        n["outputs"][0]["links"] = json!([]);
+        links
+            .as_array_mut()
+            .unwrap()
+            .push(json!([3, 1, 0, 10, 0, "IMAGE"]));
+        assert!(!prompts_only(&n, &links));
     }
 }

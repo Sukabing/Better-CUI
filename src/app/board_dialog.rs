@@ -290,7 +290,7 @@ impl App {
         self.open_board(idx, conversion::SELECTION);
         let mut dialog = self.board_dialog.take().context("无法打开图库")?;
         dialog.picker.for_run(
-            &dialog.original,
+            (&dialog.original, &self.doc["links"]),
             prep.batch.remaining + 1,
             prep.batch.front,
             step + 1,
@@ -411,4 +411,88 @@ impl App {
             }
         }
     }
+}
+
+/// 仅由 scripts/compat/board_live.py 创建的回环夹具触发。检查直接抽取从真实
+/// 按钮到后端回执的完整路径，不能把缓存的 ShowText 或旧列表当作搜索结果。
+#[cfg(test)]
+#[test]
+#[ignore = "需要独立 18221 合成图库"]
+fn board_draw_direct_live() -> Result<()> {
+    use super::tests::{gesture, text_control, tick};
+    let module = std::env::var("BETTER_CUI_BOARD_LIVE")?;
+    ensure!(
+        module.starts_with("better_board_draw_"),
+        "需要专用的图库测试服务"
+    );
+    let base = "http://127.0.0.1:18221";
+    let cat = backend::catalog(base)?;
+    ensure!(
+        cat[board::CLASS]["python_module"] == format!("custom_nodes.{module}"),
+        "不是本次启动的合成图库"
+    );
+    for prompts_only in [true, false] {
+        let ctx = egui::Context::default();
+        let mut doc = parse(include_str!("../../examples/board-branches.json"))?;
+        if prompts_only {
+            // 只有 prompts 端口接预览。删去其他分支，避免空白图冒充图库结果。
+            doc["nodes"] = json!([doc["nodes"][0], doc["nodes"][2]]);
+            doc["nodes"][0]["outputs"][0]["links"] = V::Null;
+            doc["links"] = json!([doc["links"][1]]);
+        }
+        let mut app = App::new(doc, None, base.into());
+        app.event(&ctx, Event::Catalog(cat.clone()));
+        app.repeats = 2;
+        let original = app.doc.clone();
+        app.start(true);
+        for _ in 0..4 {
+            tick(&ctx, &mut app, vec![]);
+        }
+        assert_eq!(app.serial, 0);
+        assert!(app.board_dialog.is_some(), "{}", app.status);
+        let pos = text_control(&ctx, &mut app, "按条件抽取并运行", 0.);
+        gesture(&ctx, &mut app, pos, pos);
+        let start = std::time::Instant::now();
+        while app.board_dialog.is_some() {
+            ensure!(start.elapsed() < Duration::from_secs(20), "自动抽取未完成");
+            std::thread::sleep(Duration::from_millis(10));
+            tick(&ctx, &mut app, vec![]);
+        }
+        let mut texts = Vec::new();
+        let mut colors = Vec::new();
+        let mut queued = 0;
+        while app.working() {
+            let event = app.rx.recv_timeout(Duration::from_secs(25))?;
+            if let Event::Run(seq, ev) = &event {
+                match ev.as_ref() {
+                    Event::Queued(_) => queued += 1,
+                    Event::Text(id, t) if id == "3" => texts.push((*seq, t.clone())),
+                    Event::Output(id, img, _, _) if id == "2" => {
+                        colors.push((*seq, img.pixels()[0]))
+                    }
+                    _ => {}
+                }
+            }
+            app.event(&ctx, event);
+        }
+        texts.sort_by_key(|(seq, _)| *seq);
+        colors.sort_by_key(|(seq, _)| *seq);
+        assert_eq!(queued, 2, "{}", app.status);
+        assert_eq!(texts.len(), 2);
+        assert_eq!(texts[0].1, r"test series, tree \(leaf\)");
+        assert_eq!(texts[1].1, "test series, blue sky");
+        if prompts_only {
+            assert!(colors.is_empty());
+        } else {
+            assert_eq!(colors.len(), 2);
+            assert_eq!(colors[0].1, C::from_rgb(75, 150, 100));
+            assert_eq!(colors[1].1, C::from_rgb(80, 141, 204));
+        }
+        let mut expected = original;
+        expected["nodes"][0]["widgets_values"][2] = json!(44);
+        prompt::sync_named(&mut expected["nodes"][0], &cat[board::CLASS]);
+        assert_eq!(app.doc, expected);
+        println!("board_direct prompt_only={prompts_only} tasks=2 seed=42,43 next=44 text=match");
+    }
+    Ok(())
 }

@@ -20,9 +20,9 @@
 
 本机工作流中的版本标记分别对应 [841b307 的节点源码](https://github.com/kijai/ComfyUI-MMAudio/blob/841b307095f3cdc448d940a5787bc36706e49f1d/nodes.py)和 [8eaeb72 的节点源码](https://github.com/kijai/ComfyUI-MMAudio/blob/8eaeb72edc3aaf2059b57f2d96a1f6f689f19ae2/nodes.py)。这两份上游文件的四个注册节点和控件顺序相同。它们均未注册 `MMAudioTimelineSampler` 和 `MMAudioMuxToSource`。仅凭工作流的版本标记，无法确认本机扩展的实现。
 
-[旧版时间线恢复](timeline-recovery.md)和[保存字段编辑](saved-controls.md)仍独立处理这两个定制类型。原图保持不变。可在时段编辑器中主动[创建标准节点试听副本](audio-standard.md)，按段落取帧、采样和拼接，单独预览音频。需要提供定制版本的后端声明及模型，才能验证完整执行。
+[旧版时间线恢复](timeline-recovery.md)和[保存字段编辑](saved-controls.md)仍独立处理这两个定制类型。原图保持不变。可在时段编辑器中主动[创建标准节点试听副本](audio-standard.md)，按段落取帧、采样和拼接，单独预览音频。安装[可选兼容节点](mmaudio-mux.md)后也能让时间线直接调用标准采样器，输出独立音轨或混流成片。真实小模型的[隔离复测方法](mmaudio-real.md)与下方的原版界面对照相互独立。
 
-[测试数据](mmaudio-test.txt)覆盖原版新建控件、源文档和浏览器重存执行图、Rust 指针操作与隐藏窗口。隔离环境只加载声明，不执行模型推理。只在受控的合成样例中对比提示词和文件名。本机工作流仅在内存里核对字段、绘制和检查结构。
+[界面对照](mmaudio-test.txt)覆盖原版新建控件、源文档和浏览器重存执行图、Rust 指针操作与隐藏窗口。这套测试只加载声明，不执行模型推理。只在受控的合成样例中对比提示词和文件名。本机工作流仅在内存里核对字段、绘制和检查结构。
 
 ## 复测
 

@@ -130,7 +130,7 @@ class Mux(unittest.TestCase):
     def mux(self, **overrides):
         args = dict(audio=self.audio, source_video="子目录/test clip.mp4", output_name="测试",
                     audio_bitrate="192k", keep_original_audio=False, inputs=self.inputs, outputs=self.outputs)
-        return Path(mma._mux(**(args | overrides)))
+        return Path(mma._mux(**(args | overrides))[0])
 
     def tearDown(self):
         self.assertEqual(hashlib.sha256(self.source.read_bytes()).digest(), self.original)
@@ -152,6 +152,32 @@ class Mux(unittest.TestCase):
             if keep:
                 self.assertEqual(channels[2]["disposition"]["default"], 0)
                 self.assertEqual(decode(path, 1).abs().max(), 0)
+
+    def test_history_preview(self):
+        # 下游路径与 UI 文件描述分开。实际调用节点并核对成片，防止绝对路径进入预览字段。
+        folders = SimpleNamespace(get_input_directory=lambda: self.inputs,
+                                  get_output_directory=lambda: self.outputs)
+        with patch.dict(sys.modules, {"folder_paths": folders}):
+            node = mma.MMAudioMuxToSource()
+            self.assertTrue(node.OUTPUT_NODE)
+            result = node.mux(self.audio, "子目录/test clip.mp4", "preview", "192k")
+        path = Path(result["result"][0])
+        self.assertEqual(path.parent, self.outputs)
+        self.assertTrue(path.is_file())
+        self.assertEqual(result["ui"], {"gifs": [{
+            "filename": path.name, "subfolder": "", "type": "output", "format": "video/mp4",
+        }]})
+
+    def test_h264_preview(self):
+        # 原夹具使用 MPEG-4 Part 2。另测 H.264，确认仍会提供 VHS 的具体格式。
+        source = self.inputs / "avc.mp4"
+        ffmpeg("-i", self.source, "-an", "-c:v", "libx264", source)
+        folders = SimpleNamespace(get_input_directory=lambda: self.inputs,
+                                  get_output_directory=lambda: self.outputs)
+        with patch.dict(sys.modules, {"folder_paths": folders}):
+            result = mma.MMAudioMuxToSource().mux(self.audio, source.name, "avc", "192k")
+        self.assertEqual(result["ui"]["gifs"][0]["format"], "video/h264-mp4")
+        self.assertEqual(video_hash(Path(result["result"][0])), video_hash(source))
 
     def test_no_original_audio(self):
         silent = self.inputs / "video.mp4"

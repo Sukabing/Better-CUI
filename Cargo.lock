@@ -27,6 +27,7 @@ dependencies = [
  "rayon-core",
  "rfd",
  "rodio",
+ "serde",
  "serde_json",
  "softbuffer",
  "symphonia-codec-aac",

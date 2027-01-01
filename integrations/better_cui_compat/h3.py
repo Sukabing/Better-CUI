@@ -1,7 +1,7 @@
-"""H3ConcatManifest 的保守兼容实现。只接受显式的有序 MP4 清单。
+"""H3ConcatManifest 的保守兼容实现。支持显式清单、导演完整分段报告和有序的 VHS 成片。
 
 节点接口来自保存的画布，清单格式来自 examples/saved-controls.json。
-没有原插件的私有协议，因此不从目录、时间戳或普通报告文本推断片段顺序。
+导演与 VHS 适配仅识别已核对的上游格式，不从目录、时间戳或普通报告推断顺序。
 """
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
@@ -40,9 +40,85 @@ def _path(root, name):
     return resolved
 
 
+def _director_segments(root, segment_dir, report):
+    """只采信执行器本轮明确列出的终稿。第 i/N 行的 i 决定拼接位置。
+
+    上游 19b6a73 的文件编号从 0 开始，后续版改为从 1 开始。仅校验全组使用同一
+    规则，不枚举目录，也不以文件编号推断缺失的报告项。latest 只表示本次上游报告。
+    """
+    _require(len(report) <= _LIMIT and len(report.encode("utf8")) <= _LIMIT, "导演报告过大")
+    lines = report.splitlines()
+    marker = "Segment mp4 export dir: "
+    directories = [Path(line[len(marker):]) for line in lines if line.startswith(marker)]
+    _require(lines.count("Execution path: ComfyUI official MiniMax H3") == 1 and
+             len(directories) == 1 and not any(line.startswith("Partial run:") for line in lines),
+             "需要完整运行的导演分段报告")
+    folder = directories[0]
+    _require(folder.parent == root / "minimax_seg_export" and
+             re.fullmatch(r"[0-9]{8}_[0-9]{6}(?:_[0-9]{3})?", folder.name),
+             "导演输出目录与服务端不匹配")
+    selected = segment_dir.replace("\\", "/").removesuffix("/") if segment_dir else ""
+    _require(segment_dir not in ("/", "\\") and selected in
+             ("", "minimax_seg_export", "minimax_seg_export/latest", f"minimax_seg_export/{folder.name}"),
+             "segment_dir 与本次导演输出目录不一致")
+    _require(_path(root, f"minimax_seg_export/{folder.name}") == folder, "导演目录不能重定向")
+
+    total = offset = None
+    by_index = {}
+    updates = []
+    for line in lines:
+        if not line.startswith("Segment "):
+            continue
+        if ": mp4 updated after continuity trim" in line:
+            # 连续性修剪会回写上一段终稿，回执不能作为新段重复计入。
+            update = re.fullmatch(r"Segment ([1-9][0-9]?): mp4 updated after continuity trim → (.+)", line)
+            _require(update, "无法核对导演的片段修剪记录")
+            updates.append((int(update[1]), Path(update[2])))
+        if ": mp4 saved" not in line:
+            continue  # 忽略一采、精修各轮以及进度描述
+        match = re.fullmatch(r"Segment ([1-9][0-9]?)/([1-9][0-9]?): mp4 saved → (.+)", line)
+        _require(match, "导演片段保存记录格式不符")
+        index, count, path = int(match[1]), int(match[2]), Path(match[3])
+        _require(index <= count <= 64 and total in (None, count) and index not in by_index,
+                 "导演分段编号重复、总数不一致或超限")
+        number = re.fullmatch(r"seg_([0-9]{4})\.mp4", path.name)
+        _require(path.parent == folder and number, "导演片段不属于本轮终稿")
+        delta = index - int(number[1])
+        _require(delta in (0, 1) and offset in (None, delta), "导演终稿序号与报告不一致")
+        total, offset = count, delta
+        by_index[index] = path
+    _require(total and len(by_index) == total, "导演报告缺少完整的分段终稿")
+    _require(all(by_index.get(i) == p for i, p in updates), "导演修剪记录与终稿不符")
+    return folder, [by_index[i].name for i in range(1, total + 1)]
+
+
+def _vhs_segments(base, batches):
+    """VHS 的内层列表是同一段的封面、无声视频及可选的混音成片，不是片段序列。
+
+    只按 ComfyUI 映射给出的外层列表顺序取每份最后一项。按固定版 VideoCombine
+    的同名规则校验整组路径，但不要求被 VHS 清理的中间文件仍然存在。
+    """
+    _require(2 <= len(batches) <= 64, "需要 2 至 64 份按顺序排列的 VHS 输出")
+    relative = []
+    for item in batches:
+        _require(isinstance(item, tuple) and len(item) == 2 and item[0] is True,
+                 "只接受已保存的 VHS 输出，不能使用临时片段")
+        files = item[1]
+        _require(isinstance(files, list) and len(files) in (2, 3) and
+                 all(isinstance(f, str) and f for f in files), "VHS 片段未完成或格式不符")
+        cover = Path(files[0])
+        _require(cover.is_absolute() and cover.is_relative_to(base) and cover.suffix == ".png" and
+                 Path(files[1]) == cover.with_suffix(".mp4") and
+                 (len(files) == 2 or Path(files[2]) == cover.with_name(cover.stem + "-audio.mp4")),
+                 "VHS 输出目录、同名封面或成片路径不匹配")
+        # 不直接打开外部绝对路径。回到相对名后交给与 JSON 清单相同的目录边界检查。
+        relative.append(Path(files[-1]).relative_to(base).as_posix())
+    return relative
+
+
 def _manifest(root, manifest_path, manifest_json, after):
     # after 是通用依赖端口。显式填写清单时只用它控制依赖顺序，
-    # 两项都为空时，只接受上游明确返回的同格式 JSON，不将报告解释为路径。
+    # 两项都为空时，只接受上游明确返回的同格式 JSON，不将普通报告解释为路径。
     _require(not (manifest_path and manifest_json), "清单路径和正文只能填写一项")
     if manifest_path:
         source = _path(root, manifest_path)
@@ -211,7 +287,19 @@ class H3ConcatManifest:
     RETURN_TYPES = ("STRING", "STRING")
     RETURN_NAMES = ("report", "output_path")
     OUTPUT_NODE = True
-    FUNCTION = "concat"
+    # ComfyUI 默认会为列表逐项调用节点，产生多个互相覆盖的目标。
+    # 这里一次接收全部上游值，只允许 after 携带有序的多份 VHS 输出。
+    INPUT_IS_LIST = True
+    FUNCTION = "collect"
+
+    def collect(self, after=None, **widgets):
+        for key, value in widgets.items():
+            if isinstance(value, list):
+                _require(len(value) == 1, "拼接设置必须是单值")
+                widgets[key] = value[0]
+        if isinstance(after, list) and len(after) == 1 and isinstance(after[0], str):
+            after = after[0]
+        return self.concat(after=after, **widgets)
 
     @classmethod
     def INPUT_TYPES(cls):
@@ -240,10 +328,19 @@ class H3ConcatManifest:
         _check(deadline)
         import folder_paths
         root = Path(folder_paths.get_output_directory()).resolve(strict=True)
-        names = _manifest(root, manifest_path, manifest_json, after)
-        base = _path(root, segment_dir) if segment_dir else root
+        supplied = manifest_path or manifest_json
+        if (not supplied and isinstance(after, str) and not after.lstrip().startswith("{")
+                and "Segment mp4 export dir: " in after):
+            base, names = _director_segments(root, segment_dir, after)
+        else:
+            base = _path(root, segment_dir) if segment_dir else root
+            if not supplied and isinstance(after, list):
+                names = _vhs_segments(base, after)
+            else:
+                names = _manifest(root, manifest_path, manifest_json, after)
         clips = [_path(base, name) for name in names]
-        _require(all(p.is_file() and p.suffix.lower() == ".mp4" for p in clips),
+        _require(all(p == base / name.replace("\\", "/") and p.is_file() and p.suffix.lower() == ".mp4"
+                     for name, p in zip(names, clips)),
                  "找不到指定的 MP4 片段")
         dest = _path(root, output_dir) if output_dir else root
         _require(isinstance(filename, str) and filename and not re.search(r"[/\\]|%(?![YmdHMS])", filename),
@@ -266,7 +363,11 @@ class H3ConcatManifest:
                 os.link(staged, target)
             except OSError:
                 raise RuntimeError("发布失败，请检查重名、目录权限和硬链接支持") from None
-        return f"已拼接 {len(clips)} 段，共 {frames} 帧，保留所有源文件", str(target)
+        # 沿用 VideoCombine 的预览字段。公开历史只需相对位置，绝对路径保留在执行端口。
+        report = f"已拼接 {len(clips)} 段，共 {frames} 帧，保留所有源文件"
+        preview = {"filename": target.name, "subfolder": "/".join(dest.relative_to(root).parts),
+                   "type": "output", "format": "video/h264-mp4"}
+        return {"ui": {"gifs": [preview]}, "result": (report, str(target))}
 
 
 NODE_CLASS_MAPPINGS = {"H3ConcatManifest": H3ConcatManifest}
