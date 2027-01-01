@@ -2096,6 +2096,7 @@ impl Canvas {
             for j in 0..rows {
                 let k = keys.get(j).map(String::as_str).unwrap_or("");
                 if extensions::hidden(k)
+                    || (k == "branch_names" && crate::graph::branch::active(n))
                     || (crate::boxes::known(n) && matches!(k, "editor_state" | "last_incoming"))
                     || prompt::spec(meta, k)[1]["hidden"] == true
                     || director.is_some()

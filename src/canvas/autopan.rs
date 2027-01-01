@@ -32,7 +32,7 @@ fn axis(pos: f32, min: f32, max: f32) -> f32 {
 /// 原版按 requestAnimationFrame 步进。CPU 窗口可能每秒重绘数百次，使用
 /// 60 Hz 基准，避免帧率、窗口遮挡、暂停或机器休眠引起速度突变和长距离补跑。
 #[derive(Default)]
-pub(super) struct Clock {
+pub(crate) struct Clock {
     due: Option<f64>,
 }
 
@@ -66,7 +66,16 @@ impl Clock {
                     && i.pointer.latest_pos().is_some()
                     && !i.key_pressed(Key::Escape)
             });
-        if !active || !pos.is_finite() || !viewport.is_positive() {
+        if !active {
+            self.reset();
+            return Vec2::ZERO;
+        }
+        self.hover(ctx, viewport, pos)
+    }
+
+    /// 跟随光标添加节点时不需要按住鼠标，与普通拖动共用边界和计时规则。
+    pub(crate) fn hover(&mut self, ctx: &Context, viewport: Rect, pos: Pos2) -> Vec2 {
+        if !pos.is_finite() || !viewport.is_positive() {
             self.reset();
             return Vec2::ZERO;
         }

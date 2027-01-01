@@ -273,6 +273,7 @@ impl App {
         self.inline = None;
         self.group_edit = None;
         self.search = None;
+        self.search_placement = None;
         self.finder = None;
         self.path_check = None;
         self.ports = None;

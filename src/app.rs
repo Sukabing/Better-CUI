@@ -198,6 +198,7 @@ pub struct App {
     board_dialog: Option<board_dialog::BoardDialog>,
     upgrade_rules: Option<upgrades::Dialog>,
     search: Option<picker::Picker>,
+    search_placement: Option<picker::Placement>,
     node_library: picker::shelf::Shelf,
     search_weights: backend::SearchWeights,
     weight_request: u64,
@@ -270,6 +271,7 @@ impl App {
             board_dialog: None,
             upgrade_rules: None,
             search: None,
+            search_placement: None,
             node_library: Default::default(),
             search_weights: Default::default(),
             weight_request: 0,
@@ -342,6 +344,7 @@ impl App {
         self.path_check = None;
         // 搜索持有节点与分线下标，编辑图后必须重新定位源头。
         self.search = None;
+        self.search_placement = None;
         self.report = None;
         self.geometry = None;
         self.dirty = None;
@@ -378,6 +381,7 @@ impl App {
             self.widget = None;
             self.group_edit = None;
             self.search = None;
+            self.search_placement = None;
             return;
         }
         self.navigate(None);
@@ -411,6 +415,7 @@ impl App {
             self.canvas.prefix = None;
         }
         self.search = None;
+        self.search_placement = None;
     }
     pub fn open_viewer(&mut self) -> Result<()> {
         self.node_library.cancel();
@@ -2104,6 +2109,7 @@ impl App {
                     self.widget = None;
                     self.group_edit = None;
                     self.search = None;
+                    self.search_placement = None;
                     self.canvas.prefix = child;
                 } else if let Some(id) = self.canvas.preview_key(n)
                     && self.gallery.nodes.contains_key(&id)
@@ -4486,7 +4492,13 @@ impl App {
         // 同一批输入中可能既有提交快捷键又有切页。延后执行的文本命令
         // 必须留在原文档，不能误运行刚切到的工作流。
         let command_owner = self.tabs.id();
-        let (save_text, run_text) = if self.manage_preferences(&ctx) {
+        // 确认和取消只交给放置状态机，禁止同时触发工具栏、删除选区或切页。
+        let placing_search = self.placing_search();
+        if placing_search {
+            ui.visuals_mut().disabled_alpha = 1.;
+            ui.disable();
+        }
+        let (save_text, run_text) = if placing_search || self.manage_preferences(&ctx) {
             (None, None)
         } else {
             let commands = self.inline_commands(&ctx);
@@ -4729,12 +4741,16 @@ impl App {
             .frame(egui::Frame::NONE)
             .show(ui, |ui| {
                 let viewport = ui.available_rect_before_wrap();
-                self.minimap.consume_scroll(ui, viewport);
+                if placing_search {
+                    self.update_placement(&ctx, viewport);
+                } else {
+                    self.minimap.consume_scroll(ui, viewport);
+                }
                 let drop = self
                     .models
                     .released(&ctx, viewport)
                     .filter(|(_, pos)| !self.minimap.covers(viewport, *pos));
-                let placing = self.placing_node();
+                let placing = placing_search || self.placing_node();
                 let g = graph(&self.doc, self.sub);
                 let layout = self.geometry.get_or_insert_with(|| {
                     let mut layout =
@@ -4759,7 +4775,7 @@ impl App {
                     &self.gallery,
                     (&self.active, self.progress),
                 );
-                for action in actions {
+                for action in actions.into_iter().filter(|_| !placing_search) {
                     if let Err(e) = self.action(action) {
                         self.status = e.to_string();
                     }
@@ -4926,7 +4942,10 @@ fn kj_hint(ui: &mut Ui, class: &str, key: &str, value: &V) {
 /// 编辑原始 JSON 值，避免种子经过 f64 时丢失 53 位以上的有效位。
 fn edit_widget(ui: &mut Ui, k: &str, v: &mut V, spec: &V) {
     let opts = crate::controls::options(k, spec);
-    if !opts.is_empty()
+    if opts.is_empty() && spec[1]["widgetType"] == "COMFY_BRANCH_SELECTOR" {
+        // 没有已接线的分支时保留工作流中的旧选择，禁止在文本框输入不存在的名称。
+        ui.weak("请先连接分支输入");
+    } else if !opts.is_empty()
         && ["read_only", "disabled", "hidden", "forceInput"]
             .iter()
             .any(|k| spec[1][*k] == true)

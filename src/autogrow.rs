@@ -248,6 +248,18 @@ pub fn after_links(g: &mut V, prior: &V, catalog: &V) {
         } else {
             adjust(n, old, &groups, reserved)
         };
+        // 缩短时只跟随原先的自动高度，不覆盖用户手动拉高的尺寸。
+        // 重新计算短名及空端口的 MatchType 必须晚于压缩，否则旧名称会跟着边前移。
+        if branch::active(n) && branch::schema(meta) {
+            let height = 18 + 20 * list(&n["inputs"]).len();
+            if let Some(size) = n["size"].as_array_mut()
+                && size.len() == 2
+                && size[1].as_f64() == Some((18 + 20 * list(&old["inputs"]).len()) as f64)
+            {
+                size[1] = json!(height);
+            }
+            branch::refresh(n);
+        }
         if let Some(map) = map {
             changes.insert(id, map);
         }

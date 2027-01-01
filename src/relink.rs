@@ -160,6 +160,7 @@ fn move_input(g: &mut V, old: Endpoint, end: Endpoint, node: V, ty: V) -> Result
     if let (Some(idx), slot) = end {
         loop_ports::check(g, idx, slot, &ty)?;
         match_switch::check(&g["nodes"][idx], slot, &ty)?;
+        branch::check(&g["nodes"][idx], slot, &ty)?;
     }
     attach_input(g, end, id, ty);
     Ok(())
@@ -220,6 +221,7 @@ fn move_output(
         if let (Some(idx), slot) = dst {
             loop_ports::check(g, idx, slot, ty)?;
             match_switch::check(&g["nodes"][idx], slot, ty)?;
+            branch::check(&g["nodes"][idx], slot, ty)?;
         }
         attach_input(g, dst, id.clone(), ty.clone());
     }

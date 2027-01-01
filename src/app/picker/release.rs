@@ -12,7 +12,7 @@ pub(super) struct Release {
     pub(super) menu: bool,
     cancelled: bool,
     original: V,
-    moved: Vec<V>,
+    pub(super) moved: Vec<V>,
     list: Option<List>,
     category: Option<String>,
 }
@@ -134,7 +134,7 @@ impl App {
     /// 菜单插入以释放点作为节点原点，搜索则把选中的插槽对准释放点。
     /// 原版从已接输入移至新节点时替换旧边并生成新边号，不能先改动真实图。
     fn add_from_menu(&mut self, entry: &Entry, at: Pos2, start: LinkStart) -> Result<()> {
-        let (slot, _) = entry.port.context("未找到可连接的端口")?;
+        let slot = entry.port.context("未找到可连接的端口")?;
         self.place_entry(entry, at, Some((start, slot)), false)
     }
 

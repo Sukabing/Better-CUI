@@ -5,6 +5,7 @@ use serde_json::{Value as V, json};
 use std::{collections::HashSet, fs, io::Read, path::Path};
 
 mod audio;
+pub(crate) mod branch;
 mod ebml;
 mod isobmff;
 pub mod legacy;
@@ -428,6 +429,7 @@ pub fn detach_node_input(n: &mut V, i: usize) {
     }
     n["inputs"][i]["link"] = V::Null;
     match_switch::update(n, i, None);
+    branch::update(n, i, None);
 }
 
 /// LiteGraph 同一条边存三份。删除和替换都必须同步维护，避免浏览器重新打开后出现幽灵连线。
@@ -557,6 +559,7 @@ pub fn wire(g: &mut V, (a, o): Endpoint, (b, i): Endpoint) -> Result<()> {
     if let Some(idx) = b {
         loop_ports::check(g, idx, i, &ty)?;
         match_switch::check(&g["nodes"][idx], i, &ty)?;
+        branch::check(&g["nodes"][idx], i, &ty)?;
     }
     let src = endpoint_id(g, (a, o), true).clone();
     let dst = endpoint_id(g, (b, i), false).clone();
@@ -646,6 +649,7 @@ pub fn attach_input(g: &mut V, (b, i): Endpoint, id: V, ty: V) {
         }
         node["inputs"][i]["link"] = id;
         match_switch::update(node, i, Some(&ty));
+        branch::update(node, i, Some(&ty));
         if let Some(output) = loop_ports::output(node, i) {
             loop_ports::propagate(g, n, output, &ty);
         } else if resize_port(node, i) && matches!(text(&ty), "IMAGE" | "MASK") {

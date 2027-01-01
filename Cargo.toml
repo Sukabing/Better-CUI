@@ -21,6 +21,8 @@ softbuffer = "0.4"
 winit = "0.30"
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["preserve_order", "float_roundtrip", "raw_value"] }
+# 搜索常用列表用权重文件中的登记顺序，输入查询后才改用频率数值。
+indexmap = { version = "2", features = ["serde"] }
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp", "gif"] }
 png = "0.18"
 rfd = "0.15"

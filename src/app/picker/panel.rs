@@ -13,6 +13,7 @@ pub(super) struct Preview {
 impl Preview {
     pub(super) fn new(entry: &Entry, catalog: &V) -> Self {
         let mut node = entry.create(catalog, Pos2::ZERO);
+        placement::fit_search_node(&mut node, &catalog[&entry.class]);
         // 不借用当前文档的 ID、图库、上传队列或选中状态，避免预览复用已有输出。
         node["id"] = json!(1);
         let doc = json!({"nodes":[node],"links":[]});
@@ -281,7 +282,9 @@ impl facets::Filters {
             }
             changed |= ui
                 .checkbox(&mut self.expanded, "扩展检索")
-                .on_hover_text("也匹配英文后端标题、插件、来源和分类。拖线搜索始终包含端口信息。")
+                .on_hover_text(
+                    "同时匹配英文后端标题、插件、来源和分类，拖线时按端口分行并可搜索端口名。",
+                )
                 .changed();
             changed |= ui
                 .checkbox(&mut self.include_hidden, "显示弃用和开发节点")
@@ -313,10 +316,14 @@ impl Picker {
         let width = ui.available_width();
         let wide = width >= 640.;
         let height = ui.ctx().content_rect().height();
-        let details = width >= 880. && height >= 460.;
-        let hidden = self.filters.include_hidden;
+        let details = preview_enabled(ui.ctx()) && width >= 880. && height >= 460.;
+        if !details {
+            // 关闭右侧预览或缩成单栏后即可释放隔离画布和它缓存的节点布局。
+            self.preview = None;
+        }
+        let previous = (self.filters.include_hidden, self.filters.expanded);
         let mut changed = self.filters.bar(ui, wide);
-        if hidden != self.filters.include_hidden {
+        if previous != (self.filters.include_hidden, self.filters.expanded) {
             self.filters
                 .index(self.entries.as_deref().unwrap_or_default());
         }

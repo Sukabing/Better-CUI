@@ -426,6 +426,7 @@ fn blueprint_offline_picker() -> Result<()> {
         at: pos2(360., 460.),
         ..Default::default()
     };
+    picker.filters.expanded = true;
     picker.index_all(
         &app.catalog,
         &app.search_weights,
@@ -436,7 +437,7 @@ fn blueprint_offline_picker() -> Result<()> {
         .matches
         .iter()
         .filter(|&&i| entries[i].blueprint.is_some())
-        .map(|&i| entries[i].port.unwrap().0)
+        .map(|&i| entries[i].port.unwrap())
         .collect::<BTreeSet<_>>();
     ensure!(
         ports == BTreeSet::from([1, 2]),

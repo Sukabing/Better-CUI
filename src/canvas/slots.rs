@@ -101,7 +101,9 @@ impl Rows {
                 | "KSamplerSelect"
                 | "ManualSigmas"
                 | "ImageFromBatch"
-        ) {
+                | "WanSoundImageToVideoExtend"
+        ) || crate::graph::branch::active(n)
+        {
             Self {
                 first: TITLE + 16. + SLOT * count,
                 step: WIDGET,
@@ -190,7 +192,10 @@ impl Rows {
             // 单个无标签的文本框沿用独立的画布编辑器，最小高度与组合表单相同。
             return self.first - 10. + 50.;
         }
-        let rows = if n["type"] == "LoadImage" {
+        let rows = if crate::graph::branch::active(n) {
+            // 分支名数组与选择器一起序列化，画布上只占一个可见控件。
+            1
+        } else if n["type"] == "LoadImage" {
             2
         } else {
             fields.len()

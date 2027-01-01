@@ -115,14 +115,23 @@ fn legacy_route_picker_and_pointer() -> Result<()> {
     assert_eq!(node["type"], "Reroute");
     assert_eq!(node["outputs"][0]["type"], "IMAGE");
     assert_eq!(node["inputs"][0]["link"], 6);
+    // 搜索回车只进入跟随阶段。先左击固定，再从胶囊两侧的真实插座拖线，
+    // 避免把确认点击当成接线手势，或假设松线点总是新节点的输入圆心。
+    assert!(app.placing_search());
+    gesture(&ctx, &mut app, end, end);
+    assert!(!app.placing_search());
+    assert_eq!(app.undo.len(), 1);
+    let layout = crate::canvas::Geometry::new(app.g(), &app.catalog, &[]);
+    let input = layout.socket_position(6, false, 0).unwrap();
+    let output = layout.socket_position(6, true, 0).unwrap();
     let (offset, z) = app.camera();
     let drag = |app: &mut App, from: Pos2, to: Pos2| {
         gesture(&ctx, app, from * z + offset, to * z + offset);
     };
-    drag(&mut app, pos2(416., 120.), pos2(628., 177.));
+    drag(&mut app, output, pos2(628., 177.));
     assert_eq!(app.g()["nodes"][4]["inputs"][1]["link"], 7);
     let before = app.doc.clone();
-    drag(&mut app, pos2(222., 449.), pos2(360., 120.));
+    drag(&mut app, pos2(222., 449.), input);
     assert!(app.g()["nodes"][4]["inputs"][1]["link"].is_null());
     assert_eq!(app.g()["nodes"][6]["outputs"][0]["type"], "MASK");
     verify_links(app.g())?;

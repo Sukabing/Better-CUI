@@ -130,6 +130,7 @@ fn configure(n: &mut V, m: &V, input: &V) -> Result<()> {
         crate::models::stack::restore(n, input)?;
     }
     crate::autogrow::restore(n, m, input);
+    branch::restore(n, input)?;
     crate::moss::refresh(n, m, false);
     prompt::sync_named(n, m);
     let keys = prompt::names(n, m);
@@ -431,6 +432,7 @@ fn restore_inner(api: &V, catalog: &V, mut ids: Option<&mut HashMap<String, Stri
             entries[to].0
         );
         match_switch::check(dest, port, &ty)?;
+        branch::check(dest, port, &ty)?;
         let id = json!(i + 1);
         let link = json!([id, source["id"], slot, dest["id"], port, ty]);
         doc["links"].as_array_mut().unwrap().push(link);

@@ -4,6 +4,15 @@ use super::*;
 use crate::app::tests::{gesture, tick};
 use egui::{Context, Event as Input, Modifiers, pos2};
 
+mod insert_reference;
+mod rank_reference;
+
+#[test]
+#[ignore = "由 scripts/compat/search_rank_reference.py 提供原版搜索快照"]
+fn browser_search_rank() -> Result<()> {
+    rank_reference::verify()
+}
+
 /// 底层画布同样绘制 images 和 MASK。只匹配弹窗范围内最上层的完整控件文本。
 fn control(ctx: &Context, a: &mut App, label: &str) -> Pos2 {
     let raw = egui::RawInput {
@@ -108,6 +117,61 @@ fn picker_dynamic_types() {
     assert_eq!(info.outputs, ["IMAGE", "MASK", "LATENT", "STRING"]);
 }
 
+/// 鼠标选择结果的松开事件不能透传为放置确认，关闭预览也不能影响落点。
+#[test]
+fn picker_mouse_follow_and_preview() -> Result<()> {
+    let (ctx, mut app) = setup()?;
+    set_preview(&ctx, false);
+    tick(&ctx, &mut app, vec![Input::Text("reverse colors".into())]);
+    tick(&ctx, &mut app, vec![]);
+    assert!(app.search.as_ref().unwrap().preview.is_none());
+    let row = control(&ctx, &mut app, "First");
+    gesture(&ctx, &mut app, row, row);
+    assert!(app.placing_search() && app.search.is_none());
+    let node = &app.g()["nodes"][6];
+    let [x, y] = pair(&node["pos"]);
+    let initial = pos2(x + pair(&node["size"])[0] * 0.5, y - 10.);
+    assert!(initial.distance(app.canvas.world(row)) < 0.01);
+    let destination = pos2(650., 384.);
+    tick(&ctx, &mut app, vec![Input::PointerMoved(destination)]);
+    let node = &app.g()["nodes"][6];
+    let [x, y] = pair(&node["pos"]);
+    let pointer = pos2(x + pair(&node["size"])[0] * 0.5, y - 10.);
+    assert!(pointer.distance(app.canvas.world(destination)) < 0.01);
+    let space = |pressed| Input::Key {
+        key: Key::Space,
+        physical_key: None,
+        pressed,
+        repeat: false,
+        modifiers: Modifiers::NONE,
+    };
+    let shifted = destination + vec2(35., 30.);
+    tick(
+        &ctx,
+        &mut app,
+        vec![space(true), Input::PointerMoved(shifted)],
+    );
+    let frozen = pair(&app.g()["nodes"][6]["pos"]);
+    assert!(pos2(x, y).distance(frozen.into()) < 0.01);
+    let delta = vec2(20., 15.);
+    tick(
+        &ctx,
+        &mut app,
+        vec![space(false), Input::PointerMoved(shifted + delta)],
+    );
+    let expected = pos2(x, y) + delta / app.canvas.zoom;
+    assert!(expected.distance(pair(&app.g()["nodes"][6]["pos"]).into()) < 0.01);
+    gesture(&ctx, &mut app, shifted + delta, shifted + delta);
+    assert!(!app.placing_search());
+    let after = app.doc.clone();
+    tick(&ctx, &mut app, vec![Input::PointerMoved(pos2(500., 300.))]);
+    assert_eq!(app.doc, after);
+    assert_eq!(app.undo.len(), 1);
+    app.history(false);
+    assert_eq!(app.doc, app.saved);
+    Ok(())
+}
+
 #[test]
 fn picker_alias_category_click_and_undo() -> Result<()> {
     let (ctx, mut a) = setup()?;
@@ -147,6 +211,8 @@ fn picker_index_reference() -> Result<()> {
     let p = a.search.as_mut().unwrap();
     let weights = backend::search_weights(&base)?;
     ensure!(weights.contains_key("LoadImage"), "前端频率资源不可用");
+    // 此脚本直接对照完整的搜索服务，弹窗前 64 项由 rank_reference 单独验证。
+    p.modal = false;
     p.index(&catalog, &weights);
     let mut snapshot = json!({"nodes":{},"queries":{}});
     for e in p.entries.as_ref().unwrap() {

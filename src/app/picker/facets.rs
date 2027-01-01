@@ -1,7 +1,7 @@
 //! 节点目录搜索。发现候选时枚举动态控件的所有分支，真正连线仍由画布默认
 //! 实例的可见插槽校验。不能把隐藏或互斥的端口直接当作可连接目标。
 use super::*;
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, HashSet};
 
 #[derive(Default)]
 pub(super) struct Info {
@@ -192,16 +192,21 @@ impl Filters {
         let mut sets: [BTreeSet<String>; 3] = Default::default();
         self.tree.clear();
         self.count = 0;
+        let mut last_class = None;
         for entry in entries {
             let n = &entry.info;
             if n.hidden && !self.include_hidden {
                 continue;
             }
+            // 同一个类的端口在索引里连续排列。默认按类计数，扩展检索才按端口分行。
+            if !self.expanded && last_class == Some(&entry.class) {
+                continue;
+            }
+            last_class = Some(&entry.class);
             self.count += 1;
             sets[0].extend(n.inputs.iter().cloned());
             sets[1].extend(n.outputs.iter().cloned());
             sets[2].insert(n.source.clone());
-            // 计数单位与结果列表相同。拖线模式下一种节点可以有多个匹配端口。
             let mut category = n.category.as_str();
             while !category.is_empty() {
                 *self.tree.entry(category.into()).or_default() += 1;
@@ -272,18 +277,21 @@ impl Entry {
                 _ => {}
             }
         }
-        // 拖线仍需区分同一节点的多个端口。普通搜索默认只查原版的三个文字字段。
-        let use_metadata = filters.expanded || self.port.is_some() || self.info.source == "本地";
+        // 原版查类名、标题和别名。端口和分类仅在主动展开时匹配，
+        // 否则查 destination 会把 ImageCompositeMasked 的输入名误作节点名。
+        let use_metadata = filters.expanded || self.info.source == "本地";
         let mut score = info.names.rank(
             query,
             use_metadata.then_some(self.keywords.as_str()),
             self.frequency,
         )?;
-        if query.empty() && self.info.source == "本地" {
-            // 常用度表不含便签、分线和共用参数。无输入时它们仍放在其他未排名后端节点之前。
+        if query.empty() && self.info.source == "本地" && self.frequency == 0. {
+            // 离线目录没有权重时，仍能从默认列表找到本地节点。
             score.3 = 0;
         }
-        Some((weak, score, self.wildcard))
+        // 拖线等价于原版隐式类型筛选。仅凭 * 兼容的类排在所有显式命中之后，
+        // 即使它的名字完全匹配，也不能抢在有真实同类型端口的类之前。
+        Some((weak || self.wildcard, score, self.wildcard))
     }
 }
 
@@ -291,6 +299,29 @@ impl Picker {
     pub(super) fn filter(&mut self) {
         let entries = self.entries.as_deref().unwrap_or_default();
         let query = search::Query::new(&self.query.trim().to_lowercase());
+        self.row = 0;
+        self.scroll = true;
+        let default_list = self.modal
+            && !self.filters.expanded
+            && !self.filters.include_hidden
+            && !self.filters.active()
+            && query.facets.is_empty();
+        // 已输入关键词或拖线自带类型过滤时，默认列表最多显示 64 项。
+        // 双击空白尚未输入时优先使用后端常用表，表中没有已注册类时
+        // 退回完整的本地目录，确保离线键盘浏览也能到达最后一项。
+        let browse_catalog = self.source.is_none() && query.empty();
+        if default_list && browse_catalog {
+            let mut top: Vec<_> = entries
+                .iter()
+                .enumerate()
+                .filter_map(|(i, e)| e.top_index.map(|pos| (pos, i)))
+                .collect();
+            if !top.is_empty() {
+                top.sort_unstable();
+                self.matches = top.into_iter().take(64).map(|(_, i)| i).collect();
+                return;
+            }
+        }
         // 在筛选时一次计算排序键，避免排序比较函数重复扫描目录与动态类型。
         let mut ranked: Vec<_> = entries
             .iter()
@@ -298,9 +329,20 @@ impl Picker {
             .filter_map(|(i, e)| e.rank(&self.filters, &query).map(|r| (r, i)))
             .collect();
         ranked.sort_unstable();
-        self.matches = ranked.into_iter().map(|(_, i)| i).collect();
-        self.row = 0;
-        self.scroll = true;
+        // 同类同分保留声明顺序的第一个兼容端口，通配不会遮住后面的精确端口。
+        // 先合并再限制行数，避免多输入节点挤走其他结果。
+        let merge = self.modal && self.source.is_some() && !self.filters.expanded;
+        let mut seen = HashSet::new();
+        self.matches = ranked
+            .into_iter()
+            .map(|(_, i)| i)
+            .filter(|&i| !merge || seen.insert(entries[i].class.as_str()))
+            .take(if default_list && !browse_catalog {
+                64
+            } else {
+                usize::MAX
+            })
+            .collect();
     }
 }
 

@@ -106,6 +106,9 @@ fn initial_control(name: &str, s: &V) -> Option<&'static str> {
 /// 旧工作流没有把普通控件列入 inputs。在线优先使用后端的声明顺序，
 /// 离线则读取端口中的 widget 信息。seed 后的生成策略只属于前端。
 pub fn names(n: &V, meta: &V) -> Vec<String> {
+    if crate::graph::branch::active(n) && (meta.is_null() || crate::graph::branch::schema(meta)) {
+        return vec!["branch".into(), "branch_names".into()];
+    }
     if n["type"] == crate::primitive::CLASS {
         return crate::primitive::names(n);
     }
@@ -442,6 +445,7 @@ pub fn create(class: &str, m: &V, pos: [f32; 2]) -> V {
         port["type"] = json!("IMAGE,MASK");
         node["outputs"][0]["type"] = json!("*");
     }
+    crate::graph::branch::initialize(&mut node, m);
     crate::graph::match_switch::initialize(&mut node, m);
     crate::graph::loop_ports::initialize(&mut node, m);
     crate::kj::initialize(&mut node);
@@ -951,6 +955,10 @@ impl<'a> Compiler<'a> {
             if !v.is_null() || explicit_null() {
                 input[k] = extensions::serialize(class, k, v);
             }
+        }
+        // 分支名称是原版隐藏控件 getter 的实时结果，不能发送过期的序列化副本。
+        if crate::graph::branch::active(n) && crate::graph::branch::schema(m) {
+            input["branch_names"] = extensions::literal(json!(crate::graph::branch::choices(n)));
         }
         // 原版在加载和切换预设后重算只读摘要。后续的接线仍有最高优先级。
         if let Some(view) = crate::moss::View::read(n, m) {

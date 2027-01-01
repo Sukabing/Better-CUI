@@ -43,6 +43,15 @@ pub(super) fn gesture(ctx: &Context, a: &mut App, start: Pos2, end: Pos2) {
     tick(ctx, a, vec![button(end, false)]);
     tick(ctx, a, vec![]);
 }
+#[path = "ui_tests/branch.rs"]
+mod branch;
+
+#[test]
+#[ignore = "由 scripts/compat/branch_reference.py 提供隔离目录和原版操作表"]
+fn branch_reference() -> Result<()> {
+    branch::replay()
+}
+
 #[path = "ui_tests/camera.rs"]
 mod camera;
 #[path = "ui_tests/clone.rs"]
@@ -4052,6 +4061,10 @@ fn picker_drop(ctx: &Context, a: &mut App, start: Pos2, end: Pos2, query: &str) 
         gesture(ctx, a, start, end);
     }
     assert!(a.search.is_some(), "未打开搜索 {}", a.status);
+    // Pair 的多输入测试专门检查按端口选择，原版默认每个类只显示一项。
+    if query.starts_with("Pair") {
+        a.search.as_mut().unwrap().expand_ports();
+    }
     tick(ctx, a, vec![Input::Text(query.into())]);
 }
 
@@ -4068,14 +4081,10 @@ fn picker_drag_keyboard_undo() {
     assert_eq!(a.canvas.selected, [6]);
     assert_eq!(a.doc["nodes"][6]["inputs"][2]["link"], 6);
     assert_eq!(a.doc["nodes"][6]["inputs"][2]["name"], "right");
-    let layout = crate::canvas::Geometry::new(a.g(), &a.catalog, &[]);
-    assert!(
-        layout
-            .socket_position(6, false, 2)
-            .unwrap()
-            .distance(a.canvas.world(end))
-            < 0.01
-    );
+    let node = &a.doc["nodes"][6];
+    let [x, y] = pair(&node["pos"]);
+    let center = pos2(x + pair(&node["size"])[0] * 0.5, y - 10.);
+    assert!(center.distance(a.canvas.world(end)) < 0.01);
     assert_eq!(a.undo.len(), 1);
     verify_links(&a.doc).unwrap();
     let created = a.doc.clone();
@@ -4083,6 +4092,29 @@ fn picker_drag_keyboard_undo() {
     assert_eq!(a.doc, a.saved);
     a.history(true);
     assert_eq!(a.doc, created);
+}
+
+/// 临时放置不得截断原有的重做分支，也不能永久挤掉第 48 条历史。
+#[test]
+fn picker_cancel_keeps_history_branches() {
+    for reused in [false, true] {
+        let (ctx, mut app) = setup();
+        app.event(&ctx, Event::Catalog(picker_catalog()));
+        let (from, to) = (point(&app, 222., 15.), point(&app, 420., 116.));
+        app.undo = (0..48).map(|i| json!({"revision":i})).collect();
+        if reused {
+            app.undo[47] = app.doc.clone();
+        }
+        app.redo = vec![json!({"revision":49})];
+        let before = (app.doc.clone(), app.undo.clone(), app.redo.clone());
+        picker_drop(&ctx, &mut app, from, to, "Any");
+        find_shortcut(&ctx, &mut app, Key::Enter, Modifiers::NONE);
+        assert!(app.placing_search());
+        tick(&ctx, &mut app, vec![Input::PointerMoved(pos2(732., 540.))]);
+        find_shortcut(&ctx, &mut app, Key::Escape, Modifiers::NONE);
+        assert!(!app.placing_search());
+        assert_eq!((app.doc, app.undo, app.redo), before);
+    }
 }
 
 #[test]

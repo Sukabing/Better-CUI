@@ -54,14 +54,25 @@ pub(crate) struct Specs<'a> {
 
 impl<'a> Specs<'a> {
     pub fn read(node: &V, meta: &'a V) -> Self {
+        let mut extra = crate::vhs::extra_specs(node, meta);
+        // BranchNode 的下拉项取自本实例已接线的端口。后端声明仍为 STRING，
+        // 所以只给编辑器提供候选，避免改变 API 导出、输入类型或其他同名字段。
+        let selector = crate::graph::branch::active(node);
+        if selector {
+            let choices = crate::graph::branch::choices(node);
+            extra.push((
+                "branch".into(),
+                json!([choices,{"widgetType":"COMFY_BRANCH_SELECTOR"}]),
+            ));
+            extra.push(("branch_names".into(), json!(["ARRAY",{"hidden":true}])));
+        }
         Self {
             meta,
             // 没有目录时，弹窗、属性面板和拖动必须沿用相同的内置数值范围。
             // 已安装插件即便缺少某个字段，也不能从其他版本补造声明。
-            offline_numbers: meta
-                .is_null()
+            offline_numbers: (meta.is_null() && !selector)
                 .then(|| &crate::canvas::numbers::OFFLINE[text(&node["type"])]),
-            extra: crate::vhs::extra_specs(node, meta),
+            extra,
             layout: if crate::dynamic::enabled(meta) {
                 crate::dynamic::layout(node, meta)
             } else {
@@ -237,6 +248,9 @@ pub fn editor_meta<'a>(node: &V, catalog: &'a V) -> &'a V {
     let live = &catalog[class];
     if !live.is_null() {
         return live;
+    }
+    if crate::graph::branch::active(node) {
+        return &crate::graph::branch::META;
     }
     if crate::director::known(node) {
         return &crate::director::META;

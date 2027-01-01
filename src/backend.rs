@@ -125,7 +125,8 @@ pub fn replacements(base: &str) -> Result<V> {
     Ok(rules)
 }
 /// 同源前端提供的公共使用频率。API-only 部署可能没有静态资源，缺失时本地排序仍可用。
-pub type SearchWeights = std::collections::HashMap<String, f64>;
+/// 原版空白弹窗按 JSON 键顺序取前 64 个已注册类，不能用数值排序重建。
+pub type SearchWeights = indexmap::IndexMap<String, f64>;
 pub fn search_weights(base: &str) -> Result<SearchWeights> {
     let agent = transport::agent(Duration::from_secs(3));
     let mut weights: SearchWeights = agent

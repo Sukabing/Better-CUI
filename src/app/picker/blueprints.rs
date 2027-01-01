@@ -223,7 +223,9 @@ fn extract(app: &App) -> Result<V> {
     )
 }
 
-type Items = BTreeMap<String, Arc<Blueprint>>;
+// 同分候选沿用 /global_subgraphs 的登记顺序。全局 ID 由服务器路径产生，
+// 用 ID 排序会让相同的蓝图安装在不同目录后改变搜索次序。
+type Items = indexmap::IndexMap<String, Arc<Blueprint>>;
 #[derive(Default)]
 struct Batch {
     items: Items,
@@ -262,6 +264,28 @@ pub(super) struct Library {
 }
 
 impl Library {
+    /// 回放只使用同一隔离服务导出的内置蓝图，不访问当前连接或用户蓝图库。
+    /// 沿用在线路径的 JSON 解析、边界修复、代理控件与别名，避免伪造简化端口。
+    #[cfg(test)]
+    pub(super) fn from_reference(rows: &V) -> Result<Self> {
+        let mut library = Self::default();
+        let items = rows
+            .as_object()
+            .context("搜索快照缺少内置蓝图，请重新采集")?;
+        ensure!(!items.is_empty(), "搜索快照的内置蓝图为空");
+        for (id, row) in items {
+            let (key, bp) = Blueprint::read(client::Source {
+                key: id.clone(),
+                name: text(&row["name"]).to_owned(),
+                info: row["info"].clone(),
+                doc: parse(text(&row["data"]))?,
+                user: false,
+            })?;
+            library.items.insert(key, bp);
+        }
+        Ok(library)
+    }
+
     fn request(&mut self, save: Option<(String, V)>) {
         let Some((base, user)) = self.scope.clone() else {
             return;

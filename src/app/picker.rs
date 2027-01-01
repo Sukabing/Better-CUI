@@ -5,6 +5,8 @@ use crate::canvas::{Geometry, LinkStart};
 use std::sync::Arc;
 mod blueprints;
 mod facets;
+mod placement;
+pub(super) use placement::{Placement, follow, preview_enabled, set_follow, set_preview};
 mod panel;
 mod release;
 mod search;
@@ -67,14 +69,18 @@ struct Entry {
     detail: String,
     keywords: String,
     frequency: f64,
-    // 相对节点 pos 的实际端口坐标。含 widget 的行高和普通输入行高可能不同。
-    port: Option<(usize, Pos2)>,
+    // 静态资源登记位置独立于频率，空查询与输入文字时分别使用两者。
+    top_index: Option<usize>,
+    // 目标槽位在确认前已经筛好。初始位置由搜索起点和节点宽度决定。
+    port: Option<usize>,
     wildcard: bool,
     info: Arc<facets::Info>,
 }
 
 #[derive(Default)]
 pub(super) struct Picker {
+    // 节点库与弹窗复用索引，但分类浏览需要完整列表，不受弹窗结果上限约束。
+    modal: bool,
     at: Pos2,
     source: Option<Source>,
     release: Option<release::Release>,
@@ -103,6 +109,7 @@ impl Picker {
     pub(super) fn weights_arrived(&mut self, weights: &backend::SearchWeights) {
         for entry in self.entries.iter_mut().flatten() {
             entry.frequency = weights.get(&entry.class).copied().unwrap_or_default();
+            entry.top_index = weights.get_index_of(&entry.class);
         }
     }
     #[cfg(test)]
@@ -126,6 +133,7 @@ impl Picker {
             let mut info = facets::Info::new(meta, category, class);
             info.names = search::Names::new(class, name, &info.aliases);
             let frequency = weights.get(class).copied().unwrap_or_default();
+            let top_index = weights.get_index_of(class);
             let info = Arc::new(info);
             let localized = category
                 .split('/')
@@ -146,6 +154,7 @@ impl Picker {
                     name: name.into(),
                     detail: localized,
                     frequency,
+                    top_index,
                     keywords: keywords.to_lowercase(),
                     port: None,
                     wildcard: false,
@@ -173,9 +182,9 @@ impl Picker {
                     continue;
                 }
                 let geometry = layout.get_or_insert_with(|| Geometry::new(&g, catalog, &[]));
-                let Some(anchor) = geometry.socket_position(0, out, i) else {
+                if geometry.socket_position(0, out, i).is_none() {
                     continue;
-                };
+                }
                 let detail = format!(
                     "{} {}   ·   {}    {}",
                     if out { "输出" } else { "输入" },
@@ -190,7 +199,8 @@ impl Picker {
                     keywords: format!("{keywords} {detail}").to_lowercase(),
                     detail,
                     frequency,
-                    port: Some((i, anchor)),
+                    top_index,
+                    port: Some(i),
                     wildcard: matches!(ty, "" | "*" | "0"),
                     info: info.clone(),
                 });
@@ -233,22 +243,15 @@ impl Picker {
         self.entries = Some(entries);
         self.filter();
     }
+    #[cfg(test)]
     fn choose(&self, app: &mut App) -> Result<()> {
-        let e = &self.entries.as_ref().context("节点目录尚未加载")?[self.matches[self.row]];
-        let mut pos = self.at;
-        let connection = match (&self.source, e.port) {
-            (Some(src), Some((i, anchor))) => {
-                pos -= anchor.to_vec2();
-                Some((src.start, i))
-            }
-            _ => None,
-        };
-        if let Some(release) = &self.release
-            && let Some((start, _)) = connection
-        {
-            release.validate(app.g(), start)?;
-        }
-        app.insert_entry(e, pos, connection)
+        self.accept(app, &egui::Context::default())
+    }
+
+    #[cfg(test)]
+    pub(super) fn expand_ports(&mut self) {
+        self.filters.expanded = true;
+        self.filter();
     }
 
     /// 单行输入框处理 Enter 时会交出焦点。先取走列表命令，即使没有匹配项
@@ -383,6 +386,7 @@ impl App {
         // 结束画布内编辑，避免上一处文本框收到搜索框的 Ctrl+Enter。
         self.widget = None;
         self.search = Some(Picker {
+            modal: true,
             at,
             source,
             release: None,
@@ -413,7 +417,7 @@ impl App {
         self.place_entry(e, pos, connection, true)
     }
 
-    /// 搜索会选中新节点，松线菜单则保留选区。蓝图展开也走同一条接线路径，
+    /// 跟随光标时选中新节点，关闭跟随或从松线菜单添加时保留选区。蓝图也走同一条接线路径，
     /// 避免从分类面板添加蓝图时遗漏换线规则，或产生多余的子图历史。
     fn place_entry(
         &mut self,
@@ -608,7 +612,15 @@ impl App {
             }
             ctx.request_repaint();
         } else if dialog.inner {
-            if let Err(e) = picker.choose(self) {
+            // 键盘选择沿用搜索触发点。鼠标选行时原版以松开主键时的位置开始跟随，
+            // 这里须先做屏幕到世界坐标的转换，避免下一次移动时在两处之间跳跃。
+            if !enter
+                && follow(ctx)
+                && let Some(pointer) = ctx.input(|i| i.pointer.interact_pos())
+            {
+                picker.at = self.canvas.world(pointer);
+            }
+            if let Err(e) = picker.accept(self, ctx) {
                 self.status = e.to_string();
             }
             ctx.request_repaint();

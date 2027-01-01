@@ -45,6 +45,8 @@ fn display_settings_roundtrip_and_runtime_overrides() -> Result<()> {
         },
         reverse_link: true,
         park_on_ctrl: true,
+        follow_cursor: false,
+        node_preview: false,
         mode: 0,
         zoom: 1.35,
         quick: false,
@@ -505,5 +507,32 @@ fn check_link_extension(
     app.load_preferences(&ctx, &path);
     assert!(!enabled(&ctx));
     assert!(other_enabled(&ctx));
+    Ok(())
+}
+
+/// 原版搜索两项开关默认开启。设置只写窗口配置，不随工作流导出。
+#[test]
+fn picker_follow_and_preview() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("search.json");
+    let (ctx, mut app) = setup();
+    let original = app.doc.clone();
+    app.load_preferences(&ctx, &path);
+    assert!(crate::app::picker::follow(&ctx));
+    assert!(crate::app::picker::preview_enabled(&ctx));
+    app.shortcut_panel.begin_settings(&ctx);
+    click_setting(&ctx, &mut app, "搜索设置...");
+    tick(&ctx, &mut app, vec![Event::Text("节点搜索".to_owned())]);
+    click_setting(&ctx, &mut app, "搜索添加后跟随光标");
+    assert!(!crate::app::picker::follow(&ctx));
+    assert!(crate::app::picker::preview_enabled(&ctx));
+    click_setting(&ctx, &mut app, "显示搜索节点预览");
+    app.save_preferences(&ctx);
+    let (next, mut restored) = setup();
+    restored.load_preferences(&next, &path);
+    assert!(!crate::app::picker::follow(&next));
+    assert!(!crate::app::picker::preview_enabled(&next));
+    assert_eq!(app.doc, original);
+    assert!(app.undo.is_empty());
     Ok(())
 }

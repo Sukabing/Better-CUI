@@ -27,6 +27,10 @@ pub(super) struct Values {
     reverse_link: bool,
     #[serde(rename = "BetterCUI.ParkOnCtrl")]
     park_on_ctrl: bool,
+    #[serde(rename = "Comfy.NodeSearchBoxImpl.FollowCursor")]
+    follow_cursor: bool,
+    #[serde(rename = "Comfy.NodeSearchBoxImpl.NodePreview")]
+    node_preview: bool,
     #[serde(rename = "Comfy.LinkRenderMode")]
     mode: i8,
     #[serde(rename = "Comfy.Graph.ZoomSpeed")]
@@ -75,6 +79,8 @@ impl Values {
             release: release::Options::read(ctx),
             reverse_link: release::reverse_enabled(ctx),
             park_on_ctrl: release::park_enabled(ctx),
+            follow_cursor: super::picker::follow(ctx),
+            node_preview: super::picker::preview_enabled(ctx),
             zoom: nav.wheel,
             quick: nav.ctrl_shift,
             pan: autopan::speed(ctx),
@@ -132,6 +138,8 @@ impl Values {
         self.release.set(ctx);
         release::set_reverse(ctx, self.reverse_link);
         release::set_park(ctx, self.park_on_ctrl);
+        super::picker::set_follow(ctx, self.follow_cursor);
+        super::picker::set_preview(ctx, self.node_preview);
         autopan::set_speed(ctx, self.pan);
         Grid {
             step: self.grid,
@@ -498,6 +506,14 @@ impl Values {
                         .on_hover_text("包含转接节点，仅限制快捷建议数量。");
                     },
                 );
+                for (id, label, target) in [
+                    ("Comfy.NodeSearchBoxImpl.FollowCursor", "搜索添加后跟随光标", &mut self.follow_cursor),
+                    ("Comfy.NodeSearchBoxImpl.NodePreview", "显示搜索节点预览", &mut self.node_preview),
+                ] {
+                    row("节点搜索", id, label, &mut |ui, text| {
+                        ui.checkbox(target, text);
+                    });
+                }
                 for (id, label, target) in [
                     ("Comfy.Minimap.Visible", "显示小地图", &mut self.visible),
                     ("Comfy.Minimap.NodeColors", "使用节点原色", &mut self.colors),

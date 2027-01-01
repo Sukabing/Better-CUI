@@ -40,6 +40,7 @@ impl App {
         );
         self.server_edit = None;
         self.search = None;
+        self.search_placement = None;
         self.widget = None;
         self.inline = None;
         self.api_dialog = None;
