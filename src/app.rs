@@ -77,6 +77,7 @@ pub(crate) mod reuse;
 mod reuse_probe;
 mod sections;
 pub(crate) mod segments;
+mod settings;
 mod shortcut_panel;
 use shortcut_panel::ActionId;
 mod show_cache;
@@ -168,6 +169,7 @@ pub struct App {
     canvas: Canvas,
     pub(crate) minimap: crate::canvas::minimap::Minimap,
     shortcut_panel: shortcut_panel::Shortcuts,
+    preferences: settings::Preferences,
     inspector: bool,
     param_filter: params::Filter,
     sections: sections::Sections,
@@ -231,6 +233,7 @@ impl App {
             canvas: Canvas::default(),
             minimap: Default::default(),
             shortcut_panel: Default::default(),
+            preferences: Default::default(),
             inspector: false,
             param_filter: Default::default(),
             sections: Default::default(),
@@ -2606,7 +2609,7 @@ impl App {
                 })
             })
         {
-            self.shortcut_panel.begin_manage(ctx);
+            self.shortcut_panel.begin_settings(ctx);
             return;
         }
         if mods.command && mods.shift && !mods.alt && pressed_once(Key::S) {
@@ -4448,7 +4451,7 @@ impl App {
         // 同一批输入中可能既有提交快捷键又有切页。延后执行的文本命令
         // 必须留在原文档，不能误运行刚切到的工作流。
         let command_owner = self.tabs.id();
-        let (save_text, run_text) = if self.shortcut_panel.manage(&ctx) {
+        let (save_text, run_text) = if self.manage_preferences(&ctx) {
             (None, None)
         } else {
             let commands = self.inline_commands(&ctx);
@@ -4509,6 +4512,10 @@ impl App {
                         ui.separator();
                         crate::canvas::links::Style::menu(ui);
                         crate::gallery::Gallery::size_menu(ui);
+                        if ui.button("设置…   Ctrl+,").clicked() {
+                            self.shortcut_panel.begin_settings(&ctx);
+                            ui.close();
+                        }
                         ui.separator();
                         if ui
                             .selectable_label(

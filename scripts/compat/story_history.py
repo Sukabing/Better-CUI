@@ -63,6 +63,70 @@ def compare_layout(catalog, data, name, size, counts, distinct):
         distinct[f"{group}_distinct_styles"].add(layout["style"])
 
 
+def compare_record(raw, data):
+    """独立核对保存时的报告与分镜字段。只返回计数和布尔量，不判断整份正文是否等价。"""
+    lines = raw.splitlines()
+    require(len(lines) >= 3 and len(raw.encode("utf8")) <= 256 << 10)
+    header = re.fullmatch(r"JSON：(\d+) 人 / (\d+) 格 ｜ 画风=([^｜]*) ｜ 版面=[^｜]+ ｜ (\d+)×(\d+)", lines[0])
+    numbers = re.fullmatch(r"seed=(\d+) steps=(\d+) cfg=([0-9]+(?:\.[0-9]+)?)", lines[1])
+    lengths = re.fullmatch(r"prompt (\d+) 字(?: ｜ negative (\d+) 字)?", lines[-1])
+    require(header and numbers and lengths)
+    cast, count, style, width, height = header.groups()
+    seed, steps, cfg = numbers.groups()
+    prompt = int(lengths[1])
+    negative = int(lengths[2]) if lengths[2] is not None else None
+    boxes = sum(line.startswith("⚠ 格") and line.endswith(" 用自定义 boxes") for line in lines[2:-1])
+    empty = sum(line.startswith("  格") and " [无人物]" in line for line in lines[2:-1])
+    layout, panels = data["layout"], data["panels"]
+    matches = (
+        int(cast) == len(data["characters"]) and int(count) == len(panels)
+        and style == layout["style"] and int(width) == layout.get("width", int(width))
+        and int(height) == layout.get("height", int(height))
+        and (int(seed), int(steps), float(cfg)) == (layout["seed"], layout["steps"], layout["cfg"])
+        and boxes == sum("boxes" in panel for panel in panels)
+        and empty == sum(panel.get("actors") == "none" for panel in panels)
+        and (negative is None or "negative" not in layout or negative == len(layout["negative"]))
+    )
+    return matches, prompt, negative
+
+
+def report_evidence(api, uid, output, data, report, counts):
+    """负面词输出是否真的送入采样器，要检查执行图，不能靠字数或画布连线推断。"""
+    matches, prompt, negative = compare_record(report, data)
+    require(matches and negative is not None)
+    counts["prompt_chars_min"] = min(prompt, counts.get("prompt_chars_min", prompt))
+    counts["prompt_chars_max"] = max(prompt, counts["prompt_chars_max"])
+    named = output["widgets_values_named"]["text_0"]
+    if isinstance(named, list):
+        named, = named
+    if named == report:
+        counts["named_matches"] += 1
+    else:
+        same, _, recorded = compare_record(named, data)
+        counts["named_negative_unrecorded"] += int(recorded is None)
+        counts["conflict_fields_same" if same else "conflict_fields_differ"] += 1
+
+    missing = "negative" not in data["layout"]
+    counts["negative_missing" if missing else "negative_chars_matched"] += 1
+    if missing:
+        counts[f"negative_missing_report_{negative}"] += 1
+    connected = any(v == [uid, 7] for n in api.values() for v in n["inputs"].values())
+    counts["negative_output_connected"] += int(connected)
+    for node in api.values():
+        if node.get("class_type") != "KSampler":
+            continue
+        link = node["inputs"].get("negative")
+        if not isinstance(link, list) or len(link) != 2 or link[1] != 0:
+            continue
+        encoder = api.get(str(link[0]), {})
+        literal = encoder.get("inputs", {}).get("text")
+        if encoder.get("class_type") == "CLIPTextEncode" and isinstance(literal, str):
+            counts["sampler_literal_negative"] += 1
+            counts["sampler_literal_chars_differ"] += int(len(literal) != negative)
+            if missing:
+                counts[f"missing_sampler_literal_{len(literal)}"] += 1
+
+
 def audit(page, catalog, api, doc, counts, distinct):
     """同一张 PNG 可包含多个分镜。分别核对执行输入、画布输入和唯一 REPORT 接线。"""
     nodes = {str(n["id"]): n for n in doc["nodes"]}
@@ -86,7 +150,6 @@ def audit(page, catalog, api, doc, counts, distinct):
         if isinstance(report, list):
             report, = report
         counts["reports"] += 1
-        counts["named_matches"] += int(output.get("widgets_values_named", {}).get("text_0") == report)
         match = re.search(r"版面=(.+?)\s*｜\s*(\d+)×(\d+)$", report.splitlines()[0])
         require(match)
         name, width, height = match.groups()
@@ -98,7 +161,9 @@ def audit(page, catalog, api, doc, counts, distinct):
             number = float(raw) if field == "cfg" else int(raw)
             require(number == layout[field])
             expected.append(number)
-        compare_layout(catalog, data, name.strip(), expected[:2], counts, distinct)
+        report_evidence(api, uid, output, data, report, counts)
+        if catalog is not None:
+            compare_layout(catalog, data, name.strip(), expected[:2], counts, distinct)
         boxes = [p["boxes"] for p in panels if "boxes" in p]
         silent = sum(p["actors"] == "none" for p in panels)
         require(report.count("无人物") == silent and report.count("boxes") == len(boxes))
@@ -114,6 +179,8 @@ def audit(page, catalog, api, doc, counts, distinct):
             counts[key] += int(key in data)
         for key in ("title", "note"):
             counts[key] += sum(key in panel for panel in panels)
+        if page is None:
+            continue
         # 仅调用本机纯函数。两次试算分别使用原始参数、明确指定的旧报告版式。
         # 对受阻记录也检查原因，避免其他错误被误计为预期拒绝。
         for mode in ("plain", "catalog"):
@@ -134,8 +201,6 @@ def audit(page, catalog, api, doc, counts, distinct):
 
 
 def check(folder, source):
-    counts = Counter()
-    distinct = defaultdict(set)
     with TemporaryDirectory(prefix="story-history-") as tmp:
         package = Path(tmp) / "verified_story"
         package.mkdir()
@@ -149,30 +214,36 @@ def check(folder, source):
             catalog = page.INPUT_TYPES()["required"]["layout_override"][1]["better_cui_layouts"]
         finally:
             sys.path.pop(0)
-        seen = set()
-        for path in folder.rglob("*"):
-            if path.suffix.lower() != ".png" or path.is_symlink() or not path.is_file():
-                continue
-            # 大小写不同的入口可能打开同一文件。路径总数与按文件身份去重的
-            # 证据数分开统计，防止把重复读取当成更多独立样本。
-            stat = path.stat()
-            require(stat.st_ino and stat.st_size <= 128 << 20)
-            counts["paths"] += 1
-            identity = (stat.st_dev, stat.st_ino)
-            if identity in seen:
-                continue
-            seen.add(identity)
-            # verify 核对 PNG 块校验和。再次打开读取完整文本，涵盖图像块后的报告。
-            with Image.open(path, formats=["PNG"]) as image:
-                image.verify()
-            with Image.open(path, formats=["PNG"]) as image:
-                meta = image.text
-            counts["files"] += 1
-            api = json.loads(meta.get("prompt", "{}"))
-            if any(n.get("class_type") == NODE for n in api.values()):
-                counts["story_files"] += 1
-                audit(page, catalog, api, json.loads(meta["workflow"]), counts, distinct)
-    require(counts["reports"] > 0 and counts["catalog_matched"] > 0)
+        return scan(folder, page, catalog)
+
+
+def scan(folder, page=None, catalog=None):
+    counts = Counter()
+    distinct = defaultdict(set)
+    seen = set()
+    for path in folder.rglob("*"):
+        if path.suffix.lower() != ".png" or path.is_symlink() or not path.is_file():
+            continue
+        # 大小写不同的入口可能打开同一文件。路径总数与按文件身份去重的
+        # 证据数分开统计，防止把重复读取当成更多独立样本。
+        stat = path.stat()
+        require(stat.st_ino and stat.st_size <= 128 << 20)
+        counts["paths"] += 1
+        identity = (stat.st_dev, stat.st_ino)
+        if identity in seen:
+            continue
+        seen.add(identity)
+        # verify 核对 PNG 块校验和。再次打开读取完整文本，涵盖图像块后的报告。
+        with Image.open(path, formats=["PNG"]) as image:
+            image.verify()
+        with Image.open(path, formats=["PNG"]) as image:
+            meta = image.text
+        counts["files"] += 1
+        api = json.loads(meta.get("prompt", "{}"))
+        if any(n.get("class_type") == NODE for n in api.values()):
+            counts["story_files"] += 1
+            audit(page, catalog, api, json.loads(meta["workflow"]), counts, distinct)
+    require(counts["reports"] > 0 and (page is None or counts["catalog_matched"] > 0))
     counts.update({key: len(values) for key, values in distinct.items()})
     print("story_history", json.dumps(counts, sort_keys=True), "submitted=0 written=0")
 
@@ -180,12 +251,18 @@ def check(folder, source):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--history", type=Path, required=True, help="只读的分镜 PNG 子目录")
-    parser.add_argument("--layout-source", type=Path, required=True, help="固定版 MossPanelDataset 本地源码")
+    mode = parser.add_mutually_exclusive_group(required=True)
+    mode.add_argument("--layout-source", type=Path, help="固定版 MossPanelDataset 本地源码")
+    mode.add_argument("--reports-only", action="store_true", help="仅读取 PNG 核对报告，不暂存或加载版式代码")
     args = parser.parse_args()
     logging.disable(logging.CRITICAL)
     warnings.simplefilter("ignore")
     try:
-        check(args.history.resolve(strict=True), args.layout_source.resolve(strict=True))
+        folder = args.history.resolve(strict=True)
+        if args.reports_only:
+            scan(folder)
+        else:
+            check(folder, args.layout_source.resolve(strict=True))
     except Exception as error:
         # 底层异常可能携带源路径或 JSON 正文。只返回错误类别。
         raise SystemExit("分镜记录复测未通过 " + type(error).__name__) from None

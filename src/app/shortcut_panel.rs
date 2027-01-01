@@ -4,7 +4,7 @@ mod bindings;
 #[cfg(test)]
 mod checks;
 mod editor;
-mod storage;
+pub(super) mod storage;
 pub(super) use bindings::ActionId;
 use bindings::{Bindings, Chord, ENTRIES};
 use editor::Manager;
@@ -21,10 +21,13 @@ pub(super) struct Shortcuts {
 
 impl App {
     /// 仅实际用户窗口读取配置。导出、批处理、诊断和单元测试均从确定的默认表开始。
-    pub(crate) fn load_user_shortcuts(&mut self) {
+    pub(crate) fn load_user_settings(&mut self, ctx: &egui::Context) {
         let result = storage::path()
             .context("无法确定用户配置目录")
-            .and_then(|path| self.shortcut_panel.load(&path));
+            .and_then(|path| {
+                self.load_preferences(ctx, &path.with_file_name("settings.json"));
+                self.shortcut_panel.load(&path)
+            });
         if let Err(e) = result {
             let message = format!("快捷键配置未载入，使用默认键位 · {e:#}");
             self.status = message.clone();

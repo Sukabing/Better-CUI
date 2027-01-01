@@ -483,7 +483,12 @@ impl Host {
         let mut raw = state.take_egui_input(win);
         #[cfg(all(windows, feature = "metrics"))]
         if let (Some(check), Some(start)) = (&mut self.desktop, self.probe) {
-            check.input(start.elapsed().as_secs_f32(), &mut self.app, &mut raw)?;
+            check.input(
+                &self.cpu.ctx,
+                start.elapsed().as_secs_f32(),
+                &mut self.app,
+                &mut raw,
+            )?;
         }
         self.app.text_probe_input(&mut raw)?;
         self.app.relink_input(&mut raw)?;
@@ -498,6 +503,8 @@ impl Host {
             Some(&mut b),
             timer.as_mut(),
         );
+        // 仅正常窗口装配本地设置。每次完整重绘后统一收集菜单、快捷键和设置页产生的改动。
+        self.app.save_preferences(&self.cpu.ctx);
         state.handle_platform_output(win, out.platform_output);
         self.app.alerts.dispatch(win);
         // 仍完整提交可用像素。窗口被遮挡后恢复也会收到 RedrawRequested，
@@ -828,7 +835,7 @@ pub fn stress_probe(cpu: Cpu, app: App, hidden: bool) -> Result<()> {
 
 pub fn run(cpu: Cpu, mut app: App, probe: bool) -> Result<()> {
     if !probe {
-        app.load_user_shortcuts();
+        app.load_user_settings(&cpu.ctx);
     }
     run_window(cpu, app, probe, None, false)
 }

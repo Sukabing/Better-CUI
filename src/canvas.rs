@@ -10,8 +10,9 @@ use serde_json::Value as V;
 use std::collections::{BTreeSet, HashMap};
 use std::sync::Arc;
 
+pub(crate) mod autopan;
 mod badges;
-mod camera;
+pub(crate) mod camera;
 pub(crate) mod colors;
 pub(crate) mod dense;
 mod disconnect_port;
@@ -1043,6 +1044,7 @@ pub struct Canvas {
     // 记录按下时的端口。断线后布局可能改变，松手不能再次触发下层控件。
     break_press: Option<Port>,
     group_motion: Option<GroupMotion>,
+    edge_pan: autopan::Clock,
     drag: Option<Drag>,
 }
 impl Default for Canvas {
@@ -1084,6 +1086,7 @@ impl Default for Canvas {
             press_modifiers: egui::Modifiers::NONE,
             break_press: None,
             group_motion: None,
+            edge_pan: Default::default(),
             drag: None,
         }
     }
@@ -1166,6 +1169,7 @@ impl Canvas {
     /// 通用 cancel_drag 还会清空选区，不能用于此处。
     pub(crate) fn cancel_wire(&mut self) -> bool {
         if matches!(self.drag, Some(Drag::Wire(..))) {
+            self.edge_pan.reset();
             self.drag = None;
             true
         } else {
@@ -1188,6 +1192,7 @@ impl Canvas {
         self.viewport = Rect::NOTHING;
         self.navigation = Default::default();
         self.camera = Default::default();
+        self.edge_pan.reset();
         self.drag = None;
         self.group_motion = None;
         self.group_press_ctrl = false;
@@ -1296,13 +1301,14 @@ impl Canvas {
                 // 逐个消费而非汇总，保证同帧多次反向滚动在倍率边界的次序。
                 // 使用原始事件后，不得再用平滑尾帧对画布二次缩放。
                 let old_zoom = self.zoom;
+                let wheel = camera::Navigation::read(ui.ctx()).wheel;
                 ui.input(|i| {
                     for event in &i.events {
                         if let egui::Event::MouseWheel { delta, .. } = event
                             && delta.y.is_finite()
                             && delta.y != 0.
                         {
-                            self.input_zoom(pos, if delta.y > 0. { 1.1 } else { 1. / 1.1 });
+                            self.input_zoom(pos, if delta.y > 0. { wheel } else { wheel.recip() });
                         }
                     }
                 });
@@ -3202,6 +3208,7 @@ impl Canvas {
             && let Some(index) = hit(origin)
         {
             actions.push(Action::CloneNode(index, (pos - origin) / z));
+            self.edge_pan.reset();
             self.drag = Some(Drag::CloneNode {
                 last: pos,
                 copy: None,
@@ -3219,9 +3226,12 @@ impl Canvas {
                     .interact_pointer_pos()
                     .or_else(|| ui.input(|i| i.pointer.interact_pos()))
             {
-                if cursor != last {
-                    actions.push(Action::Move((cursor - last) / z));
+                let pan = self.edge_pan.tick(&res, r, cursor);
+                let travel = cursor - last + pan;
+                if travel != Vec2::ZERO {
+                    actions.push(Action::Move(travel / z));
                 }
+                self.offset -= pan;
                 if res.drag_stopped_by(primary)
                     && let Some(step) = snap
                 {
@@ -3229,7 +3239,7 @@ impl Canvas {
                 }
             }
             self.drag = held.then_some(Drag::CloneNode { last: pos, copy });
-            // 停在原地按住时让事件循环休眠，下一次指针输入会唤醒它。
+            // 停在画布内部时等待指针输入，边沿的下一帧由自动平移计时器唤醒。
             if !actions.is_empty() {
                 ui.ctx().request_repaint();
             }
@@ -3548,6 +3558,7 @@ impl Canvas {
             }
         }
         if res.drag_started() {
+            self.edge_pan.reset();
             // Shift 起拖应将命中的节点或组追加到选区。先确定移动对象的并集，
             // 随后统一生成 GroupMotion，避免组内已经选中的节点被移动两遍。
             let mut previous_groups = std::mem::take(&mut self.groups);
@@ -3767,7 +3778,18 @@ impl Canvas {
                 self.drag = Some(Drag::Group);
             }
         }
-        let delta = res.drag_delta();
+        // 与 LiteGraph 的拖动对象和接线两条路径一致。缩放、框选和控件编辑
+        // 不能触发自动平移。用同一份屏幕位移补偿选区，继续沿用一次撤销和松手吸附。
+        let scrollable = matches!(
+            self.drag,
+            Some(Drag::Nodes | Drag::Boundary(_) | Drag::Group | Drag::Wire(..))
+        );
+        let pan = if scrollable {
+            self.edge_pan.tick(&res, r, pos)
+        } else {
+            Vec2::ZERO
+        };
+        let delta = res.drag_delta() + pan;
         match self.drag {
             Some(Drag::Boundary(name)) if delta != Vec2::ZERO => {
                 actions.push(Action::MoveBoundary(name, delta / z))
@@ -3902,6 +3924,14 @@ impl Canvas {
                 }
             }
             _ => {}
+        }
+        // 本帧的几何和命中已用旧偏移画完。下一帧接线时，无现成连线可作为
+        // 锚点的输出端口也要随视口移动，鼠标端则继续保持实际屏幕坐标。
+        if pan != Vec2::ZERO {
+            self.offset -= pan;
+            if let Some(Drag::Wire(_, origin)) = &mut self.drag {
+                *origin -= pan;
+            }
         }
         if let Some(Drag::Box(hold)) = self.drag {
             if ui.input(|i| i.key_pressed(egui::Key::Escape) || !i.focused) {
@@ -4168,7 +4198,12 @@ impl Canvas {
         if let Some(action) = self.triggers.popup(ui.ctx(), nodes) {
             actions.push(action);
         }
-        if !actions.is_empty() || self.drag.is_some() || res.clicked() {
+        if !actions.is_empty()
+            || res.drag_started()
+            || res.drag_stopped()
+            || (self.drag.is_some() && !scrollable)
+            || res.clicked()
+        {
             ui.ctx().request_repaint();
         }
         actions

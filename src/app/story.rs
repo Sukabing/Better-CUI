@@ -7,6 +7,7 @@ use std::collections::HashSet;
 mod layouts;
 mod notes;
 mod portable;
+mod report;
 mod structure;
 use structure::Change;
 const MAX: usize = 256 * 1024;
@@ -128,6 +129,7 @@ pub(super) struct Editor {
     actor: usize,
     layout: bool,
     palette: layouts::Palette,
+    reports: Option<report::Review>,
     numbers: [String; 3],
     error: String,
     confirm: bool,
@@ -260,6 +262,7 @@ impl Editor {
             original_count: list(&data["panels"]).len(),
             reveal: None,
             role_name: String::new(),
+            reports: report::Review::read(app.g(), n, &data),
             data,
             order,
             selected: 0,
@@ -568,6 +571,9 @@ impl Editor {
                 &self.data,
                 &[("page_no", "页码"), ("page_summary", "概述")],
             );
+            if let Some(reports) = &self.reports {
+                reports.show(ui);
+            }
             let layout = &mut self.data["layout"];
             self.palette
                 .show(ui, layout, self.order.len(), self.selected);

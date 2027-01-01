@@ -185,11 +185,11 @@ pub(crate) struct Minimap {
     #[cfg(test)]
     pub link_toggle: Option<Rect>,
     options: bool,
-    colors: bool,
-    links: bool,
-    groups: bool,
-    bypass: bool,
-    errors: bool,
+    pub(crate) colors: bool,
+    pub(crate) links: bool,
+    pub(crate) groups: bool,
+    pub(crate) bypass: bool,
+    pub(crate) errors: bool,
     wheel: bool,
     edges: Edges,
 }

@@ -131,21 +131,23 @@ fn size_label(dst: Rect, [w, h]: [usize; 2], z: f32) -> (String, Pos2) {
 }
 
 impl Gallery {
-    /// 和连线样式一样只保留到窗口关闭，切换标签共享，不修改后端账号和工作流。
-    fn show_sizes(ctx: &Context) -> bool {
+    /// 与设置页共用同一份窗口状态，持久化只写入本地偏好文件。
+    pub(crate) fn show_sizes(ctx: &Context) -> bool {
         ctx.data(|d| {
             d.get_temp(egui::Id::unique("Comfy.Node.AllowImageSizeDraw"))
                 .unwrap_or(true)
         })
     }
 
+    pub(crate) fn set_sizes(ctx: &Context, show: bool) {
+        ctx.data_mut(|d| d.insert_temp(egui::Id::unique("Comfy.Node.AllowImageSizeDraw"), show));
+        ctx.request_repaint();
+    }
+
     pub(crate) fn size_menu(ui: &mut Ui) {
         let mut show = Self::show_sizes(ui.ctx());
         if ui.checkbox(&mut show, "在预览下方显示图片尺寸").changed() {
-            ui.ctx().data_mut(|d| {
-                d.insert_temp(egui::Id::unique("Comfy.Node.AllowImageSizeDraw"), show)
-            });
-            ui.ctx().request_repaint();
+            Self::set_sizes(ui.ctx(), show);
         }
     }
 

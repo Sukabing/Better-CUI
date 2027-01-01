@@ -20,6 +20,7 @@ const RGB: u32 = 0x00ff_ffff;
 #[derive(Default)]
 pub(super) struct Probe {
     keymap: Option<keymap_probe::Replay>,
+    settings: Option<keymap_probe::Settings>,
     checked: usize,
     pixels: usize,
     mesh_frames: usize,
@@ -53,15 +54,24 @@ impl Intervals {
 impl Probe {
     /// 只在可见的内置预览探针中启用，正常窗口和普通显存测量不接受测试键位。
     pub(super) fn visible() -> Self {
-        let enabled = std::env::var_os("BETTER_CUI_KEYMAP_PROBE").as_deref()
-            == Some(std::ffi::OsStr::new("1"));
+        let mode = std::env::var("BETTER_CUI_KEYMAP_PROBE").ok();
         Self {
-            keymap: enabled.then(keymap_probe::Replay::default),
+            keymap: (mode.as_deref() == Some("1")).then(keymap_probe::Replay::default),
+            settings: (mode.as_deref() == Some("settings")).then(keymap_probe::Settings::default),
             ..Self::default()
         }
     }
 
-    pub(super) fn input(&mut self, seconds: f32, app: &mut App, raw: &mut RawInput) -> Result<()> {
+    pub(super) fn input(
+        &mut self,
+        ctx: &egui::Context,
+        seconds: f32,
+        app: &mut App,
+        raw: &mut RawInput,
+    ) -> Result<()> {
+        if let Some(replay) = &mut self.settings {
+            replay.input(ctx, self.checked, seconds, app, raw)?;
+        }
         if let Some(replay) = &mut self.keymap {
             replay.input(self.checked, seconds, app, raw)?;
         }
@@ -77,13 +87,25 @@ impl Probe {
         pixels: &[u32],
     ) -> Result<Option<Vec<u32>>> {
         let count = app.preview_probe.as_ref().map_or(0, |(_, count)| *count);
+        if let Some(replay) = &self.settings
+            && !replay.ready(self.checked, app)?
+        {
+            self.mesh_frames = count;
+            return Ok(None);
+        }
         if let Some(replay) = &self.keymap
             && !replay.ready(self.checked, app.shortcut_panel_open())?
         {
             self.mesh_frames = count;
             return Ok(None);
         }
-        Ok(self.before(seconds, count, pixels))
+        let sample = self.before(seconds, count, pixels);
+        if sample.is_some()
+            && let Some(replay) = &self.settings
+        {
+            replay.check_disk(self.checked)?;
+        }
+        Ok(sample)
     }
 
     /// 用网格计数的增量确认这一帧确实包含指定预览。仅抽检时复制提交前的
@@ -193,6 +215,9 @@ impl Probe {
         );
         self.ordinary.report("ordinary");
         self.readback.report("readback");
+        if let Some(replay) = &self.settings {
+            replay.verify()?;
+        }
         if let Some(replay) = &self.keymap {
             replay.verify()?;
         }

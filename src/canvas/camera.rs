@@ -3,6 +3,33 @@
 use super::*;
 use crate::route_view::POINT_RADIUS;
 
+/// LiteGraph 的滚轮速度独立于菜单的固定 1.1 倍、触摸板捏合和小地图。
+/// 窗口共享设置，不能随工作流携带或被某个标签的视口快照覆盖。
+#[derive(Clone, Copy)]
+pub(crate) struct Navigation {
+    pub wheel: f32,
+    pub ctrl_shift: bool,
+}
+impl Default for Navigation {
+    fn default() -> Self {
+        Self {
+            wheel: 1.1,
+            ctrl_shift: true,
+        }
+    }
+}
+impl Navigation {
+    pub fn read(ctx: &egui::Context) -> Self {
+        ctx.data(|d| {
+            d.get_temp(egui::Id::unique("canvas-navigation"))
+                .unwrap_or_default()
+        })
+    }
+    pub fn set(self, ctx: &egui::Context) {
+        ctx.data_mut(|d| d.insert_temp(egui::Id::unique("canvas-navigation"), self));
+    }
+}
+
 #[derive(Default)]
 pub(super) enum Motion {
     #[default]
@@ -59,6 +86,7 @@ impl Canvas {
         let primary = egui::PointerButton::Primary;
         if self.drag.is_none()
             && (res.is_pointer_button_down_on() || res.clicked_by(primary))
+            && Navigation::read(&res.ctx).ctrl_shift
             && let Some(origin) = res.ctx.input(|i| {
                 i.events.iter().rev().find_map(|event| match event {
                     egui::Event::PointerButton {

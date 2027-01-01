@@ -147,6 +147,7 @@ fn recording_swallows_commands_and_confirms_conflict() -> Result<()> {
         let point = text_control(&ctx, app, label, 0.);
         gesture(&ctx, app, point, point);
     };
+    click(&mut app, "快捷键");
     click(&mut app, "编辑");
     press(&ctx, &mut app, Key::Enter, ctrl);
     assert_eq!(app.serial, 0);

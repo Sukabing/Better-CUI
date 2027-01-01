@@ -13,9 +13,9 @@ use std::collections::HashSet;
 
 #[derive(Clone, Copy)]
 pub struct Grid {
-    step: u16,
-    always: bool,
-    padding: u8,
+    pub(crate) step: u16,
+    pub(crate) always: bool,
+    pub(crate) padding: u8,
 }
 impl Default for Grid {
     fn default() -> Self {
@@ -33,6 +33,10 @@ impl Grid {
     }
     pub(crate) fn read(ctx: &Context) -> Self {
         ctx.data(|d| d.get_temp(Self::id()).unwrap_or_default())
+    }
+    pub(crate) fn set(self, ctx: &Context) {
+        ctx.data_mut(|d| d.insert_temp(Self::id(), self));
+        ctx.request_repaint();
     }
     pub fn active(ctx: &Context, shift: bool) -> Option<f32> {
         let opt = Self::read(ctx);
@@ -91,7 +95,7 @@ impl Grid {
                 .add(egui::Slider::new(&mut opt.padding, 0..=100).text("分组边距"))
                 .changed();
             if changed || edited || padding {
-                ui.ctx().data_mut(|d| d.insert_temp(Self::id(), opt));
+                opt.set(ui.ctx());
             }
             ui.weak("拖动时按住 Shift，松手吸附");
             if selected {

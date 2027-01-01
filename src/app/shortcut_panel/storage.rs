@@ -1,4 +1,4 @@
-//! 快捷键配置的本地存储。格式由上层管理，磁盘冲突按原始字节判定，
+//! 界面偏好与快捷键共用的本地存储。格式由上层管理，磁盘冲突按原始字节判定，
 //! 这样外部编辑器修改的空白或本版本尚未认识的字段也不会静默丢失。
 use anyhow::{Context, Result, ensure};
 use std::{
@@ -10,7 +10,7 @@ use std::{
 const LIMIT: usize = 1024 * 1024;
 
 /// 显式目录用于便携部署或隔离测试。找不到用户目录时不回退到工作流所在目录。
-pub(super) fn path() -> Option<PathBuf> {
+pub(in crate::app) fn path() -> Option<PathBuf> {
     let directory = |key: &str| {
         std::env::var_os(key)
             .filter(|value| !value.is_empty())
@@ -31,28 +31,28 @@ pub(super) fn path() -> Option<PathBuf> {
 fn read(path: &Path) -> Result<Option<Vec<u8>>> {
     let meta = match path.symlink_metadata() {
         Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
-        other => other.context("无法检查快捷键文件")?,
+        other => other.context("无法检查设置文件")?,
     };
     // 原子替换会移除链接本身。遇到链接、目录或设备时不把它当成新配置。
-    ensure!(meta.is_file(), "快捷键配置必须是普通文件");
-    ensure!(meta.len() <= LIMIT as u64, "快捷键配置超过 1 MiB");
+    ensure!(meta.is_file(), "设置配置必须是普通文件");
+    ensure!(meta.len() <= LIMIT as u64, "设置配置超过 1 MiB");
     let mut bytes = Vec::new();
     // 限制实际读取量，避免文件在检查大小后继续增长。
     File::open(path)?
         .take(LIMIT as u64 + 1)
         .read_to_end(&mut bytes)?;
-    ensure!(bytes.len() <= LIMIT, "快捷键配置超过 1 MiB");
+    ensure!(bytes.len() <= LIMIT, "设置配置超过 1 MiB");
     Ok(Some(bytes))
 }
 
-pub(super) struct Storage {
+pub(in crate::app) struct Storage {
     path: PathBuf,
     original: Option<Vec<u8>>,
 }
 
 impl Storage {
     /// 启动时只读。缺少文件与已有空文件必须分开处理，解析失败由上层提示。
-    pub(super) fn open(path: &Path) -> Result<(Self, Option<Vec<u8>>)> {
+    pub(in crate::app) fn open(path: &Path) -> Result<(Self, Option<Vec<u8>>)> {
         let original = read(path)?;
         Ok((
             Self {
@@ -64,23 +64,28 @@ impl Storage {
     }
 
     /// 仅在用户确认修改时调用。写入失败不更新基线，旧配置仍可读取。
-    pub(super) fn write(&mut self, bytes: &[u8]) -> Result<()> {
-        ensure!(bytes.len() <= LIMIT, "快捷键配置超过 1 MiB");
+    pub(in crate::app) fn write(&mut self, bytes: &[u8]) -> Result<()> {
+        ensure!(bytes.len() <= LIMIT, "设置配置超过 1 MiB");
         if self.original.as_deref() == Some(bytes) {
             return self.check_original();
         }
-        let parent = self.path.parent().context("快捷键文件缺少父目录")?;
-        fs::create_dir_all(parent).context("无法创建快捷键目录")?;
+        let parent = self.path.parent().context("设置文件缺少父目录")?;
+        fs::create_dir_all(parent).context("无法创建设置目录")?;
         // 锁定独立的空文件。目标文件会被替换，锁在旧文件上无法保护后来的写入者。
         // 保留锁文件名，所有窗口使用同一个系统锁。进程退出或出错时自动释放。
+        let stem = self
+            .path
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .context("无效设置文件名")?;
         let lock = File::options()
             .read(true)
             .write(true)
             .create(true)
             .truncate(false)
-            .open(parent.join(".keybindings.lock"))?;
+            .open(parent.join(format!(".{stem}.lock")))?;
         lock.try_lock()
-            .context("另一窗口正在保存快捷键，请稍后重试")?;
+            .context("另一窗口正在保存设置，请稍后重试")?;
         let mut temp = tempfile::NamedTempFile::new_in(parent)?;
         temp.write_all(bytes)?;
         temp.as_file().sync_all()?;
@@ -88,9 +93,9 @@ impl Storage {
         self.check_original()?;
         if self.original.is_none() {
             temp.persist_noclobber(&self.path)
-                .context("无法新建快捷键文件")?;
+                .context("无法新建设置文件")?;
         } else {
-            temp.persist(&self.path).context("无法替换快捷键文件")?;
+            temp.persist(&self.path).context("无法替换设置文件")?;
         }
         self.original = Some(bytes.to_vec());
         Ok(())
@@ -99,7 +104,7 @@ impl Storage {
     fn check_original(&self) -> Result<()> {
         ensure!(
             read(&self.path)? == self.original,
-            "快捷键文件已在外部更改，请重新加载后再保存"
+            "设置文件已在外部更改，请重新加载后再保存"
         );
         Ok(())
     }

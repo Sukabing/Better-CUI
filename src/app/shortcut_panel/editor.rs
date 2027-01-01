@@ -5,6 +5,9 @@ use super::*;
 #[derive(Default)]
 pub(super) struct Manager {
     query: String,
+    // 快捷键与画面分别保留搜索条件，切换页签时不交叉过滤。
+    display: bool,
+    settings_query: String,
     pending: Option<Pending>,
     error: String,
 }
@@ -124,14 +127,11 @@ impl Manager {
         .inner
     }
 
-    fn list(&mut self, ui: &mut Ui, map: &Bindings, close: &mut bool) -> Option<Bindings> {
+    fn list(&mut self, ui: &mut Ui, map: &Bindings) -> Option<Bindings> {
         let mut change = None;
         ui.horizontal(|ui| {
             ui.heading("管理快捷键");
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                if ui.button("完成").clicked() {
-                    *close = true;
-                }
                 if ui.button("重置所有").clicked() {
                     self.pending = Some(Pending::ResetAll);
                 }
@@ -212,6 +212,14 @@ impl Manager {
 }
 
 impl Shortcuts {
+    pub(in crate::app) fn begin_settings(&mut self, ctx: &egui::Context) {
+        self.manager = Some(Manager {
+            display: true,
+            ..Default::default()
+        });
+        ctx.request_repaint();
+    }
+
     pub(in crate::app) fn begin_manage(&mut self, ctx: &egui::Context) {
         self.manager = Some(Manager::default());
         ctx.request_repaint();
@@ -228,9 +236,14 @@ impl Shortcuts {
     }
 
     /// 返回本帧是否由弹窗持有键盘。关闭帧仍要阻止相同的事件穿透到画布。
-    pub(in crate::app) fn manage(&mut self, ctx: &egui::Context) -> bool {
+    pub(in crate::app) fn manage(
+        &mut self,
+        ctx: &egui::Context,
+        values: &mut crate::app::settings::Values,
+        issue: Option<&str>,
+    ) {
         let Some(mut manager) = self.manager.take() else {
-            return false;
+            return;
         };
         manager.record(ctx);
         let mut close = false;
@@ -241,6 +254,24 @@ impl Shortcuts {
                 630.
             };
             ui.set_width((ctx.content_rect().width() - 48.).clamp(100., width));
+            if manager.pending.is_none() {
+                ui.horizontal_wrapped(|ui| {
+                    ui.heading("设置");
+                    ui.selectable_value(&mut manager.display, true, "画面");
+                    ui.selectable_value(&mut manager.display, false, "快捷键");
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        close = ui.button("完成").clicked();
+                    });
+                });
+                ui.separator();
+                if manager.display {
+                    if let Some(e) = issue {
+                        ui.colored_label(ui.visuals().error_fg_color, e);
+                    }
+                    values.show(ui, &mut manager.settings_query);
+                    return None;
+                }
+            }
             if let Some(e) = &self.load_error {
                 ui.colored_label(ui.visuals().error_fg_color, e);
             }
@@ -250,7 +281,7 @@ impl Shortcuts {
             if let Some(pending) = manager.pending {
                 manager.dialog(ui, &self.map, pending)
             } else {
-                manager.list(ui, &self.map, &mut close)
+                manager.list(ui, &self.map)
             }
         });
         if manager.pending.is_none() && dialog.should_close() {
@@ -269,6 +300,5 @@ impl Shortcuts {
         if !close {
             self.manager = Some(manager);
         }
-        true
     }
 }

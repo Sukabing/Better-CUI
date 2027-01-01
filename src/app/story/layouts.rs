@@ -209,19 +209,7 @@ impl Palette {
     /// 仅识别本节点报告输出直连的唯一 ShowText。旧报告可能已过期，只提供显式选择，
     /// 名称和画幅需同时命中目录，绝不把角色、场景或其它缓存文本写入节点。
     fn report(pages: &[Page], doc: &V, node: &V) -> Option<usize> {
-        let mut links = list(&doc["links"])
-            .iter()
-            .filter(|l| slot(l, 1) == &node["id"] && slot(l, 2) == 6);
-        let link = links.next()?;
-        if links.next().is_some() || slot(link, 4) != 0 {
-            return None;
-        }
-        let dst = list(&doc["nodes"])
-            .iter()
-            .find(|n| &n["id"] == slot(link, 3))?;
-        if dst["type"] != "ShowText|pysssss" || &dst["inputs"][0]["link"] != slot(link, 0) {
-            return None;
-        }
+        let dst = report::sink(doc, node)?;
         let line = crate::extensions::single_display(dst)?.lines().next()?;
         let (name, size) = line.split_once("版面=")?.1.split_once('｜')?;
         let mut hits = pages.iter().enumerate().filter(|(_, page)| {
@@ -467,6 +455,7 @@ fn history(story_only: bool) -> Result<()> {
     let mut names = std::collections::BTreeSet::new();
     let (mut reviews, mut direct_pages, mut direct_texts) = (0, 0, 0);
     let (mut editable, mut omitted, mut omitted_editable) = (0, 0, 0);
+    let mut audit = [0usize; 5];
     while let Some(dir) = dirs.pop() {
         for entry in std::fs::read_dir(dir)? {
             let entry = entry?;
@@ -497,6 +486,15 @@ fn history(story_only: bool) -> Result<()> {
                 for (idx, node) in list(&doc["nodes"]).iter().enumerate() {
                     if node["type"] == crate::multiline::JSON_PAGE {
                         reports += 1;
+                        // 先看未经选择的原件，避免用后面明确选择过的副本掩盖冲突。
+                        if let Ok(data) =
+                            serde_json::from_str::<V>(text(&node["widgets_values"][0]))
+                            && let Some(review) = super::report::Review::read(&doc, node, &data)
+                        {
+                            for (total, n) in audit.iter_mut().zip(review.counts()) {
+                                *total += n;
+                            }
+                        }
                         direct_pages +=
                             usize::from(Palette::read(&catalog, &doc, node).previous.is_some());
                         let palette = Palette::read(&catalog, &reviewed, node);
@@ -570,6 +568,10 @@ fn history(story_only: bool) -> Result<()> {
     );
     println!(
         "png_story editor={editable} omitted={omitted} omitted_editor={omitted_editable} submitted=0 written=0"
+    );
+    let [compared, conflicts, different, ambiguous, missing] = audit;
+    println!(
+        "png_report matched={compared} conflicts={conflicts} differing={different} ambiguous={ambiguous} missing={missing}"
     );
     if story_only {
         ensure!(

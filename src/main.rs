@@ -1726,6 +1726,7 @@ fn main() -> Result<()> {
     if hidden_probe {
         return native::dialog_probe(cpu, app);
     }
+    app.view_overrides(link_style.is_some(), minimap.is_some());
     native::run(cpu, app, probe)
 }
 
