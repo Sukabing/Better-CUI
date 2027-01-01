@@ -71,7 +71,7 @@ pub fn poster(path: &Path, webp: bool) -> Result<(Info, ColorImage, Vec<f64>)> {
     let (size, frames) = frames(File::open(path)?, webp)?;
     let mut info = Info {
         size,
-        audio: false,
+        tracks: Default::default(),
         video: true,
         seconds: 0.,
         fps: 0.,

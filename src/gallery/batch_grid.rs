@@ -282,7 +282,7 @@ impl Gallery {
             p.text(
                 badge.center(),
                 egui::Align2::CENTER_CENTER,
-                format!("{label} {:.1}s", info.seconds),
+                format!("{label} {:.1}s", info.preview_seconds()),
                 egui::FontId::proportional(11.),
                 C::WHITE,
             );

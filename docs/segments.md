@@ -49,4 +49,6 @@ $python = ".\target\test-venv\Scripts\python.exe"
 
 在包含 MiniMax H3 的隔离 ComfyUI 环境中运行 `& $python -B -s -X utf8 scripts/compat/h3_tiny.py`。若本机 Windows 系统信息查询卡住，可加 `--no-wmi`，只影响本次进程。测试在 CPU 上构造单层随机参数模型，保留 24 通道视频、32 通道音频和 5120 维文本条件。脚本分别扰动各类条件，核对两路结果、文本预计算和遮罩。它不加载训练权重、VAE 或导演执行器，不能判断成片质量。
 
-[本轮验收记录](segments-test.txt) · [真实 MMAudio 小模型测试](mmaudio-real.md) · [图库测试](board.md)
+若已用 [stage_loop.py](../scripts/compat/stage_loop.py) 在隔离副本中准备了固定版插件，可运行 `& $python -B -s -X utf8 scripts/compat/h3_loop_tiny.py`。该项直接调用插件的循环包装器和单层 H3 模型，以 39 帧场景分别核对单视角、双视角的填充、回卷、关键帧位置和音频接缝权重。使用随机小网络，无需模型文件。详见[联合测试记录](media-playback-test.txt)。
+
+[分段验收记录](segments-test.txt) · [真实 MMAudio 小模型测试](mmaudio-real.md) · [图库测试](board.md)

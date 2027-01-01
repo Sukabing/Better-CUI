@@ -4,6 +4,17 @@
 
 新预览沿用 Better-CUI 的自动播放策略，初始为静音、音量 10、原速和循环播放。手动静音保留当前音量，改到正音量会解除静音。调到零时保留静音标志，显式开启声音后也需要正音量才能听见。设置只作用于当前播放器，关闭预览后释放音频设备，不修改系统音量或原文件。
 
+## 对照原声和新音轨
+
+用[合并视频与音轨](compat-copies.md)导出时，勾选保留原声。打开成片，点击播放条右侧的倍速按钮，在 **视频音轨** 下切换。Better-CUI 导出的双轨 MP4 里，音轨 1 是新的默认声音，音轨 2 是原声。其他视频以文件中的音频顺序和默认标记为准。每次只听一轨，切换不会改写文件或工作流。
+
+- 播放中切换会从当前位置重新打开声音，不重置画面和倍速。暂停、静音时切换不启动声卡。第一次打开静音预览，需要点 **开启声音**。
+- 菜单展开时仍显示当前视频帧或波形播放头。重复点击当前缩略图会保留缩放、播放位置和选轨。关闭预览或切换文件后，按新文件的默认轨重新初始化。
+- H.264 MP4 中的单声道或立体声 AAC-LC 优先在 Rust 进程内解码。遇到其他编码，可使用支持该音轨的 FFmpeg 软件解码。若设置 `BETTER_CUI_INTERNAL_ONLY=1`，不支持的音轨会提示错误，不会悄悄换成第一轨。
+- MP4 中声音比画面长时，预览停留在最后一帧直到媒体时间结束。导演时间线和帧率仍按画面计算。单独导入的音频文件仅显示首轨波形，不提供多轨混音。
+
+[双轨、历史任务和显存复测](media-playback-test.txt)同时检查两条声音的实际频率、延迟和播放位置。已知边界是兼容解码器在没有逐帧表时按平均帧率定位。此时仅当音视频从零开始且容器提供独立的视频时长，才可确定音频尾部从何处开始。
+
 ## 批量预览
 
 在结果查看器或[任务输出查看器](job-gallery.md)中，按 **Home** 直达当前批次第一项，按 **End** 直达最后一项。**←** 和 **→** 循环切换相邻文件。点击上方「上一项」「下一项」有同样的翻页效果。长批次的缩略图栏会跟随键盘选中项滚动。
@@ -42,8 +53,36 @@ cargo test --release --offline --locked viewer_batch_home_end_wrap_and_keep_view
 
 浏览器数据只描述原版控件与媒体时钟。静音样例只能验证 `preservesPitch` 属性保持开启，无法判断可听音高。Rust 侧音高用合成正弦波的过零次数和均方根幅度验证。音频回调测试不打开系统声卡，无法测量真实输出延迟、听感或带声 4K 视频在设备上的长期同步。
 
-## 本轮覆盖
+## 早期单轨播放验证
 
 媒体模块默认运行 31 项通过，另 6 项在准备合成夹具后显式运行通过。新增 8 项测试覆盖实际 egui 点击、音量、时钟、定位、暂停、循环、短片段、声道相位和保音高变速。48 kHz 反相立体声 480 帧在半速下得到 960 帧，尾部补零为 0 帧。12 个单帧瞬态分别检查位置、幅度和次数。44.1 和 48 kHz 的 AAC 在 0 和 0.982 秒起播，三档速度共 12 组，脉冲与画面源时标的偏差均小于 2 ms。
 
 显式测试覆盖 [Opus、VP9 和外部变帧率解码](timing.md)、Windows 变帧率循环及[无声 4K 长 GOP 定位](long-playback.md)。64 秒样片的 1,920 帧按各自解码器的参考路径比较，预览像素与时间戳均匹配。OpenH264 与 FFmpeg 两条参考路径之间有 2,486 个像素的舍入差异。本轮没有强制使用 Media Foundation。外部解码计量中的 8 个子进程共取得 583 个有效样本，本地和非本地峰值均为 0 B。该计量不覆盖桌面合成器、采样间隙和启动及退出时暂时无法读取的区间。
+
+
+## 双轨和历史复测方法
+
+使用独立 Windows x64 环境，准备 FFmpeg、FFprobe、可读的进程显存计数器和已安装依赖的 ComfyUI 测试副本。联机部分沿用项目的 `target/comfy-test`、`target/test-venv`、Playwright 和 Edge。测试需要空闲的 18189 和 18199 回环端口。脚本会为临时后端建立随机账号，结束后回收服务和文件。准备条件不齐时可先只跑本地混流。
+
+~~~powershell
+$python = ".\target\test-venv\Scripts\python.exe"
+cargo build --release --locked --features metrics
+$exe = ".\target\release\Better-CUI.exe"
+& $python -B -s -X utf8 scripts/compat/local_mux.py --exe $exe --measure
+& $python -B -s -X utf8 scripts/compat/mux_sync.py --exe $exe --play
+
+# 从 Cargo 的 JSON 消息取得实际的测试程序。它可能和桌面程序位于不同盘符。
+$build = cargo test --locked --release --features metrics --no-run --message-format=json
+if ($LASTEXITCODE) { throw "测试程序编译失败" }
+$tests = $build | ForEach-Object { $_ | ConvertFrom-Json } |
+    Where-Object { $_.reason -eq "compiler-artifact" -and $_.profile.test -and $_.executable } |
+    Select-Object -ExpandProperty executable -First 1
+& $python -B -s -X utf8 scripts/compat/audio_tracks.py --test-exe $tests
+& $python -B -s -X utf8 scripts/compat/media_decode_suite.py --test-exe $tests --long-decoder both
+& $python -B -s -X utf8 scripts/compat/media_history_suite.py --test-exe $tests
+& $python -B -s -X utf8 scripts/compat/canvas_live_suite.py --test-exe $tests
+~~~
+
+混流需要允许外部工具。运行前请确认当前终端未设置 `BETTER_CUI_INTERNAL_ONLY=1`。长片播放的子进程会自行启用该限制。需要缩短测试时，去掉 `--play` 可只验封装和同步，解码套件可将 `--long-decoder both` 换成 `--skip-long`。若 Windows 的 Python 系统查询卡住，可给两个联机脚本追加 `--no-wmi`，仅影响当前测试进程。
+
+画布套件默认运行 24 项。要测取消第二项时保留第一项，在命令后加 `--only cancel_second_keeps_first_output`。另可用 `--extended` 单独测双窗口取消、动态提示、两种布局框和节点目录顺序。扩展组依赖 [stage.py](../scripts/compat/stage.py) 指定版本的 TextToList 源文件和[本地等待节点](../scripts/compat/queue_fixture.py)。运行前请确认 `target/reference` 中已准备好该源码，脚本会核对摘要。

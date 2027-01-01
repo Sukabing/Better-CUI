@@ -158,6 +158,7 @@ pub struct Gallery {
     pub blit: Option<crate::blit::Blit>,
     pub(crate) notice: String,
     pub player: Option<crate::media::Player>,
+    popup_video: Option<PopupVideo>,
     hover: Option<Hover>,
     pub hover_frames: usize,
 }
@@ -165,6 +166,40 @@ pub struct Gallery {
 struct Hover {
     player: crate::media::Player,
     texture: Option<TextureHandle>,
+}
+
+/// 普通帧由 Blit 在 UI 之后合成，菜单打开时改由 egui 的 CPU 光栅器按图层绘制。
+/// 此纹理独立于批次封面，只在弹窗期间存在。弱引用避免暂停帧重复上传，
+/// 也防止上一帧的分配地址被复用时误认为画面没有变化。
+struct PopupVideo {
+    frame: std::sync::Weak<egui::ColorImage>,
+    texture: TextureHandle,
+}
+
+impl PopupVideo {
+    fn paint(cache: &mut Option<Self>, p: &Painter, frame: &Arc<egui::ColorImage>, target: Rect) {
+        let pixels = || egui::ImageData::Color(frame.clone());
+        let options = egui::TextureOptions::LINEAR;
+        let video = cache.get_or_insert_with(|| Self {
+            frame: Arc::downgrade(frame),
+            texture: p.ctx().load_texture("popup-video", pixels(), options),
+        });
+        if video.frame.as_ptr() != Arc::as_ptr(frame) {
+            video.texture.set(pixels(), options);
+            video.frame = Arc::downgrade(frame);
+        }
+        paint(p, &video.texture, target);
+    }
+}
+
+/// 对齐 Blit 中播放线的物理像素起点和宽度。先按完整波形定位，再按可见区裁切。
+fn paint_playhead(p: &Painter, target: Rect, fraction: f32) {
+    let dpi = p.pixels_per_point();
+    let x = ((target.left() + target.width() * fraction) * dpi).floor() / dpi;
+    let width = (1.5 * dpi).ceil() / dpi;
+    let line = Rect::from_min_size(pos2(x, target.top()), vec2(width, target.height()));
+    p.with_clip_rect(target)
+        .rect_filled(line, 0., C::from_rgb(255, 192, 94));
 }
 
 fn fit(area: Rect, size: Vec2) -> Rect {
@@ -463,6 +498,7 @@ impl Gallery {
         }
     }
     fn select(&mut self, id: String, index: usize) {
+        self.popup_video = None;
         self.player = None;
         self.current = id;
         self.index = index;
@@ -569,6 +605,7 @@ impl Gallery {
     }
     pub fn close(&mut self) {
         self.blit = None;
+        self.popup_video = None;
         self.hover = None;
         self.player = None;
         self.opened = false;
@@ -1015,7 +1052,19 @@ impl Gallery {
             }
             playhead = Some((player.position() / info.seconds) as f32);
         }
-        // 下拉菜单可能遮挡主图。此时让 egui 按自身图层绘制，防止位图覆盖弹出层。
+        // 播放菜单可能就在这一帧打开。等控件处理完输入再决定合成路径，
+        // 否则后合成的画面会在打开菜单的第一帧盖住菜单。
+        if let Some(player) = &mut self.player {
+            ui.allocate_ui(vec2(ui.available_width(), 40.), |ui| player.controls(ui));
+            if !player.error.is_empty() {
+                self.notice = player.error.clone();
+            }
+        }
+        let popup = egui::Popup::is_any_open(&ctx);
+        if !popup {
+            self.popup_video = None;
+        }
+        self.blit = None;
         if let Some(files) = &mut files
             && batch[self.index].original.is_none()
         {
@@ -1024,8 +1073,19 @@ impl Gallery {
             } else {
                 files.placeholder(ui, self.index, area);
             }
-        } else if egui::Popup::is_any_open(&ctx) {
-            paint(&p, thumb, target);
+        } else if popup {
+            if let Some(frame) = self
+                .player
+                .as_ref()
+                .and_then(|player| player.frame.as_ref())
+            {
+                PopupVideo::paint(&mut self.popup_video, &p, frame, target);
+            } else {
+                paint(&p, thumb, target);
+            }
+            if let Some(fraction) = playhead {
+                paint_playhead(&p, target, fraction);
+            }
         } else {
             self.blit = Some(crate::blit::Blit {
                 playhead,
@@ -1033,12 +1093,6 @@ impl Gallery {
                 target,
                 clip: area.intersect(p.clip_rect()),
             });
-        }
-        if let Some(player) = &mut self.player {
-            ui.allocate_ui(vec2(ui.available_width(), 40.), |ui| player.controls(ui));
-            if !player.error.is_empty() {
-                self.notice = player.error.clone();
-            }
         }
         let mut choice = None;
         if batch.len() > 1 {
@@ -1081,7 +1135,10 @@ impl Gallery {
                     });
                 });
         }
-        if let Some(i) = choice {
+        // 与键盘导航一致，重复点击当前缩略图保留位置、静音、倍速及缩放。
+        if let Some(i) = choice
+            && i != self.index
+        {
             self.select(self.current.clone(), i);
             ctx.request_repaint();
         }
@@ -1387,6 +1444,142 @@ mod tests {
         g.zoom = 3.;
         press(&mut g, &[Key::End, Key::ArrowRight], egui::Modifiers::NONE);
         assert_eq!((g.index, g.zoom), (0, 3.));
+    }
+
+    /// 使用已有的合成测试视频。暂停在非首帧，保证封面、解码帧和静态邻项
+    /// 三者可区分。与历史查看器共用 show_inner，不打开声卡或网络连接。
+    #[test]
+    fn viewer_popup_video_and_thumbnail_reselection() -> Result<()> {
+        let ctx = Context::default();
+        let mut g = Gallery::default();
+        let clip = Path::new(env!("CARGO_MANIFEST_DIR")).join("examples/timing.mp4");
+        let (poster, source) = crate::media::read("timing.mp4", std::fs::File::open(clip)?)?;
+        g.insert(&ctx, "1".into(), poster, Some(source), false);
+        g.insert(
+            &ctx,
+            "1".into(),
+            egui::ColorImage::filled([4, 4], C::BLUE),
+            None,
+            true,
+        );
+        g.open("1", 0);
+        g.zoom = 1.5;
+        let source = g.nodes["1"][0].original.clone().unwrap();
+        let mut player = crate::media::Player::new(source, 640);
+        player.playing = false;
+        player.seek(0.6);
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while player.frame.is_none() {
+            player.update(&ctx);
+            assert!(player.error.is_empty(), "{}", player.error);
+            assert!(std::time::Instant::now() < deadline, "定位超时");
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        g.player = Some(player);
+        let draw = |gallery: &mut Gallery, popup: bool, events| {
+            let input = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1140., 640.))),
+                events,
+                ..Default::default()
+            };
+            ctx.run_ui(input, |ui| {
+                if popup {
+                    egui::Popup::open_id(&ctx, egui::Id::unique("viewer-test"));
+                } else {
+                    egui::Popup::close_all(&ctx);
+                }
+                gallery.show(ui, None, None);
+            })
+        };
+        let mut opened = draw(&mut g, true, vec![]);
+        let id = g.popup_video.as_ref().unwrap().texture.id();
+        assert!(g.blit.is_none());
+        assert_ne!(id, g.nodes["1"][0].thumb.id());
+        assert!(opened.shapes.iter().any(|s| s.shape.texture_id() == id));
+        let egui::ImageData::Color(image) = &opened.textures_delta.set[&id][0].image;
+        assert!(Arc::ptr_eq(image, g.detail.as_ref().unwrap()));
+        opened.textures_delta.clear();
+
+        let mut paused = draw(&mut g, true, vec![]);
+        assert!(!paused.textures_delta.set.contains_key(&id));
+        paused.textures_delta.clear();
+        // 模拟下一张已交付的画面，不依赖测试机速度或播放时钟。
+        let next = Arc::new(egui::ColorImage::filled([16, 8], C::GREEN));
+        g.player.as_mut().unwrap().frame = Some(next.clone());
+        let mut updated = draw(&mut g, true, vec![]);
+        let egui::ImageData::Color(image) = &updated.textures_delta.set[&id][0].image;
+        assert!(Arc::ptr_eq(image, &next));
+        updated.textures_delta.clear();
+        let mut closed = draw(&mut g, false, vec![]);
+        assert!(closed.textures_delta.free.contains(&id));
+        assert!(g.popup_video.is_none());
+        assert!(Arc::ptr_eq(&g.blit.as_ref().unwrap().image, &next));
+        closed.textures_delta.clear();
+
+        // 从实际绘制的缩略图取鼠标坐标，先点当前项，再点相邻项。
+        for index in [0, 1] {
+            let mut out = draw(&mut g, false, vec![]);
+            let thumb = g.nodes["1"][index].thumb.id();
+            let pos = out
+                .shapes
+                .iter()
+                .find(|s| s.shape.texture_id() == thumb)
+                .unwrap()
+                .shape
+                .visual_bounding_rect()
+                .center();
+            out.textures_delta.clear();
+            for pressed in [true, false] {
+                draw(
+                    &mut g,
+                    false,
+                    vec![
+                        egui::Event::PointerMoved(pos),
+                        egui::Event::PointerButton {
+                            pos,
+                            button: egui::PointerButton::Primary,
+                            pressed,
+                            modifiers: egui::Modifiers::NONE,
+                        },
+                    ],
+                )
+                .textures_delta
+                .clear();
+            }
+            assert_eq!(g.index, index);
+            if index == 0 {
+                let player = g.player.as_ref().unwrap();
+                assert!(!player.playing && player.position() == 0.6 && g.zoom == 1.5);
+            } else {
+                assert!(g.player.is_none() && g.zoom == 1.);
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn viewer_popup_playhead_uses_full_waveform_before_clipping() {
+        let ctx = Context::default();
+        let target = Rect::from_min_size(pos2(-40., 30.), vec2(200., 60.));
+        let clip = Rect::from_min_size(pos2(40., 40.), vec2(80., 20.));
+        let mut out = ctx.run_ui(Default::default(), |ui| {
+            paint_playhead(&ui.painter_at(clip), target, 0.5);
+        });
+        let (line, visible) = out
+            .shapes
+            .iter()
+            .find_map(|s| {
+                if let egui::Shape::Rect(rect) = &s.shape
+                    && rect.fill == C::from_rgb(255, 192, 94)
+                {
+                    return Some((rect.rect, s.clip_rect));
+                }
+                None
+            })
+            .unwrap();
+        assert_eq!(line, Rect::from_min_size(pos2(60., 30.), vec2(2., 60.)));
+        assert_eq!(visible, clip);
+        out.textures_delta.clear();
     }
 
     /// 旧结果消失时可能仍有另一支图片，或只剩输入文件。模拟工具栏再次打开并绘制，

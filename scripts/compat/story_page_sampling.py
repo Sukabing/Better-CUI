@@ -1,0 +1,248 @@
+"""比较 Rust 导出的 MossJSONPage 参数接线和手填参数在原生 KSampler 上生成的像素。
+
+仅运行固定样例及 CPU 随机小网络。正负条件张量由测试夹具固定，文本单独走原生
+PreviewAny。此测试不能衡量 CLIP、生成质量或原插件的分格算法。
+"""
+import argparse
+from contextlib import contextmanager
+from copy import deepcopy
+import hashlib
+from io import BytesIO
+import json
+import os
+from pathlib import Path
+import socket
+import subprocess
+import sys
+from tempfile import TemporaryDirectory
+import time
+from urllib.parse import urlencode
+from urllib.request import ProxyHandler, Request, build_opener
+from uuid import uuid4
+
+from story_page_test import EXAMPLE, FILE, NAME, ROOT, sample
+
+COMFY = ROOT / "target/comfy-test"
+HOST, PORT = "127.0.0.1", 18228
+BASE = f"http://{HOST}:{PORT}"
+HTTP = build_opener(ProxyHandler({}))
+
+
+def fetch(route, data=None):
+    req = Request(BASE + route, data=None if data is None else json.dumps(data).encode(),
+                  headers={"Content-Type": "application/json"})
+    with HTTP.open(req, timeout=15) as response:
+        return response.read()
+
+
+@contextmanager
+def isolated(folder, no_wmi):
+    # 只允许临时模块；随机模块名同时标识服务身份。关闭节点缓存让两次
+    # 计算都实际经过 U-Net 和 VAE，避免缓存相同结果造成误判。
+    with socket.socket() as sock:
+        if hasattr(socket, "SO_EXCLUSIVEADDRUSE"):
+            sock.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
+        sock.bind((HOST, PORT))
+    module = "story_sample_" + uuid4().hex
+    base = folder / "base"
+    plugin = base / "custom_nodes" / module
+    plugin.mkdir(parents=True)
+    (plugin / "story.py").write_bytes(FILE.read_bytes())
+    # 直接使用仓库中的随机网络定义，避免意外加载另一个后端的同名插件。
+    fixture = Path(__file__).with_name("gpu_fixture.py")
+    (plugin / "tiny.py").write_bytes(fixture.read_bytes())
+    (plugin / "__init__.py").write_text(
+        "from . import tiny, story\n"
+        "NODE_CLASS_MAPPINGS = {**tiny.NODE_CLASS_MAPPINGS, **story.NODE_CLASS_MAPPINGS}\n", "utf8")
+    env = dict(os.environ, TEMP=str(folder), TMP=str(folder), PYTHONDONTWRITEBYTECODE="1",
+               OMP_NUM_THREADS="1", MKL_NUM_THREADS="1", CUDA_VISIBLE_DEVICES="-1",
+               HF_HUB_OFFLINE="1", TRANSFORMERS_OFFLINE="1")
+    python = [sys.executable, "-B", "-s", "-X", "utf8"]
+    if os.name == "nt":
+        # 直接持有解释器进程，避免 Windows venv 的中间启动器退出后服务残留。
+        python[0] = sys._base_executable
+        env["PYTHONPATH"] = str(Path(sys.prefix) / "Lib/site-packages")
+        if no_wmi:
+            python += ["-c", "import os,runpy,sys;sys.modules['_wmi']=None;sys.argv.pop(0);"
+                       "sys.path[0]=os.path.dirname(sys.argv[0]);runpy.run_path(sys.argv[0],run_name='__main__')"]
+    cmd = [*python, str(COMFY / "main.py"), "--cpu", "--offline", "--disable-dynamic-vram",
+           "--listen", HOST, "--port", str(PORT), "--cache-none", "--disable-auto-launch",
+           "--base-directory", str(base), "--disable-all-custom-nodes",
+           "--whitelist-custom-nodes", module, "--database-url", "sqlite:///:memory:"]
+    logfile = folder / "server.log"
+    with logfile.open("xb") as log:
+        proc = subprocess.Popen(cmd, cwd=folder, env=env, stdin=subprocess.DEVNULL,
+                                stdout=log, stderr=subprocess.STDOUT,
+                                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+        try:
+            deadline = time.monotonic() + 120
+            while True:
+                if proc.poll() is not None:
+                    raise RuntimeError("临时服务已退出")
+                try:
+                    catalog = json.loads(fetch("/object_info"))
+                    break
+                except OSError:
+                    if time.monotonic() >= deadline:
+                        raise TimeoutError("分镜 CPU 服务未启动")
+                    time.sleep(.5)
+            if any(catalog[k]["python_module"] != "custom_nodes." + module
+                   for k in [NAME, "BCUI_TinyDiffusion", "BCUI_DeviceReport"]):
+                raise RuntimeError("端口上的节点不属于当前服务")
+            yield proc, catalog
+        except Exception:
+            print(logfile.read_text("utf8", errors="replace")[-1600:], file=sys.stderr)
+            raise
+        finally:
+            if proc.poll() is None:
+                proc.terminate()
+            try:
+                proc.wait(timeout=20)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.wait()
+
+
+def linked_workflow(values, override):
+    """从已有两个公开样例构造画布，五个数值参数直接接到真实控件端口。"""
+    workflow = json.loads(Path(__file__).with_name("inference.json").read_bytes())
+    page, preview = json.loads(EXAMPLE.read_bytes())["nodes"][:2]
+    body = sample()
+    width, height, seed, steps, cfg = values
+    body["layout"].update(width=width, height=height, seed=7 if override else seed,
+                          steps=steps, cfg=cfg, negative="blur")
+    page.update(id=7, pos=[-620, 0])
+    fields = dict(json_text=json.dumps(body, ensure_ascii=False), layout_override="",
+                  seed_override=seed if override else -1)
+    page.update(widgets_values=list(fields.values()), widgets_values_named=fields)
+    # 备用控件故意与测试值不同，接线丢失时像素对照必须失败。
+    workflow["nodes"].append(page)
+    slots = [(8, "source"), (2, "width"), (2, "height"), (3, "seed"),
+             (3, "steps"), (3, "cfg"), (9, "source"), (10, "source")]
+    for slot, (node_id, name) in enumerate(slots):
+        output = page["outputs"][slot]
+        kind = output["type"]
+        link = 10 + slot
+        if name == "source":
+            dest = deepcopy(preview)
+            dest.update(id=node_id, pos=[1300, 300 * (node_id - 8)], title=output["name"])
+            workflow["nodes"].append(dest)
+            port = 0
+            dest["inputs"][port]["link"] = link
+        else:
+            dest = workflow["nodes"][node_id - 1]
+            port = len(dest["inputs"])
+            dest["inputs"].append({"name": name, "type": kind, "link": link, "widget": {"name": name}})
+        output["links"] = [link]
+        workflow["links"].append([link, 7, slot, node_id, port, kind])
+    workflow.update(last_node_id=10, last_link_id=17)
+    return workflow, fields
+
+
+def reference(values):
+    """独立按字面值组图，不从导出结果反推对照参数。"""
+    width, height, seed, steps, cfg = values
+
+    def node(class_type, **inputs):
+        return {"class_type": class_type, "inputs": inputs}
+
+    return {
+        "1": node("BCUI_TinyDiffusion"),
+        "2": node("EmptyLatentImage", width=width, height=height, batch_size=1),
+        "3": node("KSampler", model=["1", 0], positive=["1", 1], negative=["1", 2],
+                  latent_image=["2", 0], seed=seed, steps=steps, cfg=cfg,
+                  sampler_name="euler", scheduler="normal", denoise=1.0),
+        "4": node("VAEDecode", samples=["3", 0], vae=["1", 3]),
+        "5": node("PreviewImage", images=["4", 0]),
+        "6": node("BCUI_DeviceReport", stats=["1", 4], image=["4", 0]),
+    }
+
+
+def export(folder, exe, values, override):
+    workflow, fields = linked_workflow(values, override)
+    src, dest = folder / f"story-{override}.json", folder / f"api-{override}.json"
+    src.write_text(json.dumps(workflow), "utf8")
+    subprocess.run([exe, src, "--catalog", folder / "catalog.json", "--export-api", dest],
+                   cwd=folder, timeout=60, check=True)
+    prompt = json.loads(dest.read_bytes())
+    expected = reference([["7", i] for i in range(1, 6)])
+    expected["7"] = {"class_type": NAME, "inputs": fields}
+    for key, slot in [("8", 0), ("9", 6), ("10", 7)]:
+        expected[key] = {"class_type": "PreviewAny", "inputs": {"source": ["7", slot]}}
+    # 不允许提交意外的模型加载器、文件写入节点或更大的潜空间。
+    if set(prompt) != set(expected):
+        raise ValueError("执行图节点编号发生变化")
+    for key, node in prompt.items():
+        if {k: v for k, v in node.items() if k != "_meta"} != expected[key]:
+            raise ValueError(f"节点 {key} 的类型、接线或值与预期不一致")
+    return prompt
+
+
+def pixels(proc, prompt, values):
+    from PIL import Image
+    if proc.poll() is not None:
+        raise RuntimeError("临时服务已退出，停止提交")
+    job = json.loads(fetch("/prompt", {"prompt": prompt}))["prompt_id"]
+    deadline = time.monotonic() + 100
+    while time.monotonic() < deadline:
+        task = json.loads(fetch("/history/" + job)).get(job)
+        if task:
+            break
+        time.sleep(.15)
+    else:
+        raise TimeoutError("等待分镜采样超时")
+    if task["status"]["status_str"] != "success":
+        raise RuntimeError("分镜采样失败")
+    outputs = task["outputs"]
+    width, height, seed, steps, cfg = values
+    if "7" in prompt:
+        report = outputs["9"]["text"][0]
+        if ("早上好！" not in outputs["8"]["text"][0] or outputs["10"]["text"] != ["blur"]
+                or f"{width}×{height}" not in report or f"seed={seed} steps={steps} cfg={cfg}" not in report):
+            raise AssertionError("分镜提示词、报告或负面文本不符")
+    stats = json.loads(outputs["6"]["text"][0])
+    if (stats["shape"] != [1, height, width, 3] or stats["decoder"] != 1
+            or not steps <= stats["unet"] <= steps * 2 or stats["cuda_allocated"] != 0
+            or any(stats[key] != "cpu" for key in ("unet_device", "decoder_device"))):
+        raise AssertionError(stats)
+    image, = outputs["5"]["images"]
+    if image["type"] != "temp":
+        raise AssertionError("预览没有写入临时目录")
+    with Image.open(BytesIO(fetch("/view?" + urlencode(image)))) as png:
+        if png.format != "PNG" or png.size != (width, height):
+            raise AssertionError("临时预览格式或尺寸不符")
+        return png.convert("RGB").tobytes()
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--no-wmi", action="store_true", help="Windows 机器信息查询阻塞时使用后备查询")
+    parser.add_argument("--exe", type=Path, default=ROOT / "target/release" /
+                        ("Better-CUI.exe" if os.name == "nt" else "Better-CUI"))
+    args = parser.parse_args()
+    if not (COMFY / "main.py").is_file() or (COMFY / "extra_model_paths.yaml").exists():
+        parser.error("需要不含额外模型路径配置的 target/comfy-test")
+    with TemporaryDirectory(prefix="story-sampling-") as tmp:
+        folder = Path(tmp)
+        with isolated(folder, args.no_wmi) as (proc, catalog):
+            (folder / "catalog.json").write_text(json.dumps(catalog), "utf8")
+            for values, override in [((128, 64, 7, 3, 2.5), False), ((96, 80, 0, 4, 4.5), True)]:
+                prompt = export(folder, args.exe.resolve(), values, override)
+                actual = pixels(proc, prompt, values)
+                literal = pixels(proc, reference(values), values)
+                if actual != literal:
+                    raise AssertionError("分镜接线与手填采样结果出现像素差异")
+                # 同一例只换种子作为阳性对照，防止固定图像或缓存掩盖接线问题。
+                changed = (*values[:2], values[2] + 1, *values[3:])
+                if pixels(proc, reference(changed), changed) == actual:
+                    raise AssertionError("换种子后像素没有变化")
+                print(f"story_sampling values={values} rgb_pixels={len(actual)//3} changed=0 "
+                      f"seed_control=different sha256={hashlib.sha256(actual).hexdigest()}")
+            if len(json.loads(fetch("/history"))) != 6:
+                raise AssertionError("隔离任务数异常")
+            print("story_sampling jobs=6 cpu unet=ok vae=ok prompt_report_negative=ok "
+                  "clip=false pretrained=false")
+
+
+if __name__ == "__main__":
+    main()

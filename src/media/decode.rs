@@ -49,8 +49,8 @@ impl Startup {
     pub fn probe(self, path: &Path) -> Result<(Info, Vec<f64>)> {
         let mut cmd = tool("ffprobe");
         const STREAMS: &str = concat!(
-            "stream=index,codec_type,codec_name,width,height,avg_frame_rate,r_frame_rate,duration:",
-            "stream_side_data=rotation:stream_disposition=attached_pic:format=duration,start_time"
+            "stream=index,codec_type,codec_name,width,height,avg_frame_rate,r_frame_rate,start_time,duration:",
+            "stream_side_data=rotation:stream_disposition=attached_pic,default:format=duration,start_time"
         );
         // 对短片在同一次探测中读取有上限的包时间戳，不额外运行第二个探测进程。
         // 达到包数上限时不能把截断的前段当成整条时间线。
@@ -77,8 +77,8 @@ impl Startup {
         let video = streams
             .iter()
             .find(|v| v["codec_type"] == "video" && v["disposition"]["attached_pic"] != 1);
-        let audio = streams.iter().any(|v| v["codec_type"] == "audio");
-        ensure!(video.is_some() || audio, "没有可播放的音视频流");
+        let tracks = Tracks::external(streams, video.is_some());
+        ensure!(video.is_some() || tracks.count > 0, "没有可播放的音视频流");
         let seconds = std::iter::once(&data["format"])
             .chain(streams)
             .filter_map(|s| s["duration"].as_str()?.parse::<f64>().ok())
@@ -86,7 +86,7 @@ impl Startup {
             .context("媒体时长无效或超过 24 小时")?;
         let mut info = Info {
             seconds,
-            audio,
+            tracks,
             video: video.is_some(),
             fps: 0.,
             codec: Codec::Ffmpeg,
@@ -128,6 +128,21 @@ impl Startup {
         } else {
             Vec::new()
         };
+        // 只有轨道起点与容器一致且有独立时长时，才可把画面和尾音分开。
+        // 无时间表时，拖入音频尾部仍需从真实的最后一张图开始解码。
+        let number = |field: &V| field.as_str()?.parse::<f64>().ok();
+        if starts.is_empty()
+            && info.has_audio()
+            && let Some(v) = video
+            && number(&v["start_time"]) == Some(0.)
+            && number(&data["format"]["start_time"]) == Some(0.)
+            && let Some(end) = number(&v["duration"])
+            && end > 0.
+            && end < seconds
+        {
+            info.tracks.end = seconds;
+            info.seconds = end;
+        }
         Ok((info, starts))
     }
 }
@@ -167,11 +182,15 @@ fn video(
     ]);
     (cmd, size)
 }
-fn pcm(path: &Path, seconds: f64, rate: u32, channels: u16) -> Command {
+fn pcm(path: &Path, seconds: f64, rate: u32, channels: u16, track: usize) -> Command {
     let mut cmd = input(path, seconds);
     cmd.args([
         "-map",
-        "0:a:0",
+        &format!("0:a:{track}"),
+        // 裸 PCM 不携带时间戳。按输入定位后的相对时间补齐晚起音轨，
+        // 不让视频开始或向前定位时第一包声音抢先播放。
+        "-af",
+        &format!("aresample={rate}:first_pts=0"),
         "-vn",
         "-sn",
         "-dn",
@@ -188,9 +207,11 @@ fn pcm(path: &Path, seconds: f64, rate: u32, channels: u16) -> Command {
 impl Startup {
     pub fn poster(self, path: &Path, info: Info, indexed: bool) -> Result<ColorImage> {
         if !info.video {
-            return self.consume(pcm(path, 0., WAVE_RATE, 1), "waveform", move |pipe| {
-                waveform(pipe, info)
-            });
+            return self.consume(
+                pcm(path, 0., WAVE_RATE, 1, info.tracks.default),
+                "waveform",
+                move |pipe| waveform(pipe, info),
+            );
         }
         let (mut cmd, size) = video(path, info, 640, 0., indexed);
         cmd.args(["-frames:v", "1", "pipe:1"]);
@@ -324,9 +345,10 @@ impl Pipe {
         seconds: f64,
         rate: u32,
         channels: u16,
+        track: usize,
     ) -> Result<(Self, Receiver<Vec<u8>>)> {
         Self::open(
-            pcm(path, seconds, rate, channels),
+            pcm(path, seconds, rate, channels, track),
             1024 * 4 * channels as usize,
             8,
             true,
@@ -412,6 +434,13 @@ impl Video {
     ) -> Result<Self> {
         let cancel = Arc::new(AtomicBool::new(false));
         if matches!(info.codec, Codec::Animation | Codec::OpenH264) {
+            // 预读循环把 next == loop_end 视为已交付末帧。拖到尾音末端时
+            // 首次轮询仍须取一帧，两个解码器也必须从同一个有效的显示时间开始。
+            let seconds = if info.codec == Codec::OpenH264 {
+                starts.last().map_or(seconds, |last| seconds.min(*last))
+            } else {
+                seconds
+            };
             let size = avc::scaled(info, edge);
             let webp = path
                 .extension()
@@ -431,6 +460,7 @@ impl Video {
             let (err, error) = mpsc::channel();
             let worker = cancel.clone();
             let alpha = info.codec == Codec::Animation;
+            let last_frame = starts.last().copied();
             std::thread::spawn(move || {
                 // 暂停定位只需要目标帧。即使 UI 还没轮询，也立即结束解码，
                 // 释放文件、参考帧和像素转换缓冲，避免填满队列再等接收端销毁。
@@ -444,7 +474,24 @@ impl Video {
                         ))
                     })
                 } else {
-                    avc::play(file, prefetch, repeat, seconds, size, &worker, send)
+                    // 声音比画面长时，尾帧保持到播放器时间线结束。两种 CPU
+                    // 解码器和跨循环预读共用这个边界，不消耗下一轮的首帧。
+                    avc::play(
+                        file,
+                        prefetch,
+                        repeat,
+                        seconds,
+                        size,
+                        &worker,
+                        |(end, frame, backend)| {
+                            let until = if last_frame.is_some_and(|last| end > last) {
+                                end.max(info.seconds)
+                            } else {
+                                end
+                            };
+                            send((until, frame, backend))
+                        },
+                    )
                 };
                 if let Err(e) = result {
                     let _ = err.send(format!("{e:#}"));
@@ -533,7 +580,7 @@ impl Video {
 fn waveform_short_reads_and_incomplete_tail() -> Result<()> {
     let info = Info {
         video: false,
-        audio: true,
+        tracks: Tracks::SINGLE,
         size: [4, 16],
         seconds: 4. / WAVE_RATE as f64,
         fps: 0.,
@@ -553,5 +600,41 @@ fn waveform_short_reads_and_incomplete_tail() -> Result<()> {
     for n in [0, 13, 14, 15] {
         assert!(waveform(&bytes[..n], info).is_err());
     }
+    Ok(())
+}
+
+/// 固定空队列，模拟画面落后于声音且用户刚换轨。使用静音模式观察同一路
+/// 初始化分支，避免测试设备产生声音。旧逻辑会把新轨起点错误地回退至 0.4 秒。
+#[cfg(test)]
+#[test]
+fn tail_seek_and_clock_reset_during_video_stall() -> Result<()> {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("examples/timing.mp4");
+    let (_, source) = super::local(&path)?;
+    let mut p = super::Player::new(Arc::new(source), 640);
+    p.info.seconds += 1.;
+    let mut decoder = Video::open(
+        &path,
+        p.info,
+        &p.source.frame_starts,
+        p.info.seconds,
+        640,
+        false,
+        false,
+    )?;
+    // 强制应用预读循环的结束判定，测试机不必具备 4K、多核或 MF。
+    decoder.loop_end = Some(p.info.seconds);
+    assert!(!decoder.at_loop_end());
+    assert_eq!(decoder.next, *p.source.frame_starts.last().unwrap());
+    let (_producer, empty) = mpsc::sync_channel(1);
+    decoder.rx = Frames::Timed(empty);
+    decoder.error = None;
+    decoder.next = 0.4;
+    p.decoder = Some(decoder);
+    p.waiting = false;
+    p.at = 0.5;
+    p.reset_clock();
+    p.advance(&egui::Context::default())?;
+    assert_eq!((p.at, p.origin, p.buffered), (0.5, 0.5, 0.));
+    assert!(p.clock.is_some());
     Ok(())
 }

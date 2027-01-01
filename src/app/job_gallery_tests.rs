@@ -294,3 +294,94 @@ fn history_remove_isolated() -> Result<()> {
     println!("history_remove ui=ok cancel_clear=ok deleted=2 kept=1 submitted=0");
     Ok(())
 }
+
+/// 由隔离服务实际完成双轨混流后，从任务面板进入预览。只访问本轮随机用户，
+/// 不允许把原图替换为测试图，也不把历史输出混入实时画布。
+#[test]
+#[ignore = "需要 scripts/compat/media_history_suite.py 的临时双轨输出"]
+fn history_mixed_video_tracks() -> Result<()> {
+    use super::tests::text_control;
+    let base = "http://127.0.0.1:18199";
+    let account = std::env::var("BETTER_CUI_MIX_ACCOUNT")?;
+    let job = std::env::var("BETTER_CUI_MIX_JOB")?;
+    let users = backend::get(&backend::http(), &format!("{base}/users"))?;
+    ensure!(
+        account.starts_with("media_")
+            && users["users"][&account] == "镜头组"
+            && backend::valid_id(&job),
+        "需要本轮隔离任务"
+    );
+    let ctx = egui::Context::default();
+    let mut app = App::new(parse(crate::SAMPLE)?, None, base.into());
+    let before = (app.doc.clone(), app.tabs.id(), app.undo.len());
+    app.jobs.preload(&ctx, base)?;
+    for _ in 0..4 {
+        tick(&ctx, &mut app, vec![]);
+    }
+    let hit = app.jobs.preview_hit.context("没有成片预览入口")?;
+    gesture(&ctx, &mut app, hit, hit);
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    let file = loop {
+        tick(&ctx, &mut app, vec![]);
+        let gallery = &app.jobs.viewer.as_ref().context("历史窗口已关闭")?.gallery;
+        if let Some(player) = &gallery.player
+            && player.frame.is_some()
+        {
+            let source = gallery
+                .nodes
+                .get(&job)
+                .and_then(|v| v.first())
+                .and_then(|f| f.original.as_ref())
+                .context("取回了错误的历史任务")?;
+            ensure!(source.size == [160, 96], "成片尺寸不匹配");
+            break source.path.to_path_buf();
+        }
+        ensure!(std::time::Instant::now() < deadline, "预览解码超时");
+        std::thread::sleep(Duration::from_millis(8));
+    };
+    let click = |app: &mut App, label: &str| {
+        for _ in 0..4 {
+            tick(&ctx, app, vec![]);
+        }
+        let pos = text_control(&ctx, app, label, 0.);
+        gesture(&ctx, app, pos, pos);
+    };
+    click(&mut app, "暂停");
+    let position = app
+        .jobs
+        .viewer
+        .as_ref()
+        .unwrap()
+        .gallery
+        .player
+        .as_ref()
+        .unwrap()
+        .position();
+    click(&mut app, "1× · 音轨 1");
+    click(&mut app, "音轨 2");
+    for _ in 0..4 {
+        tick(&ctx, &mut app, vec![]);
+    }
+    text_control(&ctx, &mut app, "1× · 音轨 2", 0.);
+    let player = app
+        .jobs
+        .viewer
+        .as_ref()
+        .unwrap()
+        .gallery
+        .player
+        .as_ref()
+        .unwrap();
+    assert!(!player.playing && player.position() == position && player.frame.is_some());
+    keypress(&ctx, &mut app, Key::Escape);
+    for _ in 0..3 {
+        tick(&ctx, &mut app, vec![]);
+    }
+    ensure!(
+        app.jobs.viewer.is_none() && app.jobs.open && !file.exists(),
+        "未释放视频或历史窗口"
+    );
+    assert_eq!(before, (app.doc, app.tabs.id(), app.undo.len()));
+    println!("history_mux tracks=2 switched=ok paused=kept canvas=unchanged close=released");
+    Ok(())
+}

@@ -773,7 +773,7 @@ fn audio_waveform_and_export() {
     let info = source.media.unwrap();
     assert!(
         info.codec == crate::media::Codec::Symphonia
-            && info.audio
+            && info.has_audio()
             && !info.video
             && (info.seconds - 1.).abs() < 0.01
     );

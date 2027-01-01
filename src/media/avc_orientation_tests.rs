@@ -67,7 +67,7 @@ fn orientation_vfr_paths() -> Result<()> {
     let (poster, src) = read_avc("turn.mp4", &bytes[..])?;
     let mut original = Movie::open(File::open("examples/timing.mp4")?)?;
     let info = src.media.unwrap();
-    assert!(info.audio && info.variable && info.codec == Codec::OpenH264);
+    assert!(info.has_audio() && info.variable && info.codec == Codec::OpenH264);
     assert_eq!(info.size, [176, 320]);
     assert_eq!(src.frame_starts, original.times.starts);
     let cancel = AtomicBool::new(false);

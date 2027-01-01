@@ -2,7 +2,9 @@
 
 目标是让前端进程的显存占用为 0 字节，并在常用工作流上达到原版的交互、参数和输出体验。前端进程指标与整机显存分别记录。Windows 桌面合成、Python 进程和模型占用不计入前端进程。
 
-新增[导演台导出与历史拼接](segments.md)、[图库条件抽取](board.md)和[MMAudio 混流](mmaudio-mux.md)。详见[分项验收记录](segments-test.txt)。
+[切换原声与新音轨](player-controls.md)支持保留两条音轨的 MP4。联机任务、音轨定位、画布操作和渲染测量见[播放与交互验收记录](media-playback-test.txt)。
+
+[导演台导出与历史拼接](segments.md)、[图库条件抽取](board.md)和[MMAudio 混流](mmaudio-mux.md)。详见[分项验收记录](segments-test.txt)。
 
 [兼容副本与本地混流](compat-copies.md)记录五种旧图的处理方式。原节点快照可直接编译 12/17。加入测试后端实载的四项兼容声明后，原图可直接编译 13/17，另 4 份可在确认改动后生成可编译副本。新版把 MMAudio 混流也注册为输出节点，5 份副本的根输出由 16 个增至 17 个，全部可导出。实际推理范围见[隔离测试和显存读数](compat-copies-test.txt)及[小模型对照](recovery-live.md)。下文历史记录沿用各自测试时的目录。
 

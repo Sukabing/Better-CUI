@@ -70,3 +70,14 @@ python -B -s -X utf8 scripts/compat/story_page_test.py
 ~~~
 
 本轮通过 6 项单元测试。在 ComfyUI 0.45.0 CPU 环境中，独立加载 [story.py](../integrations/better_cui_compat/story.py)，用实时目录编译[合成分镜](../examples/storyboard-copy.json)的 8 个节点。连续两次提交同一份 API 图，仅改变画布备用宽度，逐次核对 5 个文本预览和 PNG 文件头，得到 128×64 与 160×64。图片来自 `EmptyImage`，仅验证宽高和缓存行为。第三次只导出并运行两节点的报告分支，确认尺寸为 160×64，未运行图片分支。过程未加载模型，未执行私人工作流。
+
+
+### 用分镜参数采样
+
+在上述隔离环境中，运行 `scripts/compat/story_page_sampling.py`，需要空闲的本机端口 18228。脚本在临时目录中复制[分镜节点](../integrations/better_cui_compat/story.py)和[小型随机网络](../scripts/compat/gpu_fixture.py)。Rust 导出十节点执行图后，脚本先逐项校验节点和连线，再把宽度、高度、种子、步数和 CFG 接入潜空间与 KSampler，和独立手填参数的预览逐像素比较。换种子的对照必须改变图片。其余三个输出分别检查正面、负面文本与报告。
+
+~~~powershell
+.\target\test-venv\Scripts\python.exe -B -s -X utf8 scripts/compat/story_page_sampling.py
+~~~
+
+这次使用固定条件张量，未加载 CLIP。该测试覆盖参数通路，提示词对生成结果的影响和原插件排版仍需单独验证。详见[联机与模型记录](media-playback-test.txt)。

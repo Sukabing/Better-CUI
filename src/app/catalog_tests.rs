@@ -16,6 +16,98 @@ fn custom_catalog() -> V {
     }})
 }
 
+fn refresh_key(ctx: &Context, a: &mut App, modifiers: egui::Modifiers, pressed: bool) {
+    tick(
+        ctx,
+        a,
+        vec![egui::Event::Key {
+            key: Key::R,
+            physical_key: None,
+            pressed,
+            modifiers,
+            // egui 会根据跨帧的按下和松开重新计算 repeat。
+            repeat: false,
+        }],
+    );
+}
+
+/// 不依赖已有服务。只有用户明确按下 R 时才允许读目录和搜索权重，不能提交画布。
+#[test]
+fn refresh_key_reads_catalog_once() -> Result<()> {
+    use egui::Modifiers;
+    use std::io::{BufRead, BufReader, Write};
+
+    let listener = TcpListener::bind("127.0.0.1:0")?;
+    listener.set_nonblocking(true)?;
+    let ctx = Context::default();
+    let base = format!("http://{}", listener.local_addr()?);
+    let mut a = App::new(parse(crate::SAMPLE)?, None, base);
+    let before = a.doc.clone();
+    tick(&ctx, &mut a, vec![]);
+    for mods in [Modifiers::SHIFT, Modifiers::CTRL, Modifiers::ALT] {
+        refresh_key(&ctx, &mut a, mods, true);
+        refresh_key(&ctx, &mut a, mods, false);
+    }
+    a.widget = Some((0, 0, Pos2::ZERO));
+    refresh_key(&ctx, &mut a, Modifiers::NONE, true);
+    refresh_key(&ctx, &mut a, Modifiers::NONE, false);
+    a.widget = None;
+    a.busy = true;
+    refresh_key(&ctx, &mut a, Modifiers::NONE, true);
+    refresh_key(&ctx, &mut a, Modifiers::NONE, false);
+    a.busy = false;
+    assert_eq!(a.weight_request, 0);
+
+    refresh_key(&ctx, &mut a, Modifiers::NONE, true);
+    assert!(a.busy && a.weight_request == 1);
+    let limit = Duration::from_secs(5);
+    let deadline = std::time::Instant::now() + limit;
+    for (path, body) in [
+        ("/object_info", custom_catalog()),
+        (
+            "/assets/sorted-custom-node-map.json",
+            json!({"LocalChoice": 3}),
+        ),
+    ] {
+        let mut socket = loop {
+            match listener.accept() {
+                Ok((stream, _)) => break stream,
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    ensure!(std::time::Instant::now() < deadline, "未收到 {path}");
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                Err(e) => return Err(e.into()),
+            }
+        };
+        socket.set_nonblocking(false)?;
+        socket.set_read_timeout(Some(limit))?;
+        let mut lines = BufReader::new(&socket).lines();
+        assert_eq!(lines.next().unwrap()?, format!("GET {path} HTTP/1.1"));
+        for line in lines {
+            if line?.is_empty() {
+                break;
+            }
+        }
+        let body = body.to_string();
+        write!(
+            socket,
+            "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+            body.len()
+        )?;
+    }
+    // 刷新完成后仍未松开按键，此时不能靠 busy 标记掩盖重复请求。
+    while a.search_weights.is_empty() {
+        let event = a.rx.recv_timeout(limit)?;
+        a.event(&ctx, event);
+    }
+    assert_eq!(a.catalog, custom_catalog());
+    refresh_key(&ctx, &mut a, Modifiers::NONE, true);
+    refresh_key(&ctx, &mut a, Modifiers::NONE, false);
+    assert_eq!(a.weight_request, 1);
+    assert!(!a.working() && a.serial == 0 && a.doc == before && a.undo.is_empty());
+    Ok(())
+}
+
 #[test]
 fn snapshot_preserves_custom_options_and_all_tabs() -> Result<()> {
     let tmp = tempfile::tempdir()?;
@@ -81,6 +173,11 @@ fn snapshot_blocks_window_actions_and_requires_explicit_reconnect() -> Result<()
         gesture(&ctx, &mut a, at, at);
     }
     assert!(!a.jobs.open && !a.models.open && !a.auto_triggers && a.pending_triggers.is_empty());
+    let generation = a.weight_request;
+    refresh_key(&ctx, &mut a, egui::Modifiers::NONE, true);
+    refresh_key(&ctx, &mut a, egui::Modifiers::NONE, false);
+    assert_eq!(a.weight_request, generation);
+    assert!(a.server_edit.is_none() && a.base.is_empty() && a.catalog == custom_catalog());
     a.run_shortcut(egui::Modifiers::CTRL);
     assert!(a.status.contains("离线"));
     a.start(false);

@@ -17,7 +17,7 @@ fn fixture(which: &str) -> PathBuf {
 fn load(which: &str) -> Result<Arc<Original>> {
     let (_, src) = read("timing.mp4", File::open(fixture(which))?)?;
     let info = src.media.unwrap();
-    assert!(info.codec == Codec::OpenH264 && info.variable && info.audio);
+    assert!(info.codec == Codec::OpenH264 && info.variable && info.has_audio());
     assert_eq!(src.frame_starts.len(), PTS.len());
     for (&actual, expected) in src.frame_starts.iter().zip(PTS) {
         assert!((actual - expected as f64 / 100.).abs() < 1e-9);
@@ -224,8 +224,15 @@ fn vfr_keyboard_step_preserves_gallery_navigation() -> Result<()> {
         assert!(!player.playing);
         assert_eq!(fetch(&mut player, &ctx), want);
     }
+    // 普通预览可定位尾音，逐帧仍只走真实的画面时间表。导演以画面时长为准。
     player.seek(2.49);
+    assert_eq!(player.position(), 2.49);
+    assert_eq!(fetch(&mut player, &ctx), 20);
+    player.step_frame(true);
     assert_eq!(player.position(), 2.48);
+    let mut timeline = Player::timeline(player.source.clone());
+    timeline.seek(2.49);
+    assert_eq!(timeline.position(), 2.48);
     Ok(())
 }
 

@@ -43,7 +43,7 @@ pub fn media(base: &str, path: &Path, sub: Option<String>, original: V) -> Resul
         .context("当前文件是静态图片，请选择音视频文件")?;
     ensure!(
         if original["type"] == "LoadAudio" {
-            info.audio
+            info.has_audio()
         } else {
             info.video
         },

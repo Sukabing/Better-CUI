@@ -127,10 +127,7 @@ impl Movie {
         let seconds = times.seconds;
         let fps = times.starts.len() as f64 / seconds;
         ensure!((0.1..=240.).contains(&fps), "异常平均帧率");
-        let audio = reader
-            .tracks()
-            .values()
-            .any(|t| matches!(t.track_type(), Ok(TrackType::Audio)));
+        let tracks = super::Tracks::mp4(&reader);
         Ok(Self {
             reader,
             id,
@@ -141,7 +138,7 @@ impl Movie {
                 fps,
                 seconds,
                 video: true,
-                audio,
+                tracks,
                 codec: Codec::OpenH264,
                 variable: times.variable,
             },

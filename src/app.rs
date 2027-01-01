@@ -2552,7 +2552,7 @@ impl App {
                     };
                     match key {
                         Key::H | Key::V if m.is_none() && !i.pointer.any_down() => Some((*key, *m)),
-                        Key::N | Key::M | Key::W if m.is_none() => Some((*key, *m)),
+                        Key::N | Key::M | Key::W | Key::R if m.is_none() => Some((*key, *m)),
                         Key::M if *m == (egui::Modifiers::ALT | egui::Modifiers::SHIFT) => {
                             Some((*key, *m))
                         }
@@ -2563,6 +2563,13 @@ impl App {
             });
             if let Some((key, m)) = tool {
                 match key {
+                    Key::R => {
+                        // 原版 R 只刷新定义。复用工具栏的忙碌与离线保护，不取快照
+                        // 记住的旧地址，也不让无服务的画布发送请求或弹出连接窗口。
+                        if !self.base.is_empty() {
+                            self.start(false);
+                        }
+                    }
                     Key::N => self.toggle_nodes(),
                     Key::W => self.toggle_library(),
                     Key::M if m.is_none() => self.toggle_models(),

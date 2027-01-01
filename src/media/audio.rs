@@ -1,7 +1,7 @@
 //! 仅在用户启用声音时打开系统默认输出设备。音频线程只从有界队列
 //! 取样，缺数据时送静音，不做文件或进程操作，也不改变系统音量。
 use super::{
-    Codec, Info, Speed,
+    Codec, Info, Player,
     decode::{Pipe, draw_waveform},
 };
 use anyhow::{Context, Result, bail};
@@ -23,6 +23,29 @@ use std::{
     },
 };
 
+/// 生产播放器和不打开声卡的回归测试共用同一条选轨路径。持有外部管道
+/// 直到声音接收端释放，切换时不能把旧管道的数据送进新轨。
+type Decoded = (Option<Pipe>, Receiver<Vec<u8>>);
+
+pub(super) fn decode_track(player: &Player, rate: u32, channels: u16) -> Result<Decoded> {
+    let path = &player.source.path;
+    let start = player.origin;
+    let track = player.track;
+    // 外部探测的容器可能交织多个音频流和视频包。通用音频文件读取器没有
+    // 容器级轨道选择与时间偏移，不能把 0 号音轨当成独立的音频文件打开。
+    if player.info.codec == Codec::Ffmpeg {
+        anyhow::ensure!(!super::internal_only(), "此媒体的声音需要兼容解码器");
+    } else {
+        match track_samples(path, start, rate, channels, track) {
+            Ok(rx) => return Ok((None, rx)),
+            Err(e) if super::internal_only() => return Err(e),
+            Err(_) => {}
+        }
+    }
+    let (pipe, rx) = Pipe::audio(path, start, rate, channels, track)?;
+    Ok((Some(pipe), rx))
+}
+
 pub struct Sink {
     _stream: cpal::Stream,
     _pipe: Option<Pipe>,
@@ -32,22 +55,15 @@ pub struct Sink {
     volume: Arc<AtomicU8>,
 }
 impl Sink {
-    pub fn new(path: &Path, start: f64, speed: Speed, volume: u8) -> Result<Self> {
+    pub fn new(player: &Player) -> Result<Self> {
         let device = cpal::default_host()
             .default_output_device()
             .context("未找到音频设备")?;
         let config = device.default_output_config()?;
         let rate = config.sample_rate().0;
-        let (pipe, rx) = match samples(path, start, rate, config.channels()) {
-            Ok(rx) => (None, rx),
-            Err(e) if super::internal_only() => return Err(e),
-            Err(_) => {
-                let (pipe, rx) = Pipe::audio(path, start, rate, config.channels())?;
-                (Some(pipe), rx)
-            }
-        };
-        let rx = speed.stream(rx, rate, config.channels());
-        let volume = Arc::new(AtomicU8::new(volume));
+        let (pipe, rx) = decode_track(player, rate, config.channels())?;
+        let rx = player.speed.stream(rx, rate, config.channels());
+        let volume = Arc::new(AtomicU8::new(player.volume));
         let clock = Arc::new(AtomicU64::new(0));
         let stopped = Arc::new(AtomicBool::new(false));
         let params = (
@@ -175,7 +191,7 @@ pub fn poster(path: &Path) -> Result<(Info, egui::ColorImage)> {
     let info = Info {
         size: [1024, 320],
         video: false,
-        audio: true,
+        tracks: super::Tracks::SINGLE,
         seconds,
         fps: 0.,
         variable: false,
@@ -199,20 +215,33 @@ pub fn poster(path: &Path) -> Result<(Info, egui::ColorImage)> {
 
 /// 在后台转换为声卡的采样率和通道数，使用与兼容解码器相同的有界队列。
 /// 关闭窗口或跳转会丢弃接收端，旧线程最多再转换一个音频块就退出。
+#[cfg(test)]
 pub(crate) fn samples(
     path: &Path,
     start: f64,
     rate: u32,
     channels: u16,
 ) -> Result<Receiver<Vec<u8>>> {
+    track_samples(path, start, rate, channels, 0)
+}
+
+/// 要求指定的音轨真实存在。不能在解码器降级时偷偷切回第一轨。
+pub(super) fn track_samples(
+    path: &Path,
+    start: f64,
+    rate: u32,
+    channels: u16,
+    track: usize,
+) -> Result<Receiver<Vec<u8>>> {
     if path
         .extension()
         .and_then(|s| s.to_str())
         .is_some_and(|s| matches!(s.to_ascii_lowercase().as_str(), "mp4" | "m4v" | "mov"))
     {
-        let audio = super::aac::Aac::open(path, start)?;
+        let audio = super::aac::Aac::open(path, start, track)?;
         return convert(audio.rate, audio.channels, audio, rate, channels);
     }
+    anyhow::ensure!(track == 0, "此音轨需要兼容解码器");
     let mut decoder = Decoder::try_from(File::open(path)?)?;
     if start > 0. {
         decoder
@@ -295,7 +324,7 @@ fn external_audio_waveform_and_playback() -> Result<()> {
     assert!(
         measured
             .media
-            .is_some_and(|m| m.codec == Codec::Ffmpeg && m.audio && !m.video)
+            .is_some_and(|m| m.codec == Codec::Ffmpeg && m.has_audio() && !m.video)
     );
     assert_eq!(wave.resolution(), plain.resolution());
     assert_eq!(wave.pixels(), plain.pixels());
@@ -323,7 +352,7 @@ fn external_audio_waveform_and_playback() -> Result<()> {
         let mut meter = Meter::new()?;
         meter.prepare_decoder()?;
         meter.sample()?;
-        let (mut pipe, rx) = Pipe::audio(&measured.path, seconds, 48000, 2)?;
+        let (mut pipe, rx) = Pipe::audio(&measured.path, seconds, 48000, 2, 0)?;
         let mut playback = Playback::default();
         let mut buf = [0f32; 960];
         let mut total = 0;

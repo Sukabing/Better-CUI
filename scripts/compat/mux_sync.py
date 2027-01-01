@@ -1,0 +1,97 @@
+"""本地混流的长片对照。测试色卡在 24 fps 下持续 1500 帧，两个脉冲轨有不同的时间表。"""
+import argparse
+from array import array
+from fractions import Fraction
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+from tempfile import TemporaryDirectory
+import wave
+
+from local_mux import packets
+
+FPS, RATE, FRAMES = 24, 48000, 1500
+# 在整秒、跨秒、靠近片头和最后一帧各放单帧标记。两路音频不会在同一帧发声。
+FLASH = (1, 119, 240, 361, 480, 599, 720, 841, 959, 1080, 1201, 1319, 1440, 1499)
+REFERENCE = (23, 142, 263, 384, 505, 626, 747, 868, 989, 1110, 1231, 1352, 1473)
+
+
+def run(*args):
+    return subprocess.check_output(args, stdin=subprocess.DEVNULL, timeout=90)
+
+
+def pulses(path, frames):
+    # 每个脉冲只有两毫秒。以绝对采样号定位，不按前一个脉冲累积时长。
+    block = RATE // FPS
+    with wave.open(str(path), "wb") as wav:
+        wav.setparams((1, 2, RATE, 0, "NONE", ""))
+        for i in range(FRAMES):
+            signal = b"\x00\x50" * 48 + b"\x00\xb0" * 48 if i in frames else b""
+            wav.writeframesraw(signal.ljust(2 * block, b"\0"))
+
+
+def check_sound(path, track, frames):
+    signal = array("h")
+    signal.frombytes(run("ffmpeg", "-v", "error", "-i", path, "-map", f"0:a:{track}",
+                         "-ar", str(RATE), "-ac", "1", "-f", "s16le", "-"))
+    if sys.byteorder == "big":
+        signal.byteswap()
+    # AAC 尾包可能补零。禁止少播或多于一个编码帧的填充。
+    if not 0 <= len(signal) - FRAMES * RATE // FPS < 1024:
+        raise RuntimeError("音轨有效长度不符")
+    hits = []
+    for i, value in enumerate(signal):
+        if abs(value) > 5000 and (not hits or i - hits[-1] > RATE // 100):
+            hits.append(i)
+    offsets = [abs(i - frame * RATE // FPS) for i, frame in zip(hits, frames, strict=True)]
+    if max(offsets) > RATE // 500:
+        raise RuntimeError(f"第 {track+1} 轨与画面标记相差超过 2 ms")
+    return max(offsets)
+
+
+def exercise(root, exe, play):
+    source, result = root / "source.mp4", root / "result.mp4"
+    first, original = root / "new.wav", root / "ref.wav"
+    pulses(first, FLASH)
+    pulses(original, REFERENCE)
+    enable = "+".join(f"eq(n,{n})" for n in FLASH)
+    run("ffmpeg", "-v", "error", "-n", "-f", "lavfi", "-i",
+        f"color=black:s=160x96:r={FPS}:d={FRAMES/FPS}", "-i", original,
+        "-vf", f"drawbox=color=white:t=fill:enable='{enable}'", "-threads:v", "2",
+        "-c:v", "libx264", "-c:a", "aac", source)
+    run(exe, "--mux", source, first, result, "--keep-original-audio")
+    if (packets(source, "0:v") != packets(result, "0:v")
+            or packets(source, "0:a") != packets(result, "0:a:1")):
+        raise RuntimeError("原视频或原声码流已改变")
+    # 先读显示时间，再独立解出画面标记。关闭帧率修正以免 FFmpeg 自动补齐缺失帧。
+    pts = json.loads(run("ffprobe", "-v", "error", "-select_streams", "v:0",
+                         "-show_entries", "frame=pts:stream=time_base", "-of", "json", result))
+    unit = Fraction(pts["streams"][0]["time_base"])
+    if [f["pts"] * unit * FPS for f in pts["frames"]] != list(range(FRAMES)):
+        raise RuntimeError("显示时间表缺帧或有偏移")
+    pixels = run("ffmpeg", "-v", "error", "-i", result, "-an", "-vf", "scale=1:1",
+                 "-pix_fmt", "gray", "-fps_mode", "passthrough", "-f", "rawvideo", "-")
+    if len(pixels) != FRAMES or tuple(i for i, x in enumerate(pixels) if x > 128) != FLASH:
+        raise RuntimeError("闪烁标记不符")
+    new = check_sound(result, 0, FLASH)
+    old = check_sound(result, 1, REFERENCE)
+    print(f"mux_sync frames={FRAMES} fps={FPS} flashes={len(FLASH)} reference={len(REFERENCE)} "
+          f"max_error_samples={new},{old} rate={RATE} packets=match", flush=True)
+    if play:
+        # 全片窗口仅测无声预览和最后一帧，音轨对齐由上方 PCM 对照独立判定。
+        env = {**os.environ, "BETTER_CUI_INTERNAL_ONLY": "1"}
+        subprocess.run([exe, "--video-probe-hidden", result, "--full"], env=env,
+                       timeout=240, check=True)
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--exe", type=Path, required=True)
+    parser.add_argument("--play", action="store_true", help="需要 Windows metrics 版，静音播放全片")
+    args = parser.parse_args()
+    if os.environ.get("BETTER_CUI_INTERNAL_ONLY") == "1":
+        parser.error("本地混流需要 FFmpeg")
+    with TemporaryDirectory(prefix="better-sync-") as folder:
+        exercise(Path(folder), args.exe.resolve(strict=True), args.play)

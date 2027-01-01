@@ -2,7 +2,7 @@
 //! 直接读音频包，避免按视频关键帧定位音频；采样率转换统一在剪辑之后进行。
 use super::timeline::Edit;
 use anyhow::{Context, Result, ensure};
-use mp4::{AudioObjectType, ChannelConfig, Mp4Reader, TrackType};
+use mp4::{AudioObjectType, ChannelConfig, Mp4Reader};
 use std::{fs::File, io::BufReader, path::Path};
 use symphonia_codec_aac::AacDecoder;
 use symphonia_core::{
@@ -28,19 +28,16 @@ pub(super) struct Aac {
     range: std::ops::Range<usize>,
 }
 impl Aac {
-    pub fn open(path: &Path, start: f64) -> Result<Self> {
+    pub fn open(path: &Path, start: f64, index: usize) -> Result<Self> {
         let file = File::open(path)?;
         let len = file.metadata()?.len();
         let reader = Mp4Reader::read_header(BufReader::new(file), len)?;
-        let mut audio = reader
-            .tracks()
-            .values()
-            .filter(|t| matches!(t.track_type(), Ok(TrackType::Audio)));
-        let t = audio.next().context("没有音轨")?;
-        ensure!(
-            audio.next().is_none() && t.trafs.is_empty(),
-            "多音轨或分片音频需兼容解码器"
-        );
+        // 与视频探测和 FFmpeg 的 0:a:N 使用相同的容器顺序。轨道 ID 可不连续，
+        // tracks() 是哈希表，直接遍历会让两条声音在重新打开文件时互换。
+        let t = super::tracks::mp4_audio(&reader)
+            .nth(index)
+            .context("所选音轨不存在")?;
+        ensure!(t.trafs.is_empty(), "分片音频需兼容解码器");
         ensure!(
             t.audio_profile()? == AudioObjectType::AacLowComplexity,
             "需要 AAC-LC 音轨"

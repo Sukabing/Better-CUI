@@ -12,6 +12,8 @@ pub(crate) use decode::mux;
 mod stretch;
 use stretch::Speed;
 mod timeline;
+mod tracks;
+use tracks::Tracks;
 #[cfg(test)]
 mod timing_tests;
 use crate::gallery::Original;
@@ -36,7 +38,7 @@ pub enum Codec {
 #[derive(Clone, Copy)]
 pub struct Info {
     pub size: [usize; 2],
-    pub audio: bool,
+    tracks: Tracks,
     pub video: bool,
     pub seconds: f64,
     pub fps: f64,
@@ -44,6 +46,15 @@ pub struct Info {
     pub codec: Codec,
 }
 impl Info {
+    pub fn has_audio(self) -> bool {
+        self.tracks.count > 0
+    }
+
+    /// 画面结束后还可能有配音。列表、查看器和进度条共用同一预览时长。
+    pub fn preview_seconds(self) -> f64 {
+        self.seconds.max(self.tracks.end)
+    }
+
     /// 用原始像素数决定连续播放是否值得分段预读，横竖屏沿用同一阈值。
     /// 所有尺寸暂停时均释放管道。
     fn large_avc(self) -> bool {
@@ -210,7 +221,7 @@ impl Info {
         if self.video {
             format!(
                 "视频   {}   ·   {}{:.2} fps",
-                time(self.seconds),
+                time(self.preview_seconds()),
                 if self.variable {
                     "变帧率 · 平均 "
                 } else {
@@ -274,6 +285,7 @@ pub struct Player {
     pub playing: bool,
     looping: bool,
     muted: bool,
+    track: usize,
     volume: u8,
     speed: Speed,
     at: f64,
@@ -303,7 +315,9 @@ impl Player {
         Ok(child.map(|child| (child, self.waiting)))
     }
     pub fn new(source: Arc<Original>, edge: usize) -> Self {
-        let info = source.media.expect("媒体播放器只接收已探测的文件");
+        let mut info = source.media.expect("媒体播放器只接收已探测的文件");
+        // 仅预览采用容器播放时长。视频帧率、导演分段和模型的输入时长仍由画面决定。
+        info.seconds = info.preview_seconds();
         Self {
             decoder: None,
             backend: if info.video {
@@ -320,6 +334,7 @@ impl Player {
             playing: true,
             looping: true,
             muted: true,
+            track: info.tracks.default,
             volume: 10,
             speed: Speed::Normal,
             at: 0.,
@@ -343,6 +358,7 @@ impl Player {
     pub(crate) fn timeline(source: Arc<Original>) -> Self {
         let mut player = Self::new(source, 640);
         player.looping = false;
+        player.info.seconds = player.source.media.unwrap().seconds;
         player
     }
     /// 仅供本地全片测量。窗口开始计时前由独立文件句柄定位末帧，随后按日常播放
@@ -459,14 +475,35 @@ impl Player {
         );
         Ok(())
     }
+    fn has_audio_tail(&self) -> bool {
+        self.info.video
+            && self
+                .source
+                .media
+                .is_some_and(|s| self.info.seconds > s.seconds)
+    }
+
+    /// 没有逐帧时间表的兼容管道按固定帧率输出。只将视频请求限制到末帧，
+    /// 声音和播放器位置仍使用实际时间，防止拖进尾音后 FFmpeg 读到空画面。
+    fn video_position(&self) -> f64 {
+        if self.source.frame_starts.is_empty() && self.has_audio_tail() {
+            self.at
+                .min((self.source.media.unwrap().seconds - 1. / self.info.fps).max(0.))
+        } else {
+            self.at
+        }
+    }
+
     pub fn seek(&mut self, t: f64) {
         self.scrubbing = false;
         self.decoder = None;
         self.audio = None;
-        let last = if !self.source.frame_starts.is_empty() {
+        let last = if self.has_audio_tail() {
+            self.info.seconds
+        } else if let Some(&start) = self.source.frame_starts.last() {
             // 最后一帧可能远短于平均帧长，不能按 1/fps 倒推。
             if t >= self.info.seconds {
-                *self.source.frame_starts.last().unwrap()
+                start
             } else {
                 self.info.seconds
             }
@@ -520,7 +557,9 @@ impl Player {
         self.audio = None;
         self.clock = None;
         if self.playing {
-            if self.at >= self.info.seconds || self.decoder.as_ref().is_some_and(|v| v.done) {
+            if self.at >= self.info.seconds
+                || (!self.has_audio_tail() && self.decoder.as_ref().is_some_and(|v| v.done))
+            {
                 self.seek(0.);
             }
             self.origin = self.at;
@@ -593,10 +632,10 @@ impl Player {
                 &self.source.path,
                 self.info,
                 &self.source.frame_starts,
-                self.at,
+                self.video_position(),
                 self.edge,
                 self.playing,
-                self.looping && (self.muted || !self.info.audio),
+                self.looping && (self.muted || !self.info.has_audio()),
             )?);
         }
         self.advance_clock(
@@ -628,7 +667,10 @@ impl Player {
             {
                 let expired = (-v.until_next(self.at)).max(0.);
                 self.late = self.late.max(expired / self.speed.factor());
-                if self.audio.is_none()
+                // 切轨、变速和解除静音后的首轮必须留给下面的声卡初始化。
+                // 此时设置墙钟会令新音轨在后续所有帧中一直被跳过。
+                if self.clock.is_some()
+                    && self.audio.is_none()
                     && expired > 0.
                     && self.at - expired < self.info.seconds - 1e-9
                 {
@@ -653,8 +695,8 @@ impl Player {
         }
         if self.clock.is_none() {
             self.clock = Some(Instant::now());
-            if !self.muted && self.info.audio {
-                match audio::Sink::new(&self.source.path, self.origin, self.speed, self.volume) {
+            if !self.muted && self.info.has_audio() {
+                match audio::Sink::new(self) {
                     Ok(sink) => self.audio = Some(sink),
                     Err(e) => {
                         self.error = format!("无法播放声音 · {e}");
@@ -760,8 +802,11 @@ impl Player {
                 .on_hover_text("当前画面帧号（定位时为目标帧） / 总帧数");
             }
             let mut value = self.at;
-            let reserve =
-                if compact { 128. } else { 230. } + if self.info.audio { 80. } else { 0. };
+            // 多轨视频让当前轨号直接可见。窄面板保留同一入口，收起轨号给进度条让位。
+            let show_track = !compact && self.info.video && self.info.tracks.count > 1;
+            let reserve = if compact { 128. } else { 230. }
+                + if self.info.has_audio() { 80. } else { 0. }
+                + if show_track { 64. } else { 0. };
             ui.spacing_mut().slider_width = (ui.available_width() - reserve).max(36.);
             let bar = ui.add(
                 egui::Slider::new(&mut value, 0.0..=self.info.seconds)
@@ -782,14 +827,19 @@ impl Player {
                 ui.monospace(time(self.info.seconds));
             }
             ui.toggle_value(&mut self.looping, "循环");
-            if self.info.audio
+            if self.info.has_audio()
                 && ui
                     .button(if self.muted { "开启声音" } else { "静音" })
                     .clicked()
             {
                 self.set_muted(!self.muted);
             }
-            ui.menu_button(self.speed.label(), |ui| {
+            let label = if show_track {
+                egui::WidgetText::from(format!("{} · 音轨 {}", self.speed.label(), self.track + 1))
+            } else {
+                egui::WidgetText::from(self.speed.label())
+            };
+            ui.menu_button(label, |ui| {
                 ui.label("播放速度");
                 ui.horizontal(|ui| {
                     for speed in [Speed::Half, Speed::Normal, Speed::Double] {
@@ -802,7 +852,8 @@ impl Player {
                         }
                     }
                 });
-                if self.info.audio {
+                if self.info.has_audio() {
+                    self.track_choices(ui);
                     ui.separator();
                     let mut volume = self.volume;
                     ui.spacing_mut().slider_width = 104.;
@@ -815,7 +866,9 @@ impl Player {
                 }
             })
             .response
-            .on_hover_text(if self.info.audio {
+            .on_hover_text(if self.info.video && self.info.tracks.count > 1 {
+                "播放速度、音量与音轨切换"
+            } else if self.info.has_audio() {
                 "播放速度与音量"
             } else {
                 "播放速度"

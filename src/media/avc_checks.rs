@@ -53,7 +53,7 @@ fn uhd_full_movie_and_seeks() -> Result<()> {
     ensure!(
         movie.info.size == [3840, 2160]
             && movie.count == 150
-            && !movie.info.audio
+            && !movie.info.has_audio()
             && (movie.info.seconds - 5.).abs() < 1e-6
             && !movie.info.variable,
         "4K 校准片不匹配"
@@ -325,7 +325,9 @@ fn uhd_clock_stall_reaches_tail() -> Result<()> {
         true
     })?;
     same(p.frame.as_ref().unwrap(), &tail.unwrap(), 20);
-    assert_eq!(last, 2.49);
+    // 样片的画面在 2.49 秒结束，声音多出 10 ms，播放器需要保留完整尾音。
+    assert_eq!(p.source.media.unwrap().seconds, 2.49);
+    assert_eq!(last, 2.50);
     println!("uhd_stall updates={count} tail=match stopped=1");
     Ok(())
 }
@@ -448,7 +450,7 @@ fn long_gop_pause_seek() -> Result<()> {
         movie.info.size == [3840, 2160]
             && movie.count == 1920
             && (movie.info.seconds - 64.).abs() < 1e-6
-            && !movie.info.audio
+            && !movie.info.has_audio()
             && !movie.info.variable,
         "长片参数不符"
     );
