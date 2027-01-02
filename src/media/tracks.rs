@@ -3,7 +3,7 @@ use super::{Player, Ui};
 use mp4::{Mp4Reader, Mp4Track, TrackType};
 use std::io::{Read, Seek};
 
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Copy, Default, PartialEq)]
 pub(super) struct Tracks {
     pub count: usize,
     pub default: usize,

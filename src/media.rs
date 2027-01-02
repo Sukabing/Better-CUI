@@ -36,7 +36,7 @@ pub enum Codec {
     Ffmpeg,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq)]
 pub struct Info {
     pub size: [usize; 2],
     tracks: Tracks,
@@ -303,6 +303,20 @@ impl Cadence {
     }
 }
 
+/// 历史任务翻页时只复制播放参数。不可持有原文件、像素、解码队列或声卡。
+/// 不记录 playing，用户回看时停在上次位置，避免在后台或翻页时突然发声。
+#[derive(Clone, Copy)]
+pub(crate) struct VideoBookmark {
+    info: Info,
+    frames: usize,
+    at: f64,
+    speed: Speed,
+    track: usize,
+    volume: u8,
+    muted: bool,
+    looping: bool,
+}
+
 /// 暂停时保留当前画面。顺序播放和每一次跳转都有各自的管道，旧管道
 /// 的迟到帧无法覆盖跳转结果。音频启用后以声卡样本为时钟，Windows 按
 /// 已离开 WASAPI 缓冲区的帧数推进，其他平台按提交帧数推进。
@@ -318,8 +332,8 @@ pub struct Player {
     pub playing: bool,
     looping: bool,
     muted: bool,
-    // 原版任务纯音频结果使用展开波形控件，提供跳至起点和终点两种操作。
-    job_audio: bool,
+    // 任务音视频均按百分比调节。仅纯音频提供展开波形的首尾跳转控件。
+    job_controls: bool,
     track: usize,
     volume: u8,
     speed: Speed,
@@ -370,7 +384,7 @@ impl Player {
             playing: true,
             looping: true,
             muted: true,
-            job_audio: false,
+            job_controls: false,
             track: info.tracks.default,
             volume: 10,
             speed: Speed::Normal,
@@ -395,18 +409,52 @@ impl Player {
     /// prepare_audio 只有在 playing 为真时才允许开设备。动图按原来的静音循环展示。
     pub(crate) fn job_result(source: Arc<Original>, edge: usize) -> Self {
         let mut player = Self::new(source, edge);
-        if !matches!(player.source.extension, "gif" | "webp" | "apng")
-            && player.info.codec != Codec::Animation
-        {
+        if !player.is_animation() {
             player.playing = false;
             player.looping = false;
             player.muted = false;
-            player.job_audio = !player.info.video;
-            if player.job_audio {
-                player.volume = 100;
-            }
+            player.job_controls = true;
+            player.volume = 100;
         }
         player
+    }
+
+    fn is_animation(&self) -> bool {
+        matches!(self.source.extension, "gif" | "webp" | "apng")
+            || self.info.codec == Codec::Animation
+    }
+
+    /// 只有原版任务弹层中的 ResultVideo 参与翻页复用。动图和纯音频独立处理。
+    pub(crate) fn video_bookmark(&self) -> Option<VideoBookmark> {
+        (self.job_controls && self.info.video).then_some(VideoBookmark {
+            info: self.info,
+            frames: self.source.frame_starts.len(),
+            at: self.at.clamp(0., self.info.seconds),
+            speed: self.speed,
+            track: self.track,
+            volume: self.volume,
+            muted: self.muted,
+            looping: self.looping,
+        })
+    }
+
+    /// 仅在新建的暂停播放器首次 update 之前调用。原件是重新下载的，时间表长度、
+    /// 音轨结构或画面信息改变时不沿用旧参数。与暂停拖动一样允许停在媒体终点；
+    /// video_position 会把解码请求限制在最后一帧，不把时间条退回到该帧的起点。
+    pub(crate) fn restore_video(&mut self, mark: VideoBookmark) {
+        debug_assert!(
+            !self.playing && self.waiting && self.decoder.is_none() && self.audio.is_none()
+        );
+        if self.info != mark.info || self.source.frame_starts.len() != mark.frames {
+            return;
+        }
+        self.at = mark.at;
+        self.origin = mark.at;
+        self.speed = mark.speed;
+        self.track = mark.track;
+        self.volume = mark.volume;
+        self.muted = mark.muted;
+        self.looping = mark.looping;
     }
 
     /// 导演台按逻辑帧映射接管循环，不能让普通播放器自动展示已被裁掉的片头。
@@ -670,19 +718,19 @@ impl Player {
             self.reset_clock();
         }
     }
-    /// 任务波形按百分比调节，普通预览沿用十档。只在进入设备层前统一单位，
+    /// 任务音视频按百分比调节，普通预览沿用十档。只在进入设备层前统一单位，
     /// 让初次开声卡、播放中调整、定位后重开都使用同一实际增益。
     fn gain_percent(&self) -> u8 {
-        if self.job_audio {
+        if self.job_controls {
             self.volume
         } else {
             self.volume * 10
         }
     }
     fn set_volume(&mut self, volume: u8) {
-        self.volume = volume.min(if self.job_audio { 100 } else { 10 });
-        // WaveAudioPlayer 的音量和静音完全独立；节点预览调到正值会解除静音。
-        if !self.job_audio && self.volume > 0 {
+        self.volume = volume.min(if self.job_controls { 100 } else { 10 });
+        // 任务的媒体音量与静音状态独立。普通节点预览调到正值会解除静音。
+        if !self.job_controls && self.volume > 0 {
             self.set_muted(false);
         }
         if let Some(audio) = &self.audio {
@@ -691,7 +739,7 @@ impl Player {
     }
     fn volume_slider(&mut self, ui: &mut Ui) {
         let mut volume = self.volume;
-        let max = if self.job_audio { 100 } else { 10 };
+        let max = if self.job_controls { 100 } else { 10 };
         ui.spacing_mut().slider_width = 104.;
         if ui
             .add(egui::Slider::new(&mut volume, 0..=max).text("音量"))
@@ -888,7 +936,7 @@ impl Player {
             }
         }
         ui.horizontal_centered(|ui| {
-            let jumps = self.job_audio && ui.available_width() >= 520.;
+            let jumps = self.job_controls && !self.info.video && ui.available_width() >= 520.;
             if jumps && ui.button("回到开头").clicked() {
                 // 对应 WaveAudioPlayer 的 seekToStart，保留原有播放状态。
                 self.seek(0.);
@@ -939,7 +987,8 @@ impl Player {
             // 多轨视频让当前轨号直接可见。窄面板保留同一入口，收起轨号给进度条让位。
             let show_track = !compact && self.info.video && self.info.tracks.count > 1;
             // 展开音频控件直接露出音量，窄窗复用倍速菜单，避免挤掉进度条。
-            let inline_volume = self.job_audio && ui.available_width() >= 650.;
+            let inline_volume =
+                self.job_controls && !self.info.video && ui.available_width() >= 650.;
             let reserve = if compact { 128. } else { 230. }
                 + if inline_volume { 210. } else { 0. }
                 + if self.info.has_audio() { 80. } else { 0. }

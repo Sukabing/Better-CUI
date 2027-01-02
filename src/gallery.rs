@@ -536,6 +536,16 @@ impl Gallery {
         self.detail = None;
         self.notice.clear();
     }
+    /// 标题栏、方向键、侧边箭头和底部缩略图都必须在 select 释放播放器前保存。
+    fn turn_page(&mut self, id: String, index: usize, files: Option<&mut history::Files>) {
+        if self.job_results
+            && let (Some(files), Some(player)) = (files, &self.player)
+        {
+            files.leave_video(self.index, player);
+        }
+        self.select(id, index);
+    }
+
     pub fn open(&mut self, id: &str, index: usize) {
         if self.nodes.get(id).is_some_and(|v| index < v.len()) {
             self.select(id.into(), index);
@@ -700,7 +710,7 @@ impl Gallery {
         ensure!(size == source.size, "预览文件尺寸已改变");
         Ok(pixels)
     }
-    fn detail(&mut self, ctx: &Context) {
+    fn detail(&mut self, ctx: &Context, files: Option<&mut history::Files>) {
         let edge = self.edge();
         let frame = &self.nodes[&self.current][self.index];
         // 切到小图、采样帧或视频后也要接收并释放上一张大图的结果。若提前返回，
@@ -750,7 +760,11 @@ impl Gallery {
         if source.media.is_some() {
             if !self.player.as_ref().is_some_and(|p| p.matches(source)) {
                 self.player = Some(if self.job_results {
-                    crate::media::Player::job_result(source.clone(), 1920)
+                    let mut player = crate::media::Player::job_result(source.clone(), 1920);
+                    if let Some(files) = files {
+                        files.enter_video(self.index, &mut player);
+                    }
+                    player
                 } else {
                     crate::media::Player::new(source.clone(), 1920)
                 });
@@ -1044,12 +1058,12 @@ impl Gallery {
         if let Some(index) = target_index
             && (node != self.current || index != self.index)
         {
-            self.select(node, index);
+            self.turn_page(node, index, files.as_deref_mut());
             ctx.request_repaint();
         }
         // 优先复用已有全尺寸像素，解码回执到达时再检查一次，避免另等一帧。
         self.copy_ready(&ctx);
-        self.detail(&ctx);
+        self.detail(&ctx, files.as_deref_mut());
         self.copy_ready(&ctx);
         let batch = &self.nodes[&self.current];
         let controls = if self.player.is_some() { 48. } else { 0. };
@@ -1250,7 +1264,7 @@ impl Gallery {
         if let Some(i) = choice
             && i != self.index
         {
-            self.select(self.current.clone(), i);
+            self.turn_page(self.current.clone(), i, files);
             ctx.request_repaint();
         }
         ui.horizontal(|ui| {
@@ -1481,11 +1495,11 @@ mod tests {
             false,
         );
         g.latest();
-        g.detail(&ctx);
+        g.detail(&ctx, None);
         assert_eq!(g.pending.as_ref().unwrap().edge, 4096);
         g.actual_size()?;
         for _ in 0..400 {
-            g.detail(&ctx);
+            g.detail(&ctx, None);
             if g.detail.is_some() {
                 break;
             }
@@ -1753,11 +1767,11 @@ mod tests {
         g.open("current", 0);
         g.zoom = 2.;
         g.begin_branch(&["old".to_owned()].into());
-        g.detail(&ctx);
+        g.detail(&ctx, None);
         assert!(g.pending.is_some() && path.exists());
         tx.send(Ok(egui::ColorImage::filled([1234, 120], C::RED)))
             .unwrap();
-        g.detail(&ctx);
+        g.detail(&ctx, None);
         assert!(g.pending.is_none() && g.detail.is_none() && !path.exists());
         assert_eq!(g.zoom, 2.);
         assert_eq!(g.test_opened(), Some(("current", 0)));
@@ -1791,10 +1805,10 @@ mod tests {
             let source = Original::store(&data, size).unwrap();
             g.insert(&ctx, "2:6".into(), thumb, Some(source), false);
             g.open("2:6", 0);
-            g.detail(&ctx);
+            g.detail(&ctx, None);
         }
         for _ in 0..250 {
-            g.detail(&ctx);
+            g.detail(&ctx, None);
             if g.detail.is_some() {
                 break;
             }

@@ -150,6 +150,9 @@ struct Slot {
     failure: Option<String>,
 }
 
+// 对齐 MediaLightbox 的 KeepAlive 上限。当前视频也占一个位置。
+const RETAINED_VIDEOS: usize = 3;
+
 pub(super) struct Files {
     slots: Vec<Slot>,
     // 每轮只对滚动区内可见的项目取小图，避免打开长视频任务就下载全部原件。
@@ -158,6 +161,8 @@ pub(super) struct Files {
     full: Option<Pending<Image>>,
     // 最多保留三张静态原件。音视频文件最大 1 GiB，切换时立即从缓存移除。
     recent: std::collections::VecDeque<usize>,
+    // 队首是刚离开的结果。仅持有本任务的槽号和可复制的标量参数。
+    videos: std::collections::VecDeque<(usize, crate::media::VideoBookmark)>,
     fallback: bool,
     reader: document::Reader,
     pub(super) draw_check: Option<draw_check::Panel>,
@@ -348,6 +353,7 @@ impl History {
             preview: None,
             full: None,
             recent: Default::default(),
+            videos: Default::default(),
             fallback,
             reader: Default::default(),
             draw_check: draw_check::Panel::new(&self.base, &self.id),
@@ -383,10 +389,15 @@ impl History {
         files.poll(&ctx, &mut self.gallery);
         files.visible.clear();
         // 同下标的另一个任务有独立的文字选择和滚动状态。
-        ui.push_id(&self.id, |ui| {
-            self.gallery.show_inner(ui, server, replace, Some(files))
-        })
-        .inner
+        let action = ui
+            .push_id(&self.id, |ui| {
+                self.gallery.show_inner(ui, server, replace, Some(files))
+            })
+            .inner;
+        if !self.gallery.opened {
+            files.videos.clear();
+        }
+        action
     }
 }
 
@@ -415,6 +426,33 @@ fn receive<T>(pending: &mut Option<Pending<T>>) -> Option<(usize, Result<T>)> {
 }
 
 impl Files {
+    pub(super) fn leave_video(&mut self, index: usize, player: &crate::media::Player) {
+        if let Some(mark) = player.video_bookmark() {
+            self.videos.push_front((index, mark));
+            self.videos.truncate(RETAINED_VIDEOS);
+        }
+    }
+
+    /// 原版按结果 URL 区分视频。同一任务内重复出现的原件共享位置，不同子目录
+    /// 下的同名视频互不影响。进入音频、图片或文本不会挤掉已有视频。
+    pub(super) fn enter_video(&mut self, index: usize, player: &mut crate::media::Player) {
+        if player.video_bookmark().is_none() {
+            return;
+        }
+        let current = &self.slots[index].asset;
+        if let Some(at) = self.videos.iter().position(|&(i, _)| {
+            let saved = &self.slots[i].asset;
+            i == index
+                || (!current.url.is_empty()
+                    && current.url == saved.url
+                    && current.owner == saved.owner)
+        }) && let Some((_, mark)) = self.videos.remove(at)
+        {
+            player.restore_video(mark);
+        }
+        self.videos.truncate(RETAINED_VIDEOS - 1);
+    }
+
     pub(super) fn caption(&self, i: usize) -> String {
         let a = &self.slots[i].asset;
         let suffix = if self.fallback {
@@ -568,6 +606,54 @@ impl History {
         replace(ctx, frame, pixels, Some(Arc::new(source)));
         viewer.files.as_mut().unwrap().slots[0].thumbnail = true;
         viewer
+    }
+
+    /// 将同一段合成片映射为不同 URL，覆盖同内容不同文件和重复地址两种情况。
+    pub(crate) fn test_video_pages(ctx: &Context, keys: &[usize]) -> Self {
+        let assets = keys
+            .iter()
+            .map(|key| Asset {
+                node: "2".into(),
+                name: format!("clip{key}.mp4"),
+                url: format!("/view?filename=clip{key}.mp4"),
+                owner: String::new(),
+                kind: Kind::Media,
+            })
+            .collect::<Vec<_>>();
+        let mut viewer = Self::request("", "offline", assets[0].clone(), false);
+        viewer.setup(ctx, assets, false);
+        viewer
+    }
+
+    /// 只替换网络取回动作，每次都从源文件创建新的临时文件。原件淘汰、
+    /// 键盘轮转和查看器关闭仍走 History::show 的正常路径。
+    pub(crate) fn test_video_frame(
+        &mut self,
+        ctx: &Context,
+        path: &std::path::Path,
+        events: Vec<egui::Event>,
+    ) -> Result<(usize, usize)> {
+        let i = self.gallery.index;
+        let frame = &mut self.gallery.nodes.get_mut("offline").unwrap()[i];
+        if frame.original.is_none() {
+            let (pixels, source) = crate::media::local(path)?;
+            replace(ctx, frame, pixels, Some(Arc::new(source)));
+            self.files.as_mut().unwrap().recent.push_back(i);
+        }
+        let raw = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1440., 900.))),
+            events,
+            ..Default::default()
+        };
+        ctx.run_ui(raw, |ui| {
+            assert!(self.show(ui, None, None).is_none());
+        })
+        .textures_delta
+        .clear();
+        Ok((
+            self.gallery.index,
+            self.files.as_ref().unwrap().videos.len(),
+        ))
     }
 
     pub(crate) fn ready(&self, index: usize, reference: &V) -> Result<bool> {

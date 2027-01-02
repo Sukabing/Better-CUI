@@ -157,6 +157,8 @@ fn tracks_playback_and_timeline() -> Result<()> {
         },
         false,
     )?;
+    media::timing_tests::replay_history_video(&out, 1)?;
+    println!("history_mux_navigation track=2 volume=37 position=0.75 paused=true");
     let mut p = player(&out, 0.375)?;
     assert!(p.info.codec == Codec::OpenH264);
     assert_eq!((p.info.tracks.count, p.track), (2, 0));

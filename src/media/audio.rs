@@ -901,7 +901,7 @@ fn history_audio_volume_and_mute_are_independent() -> Result<()> {
         super::local(&Path::new(env!("CARGO_MANIFEST_DIR")).join("examples/timing.mp4"))?;
     source.media.as_mut().unwrap().video = false;
     let mut p = Player::job_result(Arc::new(source), 160);
-    assert!(p.job_audio && p.gain_percent() == 100 && !p.muted && !p.playing);
+    assert!(p.job_controls && p.gain_percent() == 100 && !p.muted && !p.playing);
     let (tx, requests) = mpsc::channel();
     p.audio_worker = Some(Worker(tx));
     let ctx = egui::Context::default();

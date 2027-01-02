@@ -1,5 +1,21 @@
 # Better-CUI 阶段验收
 
+## 2027 年 1 月 2 日的历史视频翻页复测
+
+在[工作流兼容与混流更新](https://github.com/Sukabing/Better-CUI/commit/a39c71d855d34a0769dc3205a0f6624e1307e261)基础上补齐历史视频回看。Windows x64 普通版 SHA-256 为 `276950FEFE67206DE51341347A057D94BD39FAA3CEBE46190F638E81B03D71AA`，诊断版为 `D04FB667367F526ADC30FAF803613E286E4466698826F512F200419FE75F6D07`。常规回归 933 通过、0 失败、157 默认跳过。格式、Clippy 和差异检查通过。整体验收仍缺生产插件与权重、独立的历史行为对照和部分真机交互。
+
+1. [原版 Edge 对照](../scripts/compat/history_video_reference.py)在 1.58.5 的真实任务弹层中打开四个不同 URL 的同一段测试视频。按方向键翻页，返回最近三项时保留 0.75 秒、37% 音量、静音和 2 倍速。打开第四项会淘汰最早一项，关闭后重开恢复默认。Rust 键盘回归使用相同翻页顺序，额外核对地址重复、旧临时文件释放和暂停时不打开音频设备。
+2. [双轨实测](../scripts/compat/audio_tracks.py)在返回视频时恢复第二轨、37% 音量、0.75 秒和暂停。零增益双端点复测收到 188 次回调，暂停、跳转、切换和释放通过。系统默认设备未更改。[媒体历史回归](../scripts/compat/media_history_suite.py)复测 8 组、7 个合成任务通过。
+3. 在隔离服务中提交一份四视频合成图，普通版和诊断版的输出截图逐字节相同。初测误将所有历史条目都当作保存结果。后端还记录了四条输入预览，改为只核对四个保存节点各自输出的 MP4 后通过，历史中只有原任务。2160×1350 隐藏窗口运行 12 秒，4,247 次前端进程 DXGI 采样的本地和非本地显存峰值均为 0 B。
+4. [工作流矩阵](direct-matrix.md)复测结果与下节一致，配对目录下 16/17 份原图和 41/41 个根输出通过，剩余原图为无输出草稿。六个兼容预览窗口另采集 18,338 次，两类显存峰值均为 0 B。五标签及六个分镜入口复测通过。没有提交私人工作流。显存计数不覆盖采样间隙、桌面合成器或模型进程。
+
+复测时准备[隔离测试环境](compatibility.md)，在项目根目录运行。第一条命令只测原版，第二条还会验证 Rust 窗口与四个输出文件。两个程序应来自同一版代码。
+
+```powershell
+.\target\test-venv\Scripts\python.exe -B -s -X utf8 scripts/compat/history_video_reference.py
+.\target\test-venv\Scripts\python.exe -B -s -X utf8 scripts/compat/history_video_reference.py --exe $ordinary --probe-exe $metrics
+```
+
 ## 2027 年 1 月 2 日的工作流恢复、混流和历史播放器
 
 从[停工交接](https://github.com/Sukabing/Better-CUI/blob/51a1cbc1d3ff54e26fa6bc75e2c2f43d0521db72/docs/project-handoff.md)核对代码和原程序。Windows x64 普通版 SHA-256 为 `522BEC578C8E8ACFDC66EF55C5A232B70091022977D927558D4EF7A1B5873872`，诊断版为 `4325139D1DDB5452B8ECB982759DAFEE25A60E35DF8D79E6B49BF5F75B6C79F2`。常规回归 932 通过、0 失败、157 默认跳过。格式、全目标全特性 Clippy 与差异检查通过。以下为另行执行的专项，不能将默认跳过项全部计为通过。

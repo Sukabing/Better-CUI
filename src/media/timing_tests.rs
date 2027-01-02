@@ -533,7 +533,11 @@ fn history_video_waits_for_playback() -> Result<()> {
     let preview = Player::new(source.clone(), 640);
     assert!(preview.playing && preview.looping && preview.muted);
     let mut player = Player::job_result(source, 640);
-    assert!(!player.playing && !player.looping && !player.muted && !player.job_audio);
+    assert!(!player.playing && !player.looping && !player.muted && player.job_controls);
+    assert_eq!(player.gain_percent(), 100);
+    player.set_muted(true);
+    player.set_volume(37);
+    assert!(player.muted && player.gain_percent() == 37);
     assert_eq!(fetch(&mut player, &ctx), 0);
     player.seek(1.65);
     assert_eq!(fetch(&mut player, &ctx), 12);
@@ -542,6 +546,109 @@ fn history_video_waits_for_playback() -> Result<()> {
     assert!(player.audio.is_none() && player.audio_worker.is_none() && player.clock.is_none());
     assert!(player.decoder.is_none());
     Ok(())
+}
+
+/// 与 history_video_reference.py 的四个 URL 和翻页顺序一致。双轨专项
+/// 再以真实混流片复用此流程，确保选中轨道和其他参数一起跨重新下载恢复。
+pub(super) fn replay_history_video(path: &Path, track: usize) -> Result<()> {
+    use crate::gallery::history::History;
+    use egui::{Event, Modifiers};
+    let ctx = Context::default();
+    let press = |key| {
+        [true, false]
+            .map(|pressed| Event::Key {
+                key,
+                pressed,
+                physical_key: None,
+                repeat: false,
+                modifiers: Modifiers::NONE,
+            })
+            .to_vec()
+    };
+    let page = |viewer: &mut History, key: Option<Key>, expected: usize| -> Result<()> {
+        let previous = viewer
+            .gallery
+            .player
+            .as_ref()
+            .map(|p| p.source.path.to_path_buf());
+        let mut events = key.map(press).unwrap_or_default();
+        let deadline = Instant::now() + Duration::from_secs(6);
+        loop {
+            let (index, saved) =
+                viewer.test_video_frame(&ctx, path, std::mem::take(&mut events))?;
+            assert_eq!(index, expected);
+            if let Some(p) = viewer.gallery.player.as_ref() {
+                assert!(p.error.is_empty(), "{}", p.error);
+                assert!(saved <= 2 && !p.playing && p.audio.is_none() && p.audio_worker.is_none());
+                if p.frame.is_some() && !p.waiting {
+                    assert!(p.decoder.is_none());
+                    if let Some(old) = &previous {
+                        assert_ne!(p.source.path.as_os_str(), old.as_os_str());
+                        assert!(!old.exists(), "翻页后仍持有原件");
+                    }
+                    break;
+                }
+            }
+            assert!(Instant::now() < deadline, "等待任务帧超时");
+            thread::sleep(Duration::from_millis(2));
+        }
+        Ok(())
+    };
+    let mark = |viewer: &mut History| {
+        let p = viewer.gallery.player.as_mut().unwrap();
+        p.seek(0.75);
+        p.select_track(track);
+        p.set_volume(37);
+        p.set_muted(true);
+        p.set_speed(Speed::Double);
+        assert_eq!(p.track, track);
+    };
+    let verify = |viewer: &History, marked: bool| {
+        let p = viewer.gallery.player.as_ref().unwrap();
+        assert_eq!(
+            (p.position(), p.muted, p.gain_percent(), p.speed, p.track),
+            if marked {
+                (0.75, true, 37, Speed::Double, track)
+            } else {
+                (0., false, 100, Speed::Normal, 0)
+            }
+        );
+        assert!(!p.looping && p.origin == p.position());
+    };
+    let mut view = History::test_video_pages(&ctx, &[0, 1, 2, 3]);
+    page(&mut view, None, 0)?;
+    verify(&view, false);
+    mark(&mut view);
+    for i in [1, 2] {
+        page(&mut view, Some(Key::ArrowRight), i)?;
+        verify(&view, false);
+    }
+    page(&mut view, Some(Key::ArrowLeft), 1)?;
+    page(&mut view, Some(Key::ArrowLeft), 0)?;
+    verify(&view, true);
+    for i in [1, 2, 3, 0] {
+        page(&mut view, Some(Key::ArrowRight), i)?;
+    }
+    verify(&view, false);
+    mark(&mut view);
+    page(&mut view, Some(Key::ArrowRight), 1)?;
+    let (_, saved) = view.test_video_frame(&ctx, path, press(Key::Escape))?;
+    assert!(saved == 0 && !view.gallery.opened && view.gallery.player.is_none());
+
+    let mut view = History::test_video_pages(&ctx, &[0, 0]);
+    page(&mut view, None, 0)?;
+    verify(&view, false);
+    mark(&mut view);
+    // 模拟正在播放时翻页。进入下一项前不调用 update，且旧播放器保持静音。
+    view.gallery.player.as_mut().unwrap().toggle();
+    page(&mut view, Some(Key::ArrowRight), 1)?;
+    verify(&view, true);
+    Ok(())
+}
+
+#[test]
+fn history_video_keep_alive_navigation() -> Result<()> {
+    replay_history_video(&fixture("reorder"), 0)
 }
 
 #[test]
