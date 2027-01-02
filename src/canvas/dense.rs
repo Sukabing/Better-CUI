@@ -5,6 +5,9 @@ use egui::{ColorImage, TextureHandle, TextureOptions};
 use rayon_core::{ThreadPool, ThreadPoolBuilder};
 use std::sync::{Arc, OnceLock};
 
+// 每像素 4 字节，描绘缓冲与合成器副本合计至多 40 MiB。包含右、下各一个保护像素。
+const MAX_LAYER_PIXELS: usize = 5 * 1024 * 1024;
+
 #[derive(PartialEq)]
 struct Line {
     points: Vec<Pos2>,
@@ -210,6 +213,15 @@ impl Scene {
     }
 }
 
+/// 尺寸为物理像素。预算和设备边长限制都要包含 blit 需要的保护像素。
+fn layer_size(size: Vec2, limit: usize) -> Option<[usize; 2]> {
+    if !size.is_finite() || size.max_elem() > 4095. || size.min_elem() < 2. {
+        return None;
+    }
+    let [w, h] = [size.x as usize + 1, size.y as usize + 1];
+    (w <= limit && h <= limit && w * h <= MAX_LAYER_PIXELS).then_some([w, h])
+}
+
 /// 必须满足负载、图层和内存上限才切换到扫描线。采样在整像素上对齐，
 /// 额外一行一列使软件合成器可以直接复制着色行，无须逐点双线性过滤。
 fn prepare(
@@ -239,14 +251,7 @@ fn prepare(
     let view = p.clip_rect();
     let origin = (view.min.to_vec2() * dpi).floor();
     let size = (view.max.to_vec2() * dpi).ceil() - origin;
-    if !size.is_finite() || size.max_elem() > 4095. {
-        return None;
-    }
-    let [w, h] = [size.x as usize + 1, size.y as usize + 1];
-    let limit = p.ctx().input(|i| i.max_texture_side);
-    if w > limit || h > limit || w * h > 4_500_000 || w < 3 || h < 3 {
-        return None;
-    }
+    let [w, h] = layer_size(size, p.ctx().input(|i| i.max_texture_side))?;
     let mut length = 0.;
     for seg in segments {
         if seg.handles.is_some() || seg.color.a() != 255 {
@@ -392,6 +397,19 @@ pub(crate) fn layer_id(ctx: &egui::Context) -> Option<egui::TextureId> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn dense_links_hidpi_budget_includes_guard_pixels() {
+        let view = vec2(2880., 1640.);
+        assert_eq!(layer_size(view, 4096), Some([2881, 1641]));
+        assert_eq!(layer_size(view, 2048), None);
+        assert_eq!(layer_size(vec2(2559., 2047.), 4096), Some([2560, 2048]));
+        assert_eq!(layer_size(vec2(2560., 2047.), 4096), None);
+        assert_eq!(layer_size(vec2(4095., 100.), 4096), Some([4096, 101]));
+        assert_eq!(layer_size(vec2(4096., 100.), 8192), None);
+        assert_eq!(layer_size(vec2(0., 10.), 4096), None);
+        assert_eq!(layer_size(vec2(f32::NAN, 10.), 4096), None);
+    }
 
     /// 独立的逐像素投影慢路径，不使用扫描线斜率、端点分区和条带索引。
     /// 极短段、跨屏、接近水平及垂直的折返、行边界和半像素偏移都需要覆盖。

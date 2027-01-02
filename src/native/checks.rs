@@ -1978,10 +1978,14 @@ fn dense_links_against_vector() -> Result<()> {
         .data_mut(|d| d.insert_temp(egui::Id::unique("reference_links"), true));
     let mut count = 0;
     let mut active = 0;
-    for dpi in [1., 1.25, 1.5, 2., 2.5] {
+    // 与原生窗口一致。仅变更 DPI 而保持小画幅，无法覆盖真实 200% 缩放的连线层。
+    for ctx in [&vector.ctx, &direct.ctx] {
+        ctx.input_mut(|i| i.max_texture_side = 4096);
+    }
+    let small = [1., 1.25, 1.5, 2., 2.5].map(|dpi| ([1441, 905], dpi));
+    for (size, dpi) in small.into_iter().chain([([2880, 1800], 2.)]) {
         let mut previous = None;
         for (i, t) in [0., 0.7, 1.7, 1.7].into_iter().enumerate() {
-            let size = [1441, 905];
             before.animate(t);
             after.animate(t);
             vector.frame(size, dpi, i % 2, |ui| before.ui(ui));
@@ -2003,7 +2007,7 @@ fn dense_links_against_vector() -> Result<()> {
             assert!(n > 20000);
             let mean = sum as f64 / n as f64;
             println!(
-                "dense_check dpi={dpi} t={t} pixels={n} blue_error={mean:.3} lost={lost} extra={extra}"
+                "dense_check size={size:?} dpi={dpi} t={t} pixels={n} blue_error={mean:.3} lost={lost} extra={extra}"
             );
             // 模拟 DPI 会改变抗锯齿权重。逐帧限制平均偏差，并单独约束明显错位。
             assert!(mean < 1. && (lost + extra) * 10000 < n);
