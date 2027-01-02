@@ -688,6 +688,19 @@ Windows 在 2160×1350 隐藏窗口中巡检 17 份原图及子图，共 28 幅�
 
 Windows x64，Rust 1.95.0，release 优化。机器报告 NVIDIA GeForce RTX 5060 Laptop GPU 和 Intel UHD Graphics。隔离服务使用 [ComfyUI v0.45.0](https://github.com/Comfy-Org/ComfyUI/tree/v0.45.0)，Python 3.12，CPU 版 PyTorch。常规测试服务只监听 127.0.0.1:18189，兼容性回归只启用项目测试目录中显式指定的节点，包含校准节点、VideoHelperSuite、KJNodes 子集、Easy Use 种子、RTX 参数声明、队列测试节点、DaSiWa 状态开关、MOSS 合并预设、LoRA Manager 保存、ComfyLiterals、Custom Scripts 通知、Prompt Assistant、PixAI Tagger、两版 TagCombiner、固定选图版 Danbooru Gallery、WAS 批量读写、ColorMatchV2、SesquiLSR、ReCaVSR、RIFE 4.9、Impact 和 WeiLin 子集、MiniMax H3 Loop，以及 Easy Use 和 LayerStyle 的清理控件声明。没有加载用户模型。这个端口仅用于测试。
 
+### Windows 调试版启动检查
+
+在项目根目录用 PowerShell 构建并运行[离线检查](../scripts/check-debug-startup.ps1)。脚本直接调用主程序，依次检查 `--help`、`--check` 和 `--render`。使用内置的[渐变示例](../examples/gradient.json)和[本地节点目录](../scripts/compat/branch-catalog.json)，不打开窗口，不提交任务，检查结束后会删除临时 PNG。单元测试使用自己的入口，无法覆盖应用的 `main` 启动路径。
+
+```powershell
+cargo build --locked
+.\scripts\check-debug-startup.ps1
+```
+
+脚本默认从 `CARGO_TARGET_DIR` 或项目的 `target` 目录读取 `debug\Better-CUI.exe`。可用 `-Executable` 指定已构建的程序，用 `-Catalog` 指定本地 `object_info.json`。本次结果为 `debug_startup help=ok compiled=6 render=1440x900 submitted=0`。
+
+Windows x64、MSVC 14.44、Rust 1.101.0，未优化的 dev 构建。修复前主程序即使只传 `--help` 也会发生栈溢出，退出码为 `0xC00000FD`。[构建脚本](../build.rs)仅在目标为 Windows MSVC、`PROFILE=debug` 且 `OPT_LEVEL=0` 时给 `Better-CUI` 二进制传递链接参数。实测 `dumpbin /headers` 的栈预留量从 1 MiB 增至 8 MiB，初始提交量仍为 4 KiB。参见 [Cargo 按二进制指定链接参数](https://doc.rust-lang.org/cargo/reference/build-scripts.html#cargorustc-link-arg-binbinflag)和 [MSVC 栈预留与提交量](https://learn.microsoft.com/en-us/cpp/build/reference/stack-stack-allocations?view=msvc-170)。
+
 ## 可复核结果
 
 [独立任务结果查看器](job-gallery.md)与原版队列对照了多节点输出顺序和初始选择。Rust 点击缩略图后连续查看六次，期间注入同号节点采样帧，退出后原工作流、历史和视图均保持不变。四图和混合媒体两次隐藏窗口共采样 25,639 次，前端进程本地与非本地显存峰值均为 0 B。[测试记录](job-gallery-test.txt)
