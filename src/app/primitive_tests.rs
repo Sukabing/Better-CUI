@@ -86,6 +86,238 @@ fn primitive_shared_undo_limits_and_branches() -> Result<()> {
     Ok(())
 }
 
+fn rerouted_width() -> Result<App> {
+    let mut doc = parse(include_str!("../../examples/primitive.json"))?;
+    let before = doc.clone();
+    let route = insert(&mut doc, legacy::create([-64., 128.]))?;
+    connect(&mut doc, (6, 0), (route, 0))?;
+    connect(&mut doc, (route, 0), (1, 0))?;
+    legacy::after_links(&mut doc, &before);
+    verify_links(&doc)?;
+    Ok(App::new(doc, None, String::new()))
+}
+
+#[test]
+fn primitive_reroute_shared_width_and_undo() -> Result<()> {
+    let mut a = rerouted_width()?;
+    let original = a.doc.clone();
+    let catalog = json!({
+        "EmptyImage": {}, "SolidMask": {}, "FeatherMask": {},
+        "ImageCompositeMasked": {}, "PreviewImage": {"output_node":true}
+    });
+    let api = prompt::export_graph(&a.doc, &catalog)?;
+    assert_eq!(api["2"]["inputs"]["width"], 768);
+    let mut node = a.doc["nodes"][6].clone();
+    node["widgets_values"][0] = json!(640);
+    a.apply_widgets(6, node, &[])?;
+    assert!(meta(a.g(), &a.doc["nodes"][6], &a.catalog).is_some());
+    assert_eq!(a.undo.len(), 1);
+    let api = prompt::export_graph(&a.doc, &catalog)?;
+    assert_eq!(api.as_object().unwrap().len(), 6);
+    for (index, slot) in [(0, 0), (1, 0), (2, 1)] {
+        assert_eq!(a.doc["nodes"][index]["widgets_values"][slot], 640);
+        assert_eq!(api[(index + 1).to_string()]["inputs"]["width"], 640);
+    }
+    assert_eq!(a.doc["nodes"][8], original["nodes"][8]);
+    assert_eq!(a.doc["links"], original["links"]);
+    let edited = a.doc.clone();
+    a.history(false);
+    assert_eq!(a.doc, original);
+    a.history(true);
+    assert_eq!(a.doc, edited);
+    Ok(())
+}
+
+#[test]
+fn primitive_reroute_branches_advance_once_for_real_consumers() -> Result<()> {
+    let mut a = rerouted_width()?;
+    let second = insert(&mut a.doc, legacy::create([-42., 320.]))?;
+    a.action(Action::Connect((Some(8), 0), (Some(second), 0)))?;
+    a.action(Action::Connect((Some(second), 0), (Some(2), 1)))?;
+    verify_links(a.g())?;
+    a.doc["nodes"][1]["widgets_values_named"] = json!({"width":768,"extra":"keep"});
+    a.doc["nodes"][2]["widgets_values"] = json!({"value":0.67,"width":768,"height":512});
+    let mut node = a.doc["nodes"][6].clone();
+    node["widgets_values"] = json!([640, "increment"]);
+    a.apply_widgets(6, node, &[])?;
+    for ids in [vec!["2"], vec!["3"], vec!["1", "2", "3"]] {
+        let mut queued = a.doc.clone();
+        let used = ids.into_iter().map(String::from).collect();
+        assert!(prompt::advance_seeds(&mut queued, &a.catalog, Some(&used)));
+        assert_eq!(queued["nodes"][6]["widgets_values_named"]["value"], 641);
+        assert_eq!(queued["nodes"][0]["widgets_values"][0], 641);
+        assert_eq!(queued["nodes"][1]["widgets_values"][0], 641);
+        assert_eq!(
+            queued["nodes"][1]["widgets_values_named"],
+            json!({"width":641,"extra":"keep"})
+        );
+        assert_eq!(queued["nodes"][2]["widgets_values"]["width"], 641);
+    }
+    for ids in [vec!["7", "9", "10"], vec!["3"]] {
+        let mut queued = a.doc.clone();
+        queued["nodes"][2]["mode"] = json!(2);
+        let before = queued.clone();
+        let unused = ids.into_iter().map(String::from).collect();
+        assert!(!prompt::advance_seeds(
+            &mut queued,
+            &a.catalog,
+            Some(&unused)
+        ));
+        assert_eq!(queued, before);
+    }
+    Ok(())
+}
+
+#[test]
+fn primitive_reroute_attach_from_either_end_and_keep_link_ids() -> Result<()> {
+    for source_first in [true, false] {
+        let mut doc = parse(crate::SAMPLE)?;
+        doc["version"] = json!(1);
+        for edge in doc["links"].as_array_mut().unwrap() {
+            let mut object = json!({});
+            for i in 0..6 {
+                set_slot(&mut object, i, slot(edge, i).clone());
+            }
+            *edge = object;
+        }
+        let primitive = insert(&mut doc, crate::primitive::empty([-290., 100.]))?;
+        let route = insert(&mut doc, legacy::create([-50., 120.]))?;
+        let mut a = App::new(doc, None, String::new());
+        let start = Action::Connect((Some(primitive), 0), (Some(route), 0));
+        let end = Action::Connect((Some(route), 0), (Some(0), 0));
+        for action in if source_first {
+            [start, end]
+        } else {
+            [end, start]
+        } {
+            a.action(action)?;
+            verify_links(a.g())?;
+        }
+        assert_eq!(a.doc["nodes"][primitive]["outputs"][0]["type"], "INT");
+        assert_eq!(
+            a.doc["nodes"][primitive]["widgets_values"],
+            json!([768, "fixed"])
+        );
+        assert_eq!(a.doc["nodes"][route]["outputs"][0]["type"], "INT");
+        let before = a.doc.clone();
+        a.action(Action::Connect((Some(route), 0), (Some(1), 1)))?;
+        assert_eq!(a.doc["nodes"][1]["widgets_values"][1], 768);
+        assert_eq!(a.undo.len(), 3);
+        verify_links(a.g())?;
+        a.history(false);
+        assert_eq!(a.doc, before);
+    }
+    Ok(())
+}
+
+#[test]
+fn primitive_reroute_never_guesses_different_initial_values() -> Result<()> {
+    let mut doc = parse(crate::SAMPLE)?;
+    let primitive = insert(&mut doc, crate::primitive::empty([-290., 100.]))?;
+    let route = insert(&mut doc, legacy::create([-50., 120.]))?;
+    let mut a = App::new(doc, None, String::new());
+    a.action(Action::Connect((Some(route), 0), (Some(0), 0)))?;
+    a.action(Action::Connect((Some(route), 0), (Some(1), 1)))?;
+    let before = a.doc.clone();
+    let attach = || Action::Connect((Some(primitive), 0), (Some(route), 0));
+    assert!(a.action(attach()).is_err());
+    assert!(a.doc == before && a.undo.len() == 2);
+    a.doc["nodes"][1]["widgets_values"][1] = json!(768);
+    a.action(attach())?;
+    assert_eq!(a.doc["nodes"][primitive]["widgets_values"][0], 768);
+    verify_links(a.g())?;
+    Ok(())
+}
+
+#[test]
+fn primitive_reroute_rejects_attach_without_mutation() -> Result<()> {
+    let mut a = rerouted_width()?;
+    a.catalog = json!({"EmptyImage":{"input":{"required":{
+        "width":["INT"],"height":["INT"],"batch_size":["INT",{"max":64}],"color":["INT"]
+    }}}});
+    // 端口均为整数，接线本身可以成立，但参数值 768 超出了新控件的上限。
+    let before = a.doc.clone();
+    assert!(
+        a.action(Action::Connect((Some(8), 0), (Some(0), 2)))
+            .is_err()
+    );
+    assert!(a.doc == before && a.undo.is_empty());
+    // 已损坏的原图不能凭输入里残留的边号把错误的来源写进新下游。
+    a.doc["nodes"][8]["inputs"][0]["link"] = V::Null;
+    let missing = a.doc.clone();
+    assert!(
+        a.action(Action::Connect((Some(8), 0), (Some(0), 1)))
+            .is_err()
+    );
+    assert!(a.doc == missing && a.undo.is_empty());
+    a.doc = before;
+    let link = a.doc["nodes"][8]["inputs"][0]["link"].clone();
+    let edge = a.doc["links"]
+        .as_array_mut()
+        .unwrap()
+        .iter_mut()
+        .find(|e| slot(e, 0) == &link)
+        .unwrap();
+    set_slot(edge, 2, json!(1));
+    let before = a.doc.clone();
+    assert!(
+        a.action(Action::Connect((Some(8), 0), (Some(0), 1)))
+            .is_err()
+    );
+    assert!(a.doc == before && a.undo.is_empty());
+    Ok(())
+}
+
+#[test]
+fn primitive_reroute_invalid_branches_are_atomic() -> Result<()> {
+    for case in [
+        "dangling",
+        "cycle",
+        "ambiguous",
+        "type",
+        "disabled",
+        "extra port",
+        "range",
+    ] {
+        let mut a = rerouted_width()?;
+        a.doc["nodes"][6]["widgets_values"][1] = json!("increment");
+        match case {
+            "dangling" => a.doc["nodes"][8]["outputs"][0]["links"] = json!([99]),
+            "cycle" => {
+                let edge = a.doc["links"].as_array_mut().unwrap().last_mut().unwrap();
+                set_slot(edge, 3, json!(9));
+            }
+            "ambiguous" => {
+                a.doc["links"]
+                    .as_array_mut()
+                    .unwrap()
+                    .push(json!([99, 8, 0, 9, 0, "INT"]));
+            }
+            "type" => a.doc["nodes"][8]["outputs"][0]["type"] = json!("FLOAT"),
+            "disabled" => a.doc["nodes"][8]["mode"] = json!(2),
+            "extra port" => a.doc["nodes"][8]["inputs"]
+                .as_array_mut()
+                .unwrap()
+                .push(json!({})),
+            "range" => {
+                a.doc["nodes"][1]["type"] = json!("Tiny");
+                a.catalog = json!({"Tiny":{"input":{"required":{"width":["INT",{"min":20000}]}}}});
+            }
+            _ => unreachable!(),
+        }
+        let original = a.doc.clone();
+        let mut node = a.doc["nodes"][6].clone();
+        node["widgets_values"][0] = json!(640);
+        assert!(a.apply_widgets(6, node, &[]).is_err(), "{case}");
+        assert!(
+            !prompt::advance_seeds(&mut a.doc, &a.catalog, None),
+            "{case}"
+        );
+        assert!(a.doc == original && a.undo.is_empty(), "{case}");
+    }
+    Ok(())
+}
+
 /// 浏览器和 Rust 各自从同一个原始输入创建、改值、推进和重存，互不使用对方结果。
 #[test]
 fn primitive_browser_bridge() -> Result<()> {

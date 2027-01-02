@@ -12,7 +12,7 @@ pub fn create(pos: [f32; 2]) -> V {
         "properties":{"showOutputText":false,"horizontal":false}})
 }
 
-fn standard(n: &V) -> bool {
+pub(crate) fn standard(n: &V) -> bool {
     n["type"] == CLASS
         && list(&n["inputs"]).len() == 1
         && list(&n["outputs"]).len() == 1

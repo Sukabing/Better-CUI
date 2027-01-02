@@ -3,6 +3,7 @@
 use crate::{graph::*, prompt};
 use anyhow::{Context, Result, ensure};
 use serde_json::{Value as V, json};
+use std::collections::{HashMap, HashSet};
 
 pub const CLASS: &str = "PrimitiveNode";
 const POLICY: &str = "control_after_generate";
@@ -104,22 +105,87 @@ pub(crate) fn valid(kind: &str, v: &V) -> bool {
     }
 }
 
-/// 沿当前图的直接连线寻址，不能把不同子图里相同的局部 ID 当成同一控件。
+/// 只沿本图的旧式 Reroute 透传。它的 widget 是线型提示，不是可写控件。
+/// 先检查完整的分支和反向引用，不能因一条坏边而只改写部分消费者。
 fn targets(g: &V, n: &V, catalog: &V) -> Result<Vec<Target>> {
+    let nodes = list(&g["nodes"]);
+    let mut ids = HashMap::new();
+    for (idx, node) in nodes.iter().enumerate() {
+        ensure!(ids.insert(&node["id"], idx).is_none(), "参数节点编号重复");
+    }
+    let root = *ids.get(&n["id"]).context("缺少独立参数节点")?;
+    let mut outgoing: HashMap<&V, Vec<&V>> = HashMap::new();
+    for edge in list(&g["links"]) {
+        outgoing.entry(slot(edge, 1)).or_default().push(edge);
+    }
+    let mut stack = vec![(root, 0)];
+    let mut visited = HashSet::new();
+    let mut edges = HashSet::new();
+    let mut inputs = HashSet::new();
+    let mut fields = HashSet::new();
     let mut result = vec![];
-    for edge in list(&g["links"]).iter().filter(|l| slot(l, 1) == &n["id"]) {
-        let idx = list(&g["nodes"])
-            .iter()
-            .position(|v| &v["id"] == slot(edge, 3))
-            .context("缺少目标节点")?;
-        let port = slot(edge, 4).as_u64().context("目标端口无效")? as usize;
+    while let Some((source, depth)) = stack.pop() {
+        let node = &nodes[source];
         ensure!(
-            slot(edge, 2) == 0 && &g["nodes"][idx]["inputs"][port]["link"] == slot(edge, 0),
-            "参数连线不一致"
+            depth < 128 && visited.insert(&node["id"]),
+            "参数分线过深或存在循环"
         );
-        let t = target(g, idx, port, catalog)?;
-        ensure!(n["outputs"][0]["type"] == t.kind, "参数端口类型不一致");
-        result.push(t);
+        let links = outgoing.remove(&node["id"]).unwrap_or_default();
+        let saved = &node["outputs"][0]["links"];
+        ensure!(saved.is_array() || saved.is_null(), "参数输出引用无效");
+        let saved = list(saved);
+        let mut refs: HashSet<_> = saved.iter().collect();
+        ensure!(
+            refs.len() == saved.len() && refs.len() == links.len(),
+            "参数输出引用不一致"
+        );
+        for edge in links {
+            let id = slot(edge, 0);
+            let dst = slot(edge, 3);
+            let idx = *ids.get(dst).context("缺少目标节点")?;
+            let input = port(edge, 4)?;
+            let consumer = &nodes[idx];
+            ensure!(
+                (id.is_string() || id.is_number())
+                    && slot(edge, 2) == 0
+                    && refs.remove(id)
+                    && edges.insert(id)
+                    && inputs.insert((dst, slot(edge, 4)))
+                    && &consumer["inputs"][input]["link"] == id,
+                "参数连线不一致"
+            );
+            if consumer["type"] == legacy::CLASS {
+                ensure!(
+                    legacy::standard(consumer) && input == 0 && consumer["mode"] != 2,
+                    "参数分线节点已禁用或端口不唯一"
+                );
+                stack.push((idx, depth + 1));
+                continue;
+            }
+            let t = target(g, idx, input, catalog)?;
+            ensure!(fields.insert((idx, t.slot)), "同一控件有多个参数来源");
+            result.push(t);
+        }
+    }
+    // 无关节点的旧输出引用不妨碍编辑，但另一条边不能复用本支路的编号或输入。
+    for edge in outgoing.values().flatten() {
+        ensure!(
+            !edges.contains(slot(edge, 0)) && !inputs.contains(&(slot(edge, 3), slot(edge, 4))),
+            "参数连线编号重复或输入存在多个来源"
+        );
+    }
+    if let Some(first) = result.first() {
+        let kind = first.kind.as_str();
+        ensure!(result.iter().all(|t| t.kind == kind), "参数端口类型不一致");
+        for id in visited {
+            let source = &nodes[ids[id]];
+            ensure!(
+                compatible(text(&source["outputs"][0]["type"]), kind)
+                    && (source["type"] == CLASS
+                        || compatible(text(&source["inputs"][0]["type"]), kind)),
+                "参数分线类型不兼容"
+            );
+        }
     }
     Ok(result)
 }
@@ -268,13 +334,23 @@ pub fn extract(g: &V, idx: usize, port: usize, catalog: &V) -> Result<(V, usize)
 }
 
 /// 修改前检查所有目的端，避免多路共享只更新了一半。断线后下游保留最后一次值。
-pub fn write(g: &mut V, idx: usize, mut n: V, catalog: &V) -> Result<()> {
+pub fn write(g: &mut V, idx: usize, n: V, catalog: &V) -> Result<()> {
+    ensure!(
+        n["type"] == CLASS && n["id"] == g["nodes"][idx]["id"],
+        "独立参数来源已变化"
+    );
+    let ts = targets(g, &n, catalog)?;
+    let spec = merged(&ts)?;
+    apply(g, idx, n, &ts, &spec)
+}
+
+/// 接线和推进已解析过目标，写回时复用同一份检查结果。
+fn apply(g: &mut V, idx: usize, mut n: V, ts: &[Target], spec: &V) -> Result<()> {
     ensure!(
         n["properties"][REPLACE] != true,
         "带变量替换的独立参数请在原版编辑"
     );
-    let ts = targets(g, &n, catalog)?;
-    let spec = merged(&ts)?;
+    ensure!(n["outputs"][0]["type"] == ts[0].kind, "参数端口类型不一致");
     let value = &n["widgets_values"][0];
     ensure!(valid(&ts[0].kind, value), "无效的独立参数值");
     if let Some(x) = value.as_f64() {
@@ -284,7 +360,7 @@ pub fn write(g: &mut V, idx: usize, mut n: V, catalog: &V) -> Result<()> {
             "数值不在所有下游的共同范围内"
         );
     }
-    let opts = prompt::options(&spec);
+    let opts = prompt::options(spec);
     ensure!(
         opts.is_empty() || opts.contains(value),
         "请选择各下游共有的选项"
@@ -330,20 +406,90 @@ pub fn after_links(g: &mut V, old: &V) {
     }
 }
 
-/// 空参数节点再次接线时从新目标继承值和类型。已初始化的参数保留原值并同步给新目标。
+/// 从分线末端继续接线时，也要同步原来的独立参数。普通节点、子图边界到此为止。
+fn upstream(g: &V, (from, mut output): Endpoint) -> Result<Option<usize>> {
+    let Some(mut idx) = from else { return Ok(None) };
+    let mut seen = HashSet::new();
+    while g["nodes"][idx]["type"] == legacy::CLASS {
+        ensure!(seen.len() < 128 && seen.insert(idx), "分线过深或存在循环");
+        let node = &g["nodes"][idx];
+        ensure!(legacy::standard(node) && output == 0, "分线端口无效");
+        let link = &node["inputs"][0]["link"];
+        let mut matches = list(&g["links"])
+            .iter()
+            .filter(|e| slot(e, 3) == &node["id"] || (!link.is_null() && slot(e, 0) == link));
+        if link.is_null() {
+            ensure!(matches.next().is_none(), "分线输入缺少连线引用");
+            return Ok(None);
+        }
+        let edge = matches.next().context("分线输入缺少连线")?;
+        ensure!(
+            matches.next().is_none()
+                && slot(edge, 0) == link
+                && slot(edge, 3) == &node["id"]
+                && slot(edge, 4) == 0,
+            "分线输入编号或来源不唯一"
+        );
+        let src = slot(edge, 1);
+        output = port(edge, 2)?;
+        if !src.is_null() && src == &g["inputNode"]["id"] {
+            return Ok(None);
+        }
+        let mut parents = list(&g["nodes"])
+            .iter()
+            .enumerate()
+            .filter(|(_, n)| &n["id"] == src);
+        let (parent, _) = parents.next().context("缺少分线来源节点")?;
+        ensure!(
+            parents.next().is_none()
+                && output_links(g, (Some(parent), output))
+                    .iter()
+                    .filter(|&id| id == link)
+                    .count()
+                    == 1,
+            "分线来源端口或引用不唯一"
+        );
+        idx = parent;
+    }
+    if g["nodes"][idx]["type"] != CLASS {
+        return Ok(None);
+    }
+    ensure!(output == 0, "独立参数输出端口无效");
+    Ok(Some(idx))
+}
+
+/// 空参数节点再次接线时从真实目标继承值和类型。已初始化的参数保留原值并同步给新目标。
+/// 调用方传入画布副本，检查失败则丢弃本次接线。
 pub fn attach(g: &mut V, a: Endpoint, b: Endpoint, catalog: &V) -> Result<()> {
-    let Some(i) = a.0.filter(|&i| g["nodes"][i]["type"] == CLASS) else {
+    let Some(i) = upstream(g, a)? else {
         return wire(g, a, b);
     };
-    let t = target(g, b.0.context("请选择普通控件")?, b.1, catalog)?;
+    wire(g, a, b)?;
+    let ts = targets(g, &g["nodes"][i], catalog)?;
+    // 先接分线、后接控件时允许暂时没有消费者，不猜测类型或新值。
+    let Some(t) = ts.first() else { return Ok(()) };
+    let spec = merged(&ts)?;
     if g["nodes"][i]["outputs"][0]["type"] == "*" {
-        let mut fresh = initialize(g, &t);
+        let mut fresh = initialize(g, t);
+        ensure!(
+            ts.iter().all(|dst| {
+                prompt::value(&g["nodes"][dst.idx]["widgets_values"], dst.slot, &dst.field)
+                    == fresh["widgets_values"][0]
+            }),
+            "多个下游初始值不同，请先连接一个控件"
+        );
+        fresh["outputs"][0]["links"] = g["nodes"][i]["outputs"][0]["links"].take();
         for k in ["outputs", "widgets_values", "widgets_values_named"] {
             g["nodes"][i][k] = fresh[k].take();
         }
+        let id = g["nodes"][i]["id"].clone();
+        for edge in g["links"].as_array_mut().unwrap() {
+            if slot(edge, 1) == &id {
+                set_slot(edge, 5, json!(t.kind));
+            }
+        }
     }
-    wire(g, a, b)?;
-    write(g, i, g["nodes"][i].clone(), catalog)
+    apply(g, i, g["nodes"][i].clone(), &ts, &spec)
 }
 
 /// 复用原版排队后的值控制规则。独立数值到边界停住，列表可用
@@ -421,7 +567,7 @@ pub fn advance(g: &mut V, catalog: &V, active: impl Fn(usize, &V) -> bool) -> bo
         {
             let mut patch = n.clone();
             patch["widgets_values"][0] = value;
-            changed |= write(g, i, patch, catalog).is_ok();
+            changed |= apply(g, i, patch, &ts, &spec).is_ok();
         }
     }
     changed
