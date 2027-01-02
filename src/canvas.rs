@@ -2077,7 +2077,7 @@ impl Canvas {
                 0
             } else if load
                 && values.is_array()
-                && (values[1] == "image" || media && n["type"] != "VHS_LoadVideo")
+                && (values[1] == "image" || media && !crate::vhs::load::is_loader(text(&n["type"])))
             {
                 1
             } else if multiline

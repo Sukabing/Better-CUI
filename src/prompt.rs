@@ -369,7 +369,8 @@ pub fn create(class: &str, m: &V, pos: [f32; 2]) -> V {
                 | "SaveAudio"
                 | "PreviewAudio"
                 | "VHS_VideoCombine"
-                | "VHS_LoadVideo"
+                | crate::vhs::LOAD
+                | crate::vhs::FFMPEG
         ) {
             194
         } else {

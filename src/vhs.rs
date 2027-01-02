@@ -10,9 +10,13 @@ use std::borrow::Cow;
 
 pub const COMBINE: &str = "VHS_VideoCombine";
 pub const LOAD: &str = "VHS_LoadVideo";
+pub const FFMPEG: &str = "VHS_LoadVideoFFmpeg";
+
+pub(crate) mod load;
 
 fn enabled(n: &V, m: &V) -> bool {
-    matches!(text(&n["type"]), COMBINE | LOAD) && m["input"]["required"].is_object()
+    (n["type"] == COMBINE || load::is_loader(text(&n["type"])))
+        && m["input"]["required"].is_object()
 }
 fn formats(m: &V) -> &V {
     &m["input"]["required"]["format"][1]["formats"]
@@ -59,39 +63,19 @@ pub fn names(n: &V, m: &V) -> Option<Vec<String>> {
     Some(out)
 }
 
-/// 老版 LoadVideo 在第三项用一个 force_size 存两条边。未知字符串保留默认尺寸，
-/// 不将后面的跳帧数量误用为高度。只在预览、编辑和编译的临时副本上做迁移。
-fn legacy(n: &V) -> V {
+fn legacy_combine(n: &V) -> V {
     let values = &n["widgets_values"];
     let mut v = json!({});
-    let keys = if n["type"] == COMBINE {
-        [
-            "frame_rate",
-            "loop_count",
-            "filename_prefix",
-            "format",
-            "pingpong",
-            "save_output",
-        ]
-    } else {
-        [
-            "video",
-            "force_rate",
-            "force_size",
-            "frame_load_cap",
-            "skip_first_frames",
-            "select_every_nth",
-        ]
-    };
+    let keys = [
+        "frame_rate",
+        "loop_count",
+        "filename_prefix",
+        "format",
+        "pingpong",
+        "save_output",
+    ];
     for (k, value) in keys.into_iter().zip(list(values)) {
-        if k == "force_size" {
-            if let Some((w, h)) = text(value).split_once('x') {
-                v["custom_width"] = json!(w.parse::<u32>().unwrap_or_default());
-                v["custom_height"] = json!(h.parse::<u32>().unwrap_or_default());
-            }
-        } else {
-            v[k] = value.clone();
-        }
+        v[k] = value.clone();
     }
     v
 }
@@ -102,10 +86,16 @@ pub fn effective<'a>(n: &'a V, m: &V, keys: &[String]) -> Option<Cow<'a, V>> {
     if !enabled(n, m) {
         return None;
     }
-    let mut v = if n["widgets_values"].is_object() {
+    let mut v = if n["type"] != COMBINE {
+        // 原文件有歧义时只读展示，不给错位的控件补默认值。编辑、编译均检查冲突。
+        match load::values(n, m) {
+            Ok(v) => v,
+            Err(_) => return Some(Cow::Borrowed(&n["widgets_values"])),
+        }
+    } else if n["widgets_values"].is_object() {
         Cow::Borrowed(&n["widgets_values"])
     } else {
-        Cow::Owned(legacy(n))
+        Cow::Owned(legacy_combine(n))
     };
     if n["type"] == COMBINE
         && v.get("save_output").is_none()
@@ -158,11 +148,8 @@ pub fn changed(n: &mut V, m: &V, old: &V) -> Result<()> {
     if !enabled(n, m) {
         return Ok(());
     }
-    if n["type"] == LOAD {
-        if n["widgets_values"]["video"] != old["widgets_values"]["video"] {
-            reset_preview(n);
-        }
-        return Ok(());
+    if n["type"] != COMBINE {
+        return load::changed(n, m, old);
     }
     if selected(n, m) == selected(old, m) {
         return Ok(());
@@ -230,7 +217,7 @@ pub fn changed(n: &mut V, m: &V, old: &V) -> Result<()> {
 
 /// 切换输入视频后不能继续指向旧文件，保留用户选择的隐藏、暂停等界面状态。
 pub fn reset_preview(n: &mut V) {
-    if n["type"] != LOAD {
+    if !load::is_loader(text(&n["type"])) {
         return;
     }
     for k in ["widgets_values", "widgets_values_named"] {
@@ -322,11 +309,6 @@ mod tests {
         assert_eq!(v["save_output"], false);
         assert_eq!(v["pingpong"], true);
         assert_eq!(n, before);
-        let n = json!({"type":LOAD,"widgets_values":["test.mp4",12,"?x480",8,1,2]});
-        let v = legacy(&n);
-        assert_eq!(v["custom_width"], 0);
-        assert_eq!(v["custom_height"], 480);
-        assert_eq!(v["frame_load_cap"], 8);
         let n = json!({"type":COMBINE,"widgets_values":{"format":"image/webp","save_image":false}});
         let v = prompt::effective_values(&n, &m, &prompt::names(&n, &m));
         assert_eq!(v["lossless"], true);

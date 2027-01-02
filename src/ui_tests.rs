@@ -3,6 +3,9 @@
 use super::*;
 use egui::{Context, Event as Input, Modifiers, PointerButton, Pos2, RawInput, Rect, pos2, vec2};
 
+#[path = "ui_tests/vhs.rs"]
+mod vhs;
+
 pub(super) fn tick(ctx: &Context, a: &mut App, events: Vec<Input>) {
     let raw = RawInput {
         events,

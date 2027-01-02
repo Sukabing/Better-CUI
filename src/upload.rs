@@ -17,7 +17,7 @@ use std::{
 pub fn media_field(class: &str) -> Option<&'static str> {
     match class {
         "LoadVideo" => Some("file"),
-        "VHS_LoadVideo" => Some("video"),
+        crate::vhs::LOAD | crate::vhs::FFMPEG => Some("video"),
         "LoadAudio" => Some("audio"),
         _ => None,
     }

@@ -47,6 +47,9 @@ pub(crate) fn conflict(n: &V, meta: &V) -> Option<&'static str> {
         return None;
     }
     let class = text(&n["type"]);
+    if crate::vhs::load::is_loader(class) {
+        return crate::vhs::load::values(n, meta).err();
+    }
     let expected: Vec<_> = match class {
         crate::h3::MANIFEST | MUX => prompt::fields(&FORMS[class])
             .map(|(k, s)| (k.as_str(), text(&s[0])))
