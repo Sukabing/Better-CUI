@@ -32,7 +32,10 @@ fn pool() -> Option<&'static ThreadPool> {
     static WORKERS: OnceLock<Option<ThreadPool>> = OnceLock::new();
     WORKERS
         .get_or_init(|| {
-            let n = std::thread::available_parallelism().ok()?.get().min(6);
+            // 工作线程只在 UI 构建期间并行，随后才进入软件合成。超过原来
+            // 的六个线程时仍给后端留出四个逻辑核，避免占满高核数机器。
+            let available = std::thread::available_parallelism().ok()?.get();
+            let n = available.min(available.saturating_sub(4).clamp(6, 10));
             if n < 2 {
                 return None;
             }
@@ -59,21 +62,19 @@ struct Coverage {
 /// 使用同一覆盖率插值四个字节，避免先缩放再混合导致的双重舍入。
 #[inline]
 fn blend(dst: &mut C, color: C, alpha: u8) {
-    if alpha == 255 {
-        *dst = color;
-        return;
-    }
-    let [r, g, b, _] = color.to_array();
-    let old = dst.to_array();
-    let mix = |c: u8, d: u8| {
-        ((c as u16 * alpha as u16 + d as u16 * (255 - alpha as u16) + 127) / 255) as u8
+    // R、B、G、A 各占 16 位，整层只接受不透明的线色。四通道共用一次
+    // 乘加，最大值 255² + 128 + 254 < 2¹⁶，不会向相邻通道进位。
+    const MASK: u64 = 0x00ff_00ff_00ff_00ff;
+    let widen = |pixel: C| {
+        let x = u64::from(u32::from_le_bytes(pixel.to_array()));
+        (x | x << 24) & MASK
     };
-    *dst = C::from_rgba_premultiplied(
-        mix(r, old[0]),
-        mix(g, old[1]),
-        mix(b, old[2]),
-        mix(255, old[3]),
-    );
+    let a = u64::from(alpha);
+    let mix = widen(color) * a + widen(*dst) * (255 - a) + 0x0080_0080_0080_0080;
+    // 对每个通道，(x + 128 + ((x + 128) >> 8)) >> 8 等价于 (x + 127) / 255。
+    let rgba = ((mix + ((mix >> 8) & MASK)) >> 8) & MASK;
+    let [r, g, b, a] = ((rgba | (rgba >> 24)) as u32).to_le_bytes();
+    *dst = C::from_rgba_premultiplied(r, g, b, a);
 }
 
 impl Coverage {
@@ -109,13 +110,16 @@ impl Coverage {
         let scale = (1. + slope * slope).sqrt();
         let inv = 1. / scale;
         let span = radius * scale;
-        let start = lo.max((u - radius + 0.5) as usize);
-        let stop = hi.min((x + radius + 0.5) as usize);
+        // 像素索引最终裁到 4096 以内。先按有符号 32 位饱和截断，
+        // 避免逐行做浮点到 64 位无符号整数的转换。屏幕外的负坐标归零。
+        let pixel = |x: f32| ((x + 0.5) as i32).max(0) as usize;
+        let start = lo.max(pixel(u - radius));
+        let stop = hi.min(pixel(x + radius));
         for i in start..stop {
             let p = i as f32 + 0.5;
             let center = v + (p - u) * slope;
-            let first = left.max((center - span + 0.5) as usize);
-            let end = right.min((center + span + 0.5) as usize);
+            let first = left.max(pixel(center - span));
+            let end = right.min(pixel(center + span));
             let middle = p > u + radius && p < x - radius;
             // 纵坐标单调时，其余线段的覆盖范围不会越过端点上下各一个半径。
             // 中间行无需记录覆盖率再回读；折返、浅斜段和接缝仍走最大值路径。
@@ -452,6 +456,26 @@ mod tests {
         }
         assert!(peak <= 1, "{peak}");
         println!("dense_links distance_samples={samples} max_alpha_error={peak}");
+    }
+
+    /// 红色通道按 255 * dst + alpha 枚举全部可能的加权和（0 到 65025）。
+    /// 其余通道刻意使用不同的值，同时核对跨通道进位、排列和透明度。
+    #[test]
+    fn dense_links_packed_blend_matches_channels() {
+        for base in 0u8..=255 {
+            let next = base.saturating_add(1);
+            let src = C::from_rgb(next, 255 - next, base.rotate_left(3));
+            let dst = C::from_rgba_premultiplied(base, 255 - base, base / 2, base.max(255 - base));
+            for alpha in 0u8..=255 {
+                let mut actual = dst;
+                blend(&mut actual, src, alpha);
+                let a = u32::from(alpha);
+                let expected = std::array::from_fn(|i| {
+                    ((u32::from(src[i]) * a + u32::from(dst[i]) * (255 - a) + 127) / 255) as u8
+                });
+                assert_eq!(actual.to_array(), expected, "base={base}, alpha={alpha}");
+            }
+        }
     }
 
     /// 同一条线回头时不能二次叠色。不同连线相交时，后画的那条必须覆盖前面。
