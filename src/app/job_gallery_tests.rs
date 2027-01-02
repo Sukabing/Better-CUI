@@ -346,7 +346,7 @@ fn history_mixed_video_tracks() -> Result<()> {
         let pos = text_control(&ctx, app, label, 0.);
         gesture(&ctx, app, pos, pos);
     };
-    click(&mut app, "暂停");
+    // 用户尚未点播放，首帧应静止在零点。切轨不能打开设备或启动播放。
     let position = app
         .jobs
         .viewer
@@ -357,6 +357,9 @@ fn history_mixed_video_tracks() -> Result<()> {
         .as_ref()
         .unwrap()
         .position();
+    assert_eq!(position, 0.);
+    text_control(&ctx, &mut app, "播放", 0.);
+    text_control(&ctx, &mut app, "静音", 0.);
     click(&mut app, "1× · 音轨 1");
     click(&mut app, "音轨 2");
     for _ in 0..4 {

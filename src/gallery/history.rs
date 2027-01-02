@@ -7,6 +7,7 @@ use serde_json::Value as V;
 use std::sync::mpsc::Receiver;
 
 mod document;
+mod draw_check;
 
 #[derive(Clone)]
 enum Kind {
@@ -159,12 +160,14 @@ pub(super) struct Files {
     recent: std::collections::VecDeque<usize>,
     fallback: bool,
     reader: document::Reader,
+    pub(super) draw_check: Option<draw_check::Panel>,
 }
 
 pub(crate) struct History {
     pub gallery: Gallery,
     id: String,
     initial: Asset,
+    base: String,
     manifest: Option<Receiver<Result<Vec<Asset>>>>,
     files: Option<Files>,
 }
@@ -195,9 +198,11 @@ impl History {
         Self {
             gallery: Gallery {
                 opened: true,
+                job_results: true,
                 ..Default::default()
             },
             id: id.into(),
+            base: base.to_owned(),
             initial,
             manifest,
             files: None,
@@ -208,6 +213,8 @@ impl History {
     /// 直接创建查看器，避免为每项回查 /jobs 或错误地把任务号当作文件号。
     pub(crate) fn indexed(ctx: &Context, id: &str, initial: Asset, assets: Vec<Asset>) -> Self {
         let mut view = Self::request("", id, initial, false);
+        // 素材索引并不经过任务结果弹层；保留这里已有的静音预览策略。
+        view.gallery.job_results = false;
         view.setup(ctx, assets, false);
         view
     }
@@ -343,6 +350,7 @@ impl History {
             recent: Default::default(),
             fallback,
             reader: Default::default(),
+            draw_check: draw_check::Panel::new(&self.base, &self.id),
         });
     }
 
@@ -544,6 +552,24 @@ fn replace(
 
 #[cfg(test)]
 impl History {
+    /// 直接注入已解码的合成结果，保留真实任务查看器的来源标记、播放条与输入路径。
+    /// 一开始就填好原件和缩略图，避免在离线回归中排队加载网络资源。
+    pub(crate) fn test_media(ctx: &Context, pixels: egui::ColorImage, source: Original) -> Self {
+        let asset = Asset {
+            node: "2".into(),
+            name: format!("test.{}", source.extension),
+            url: String::new(),
+            owner: String::new(),
+            kind: Kind::Media,
+        };
+        let mut viewer = Self::request("", "offline", asset.clone(), false);
+        viewer.setup(ctx, vec![asset], false);
+        let frame = &mut viewer.gallery.nodes.get_mut("offline").unwrap()[0];
+        replace(ctx, frame, pixels, Some(Arc::new(source)));
+        viewer.files.as_mut().unwrap().slots[0].thumbnail = true;
+        viewer
+    }
+
     pub(crate) fn ready(&self, index: usize, reference: &V) -> Result<bool> {
         let Some(files) = &self.files else {
             return Ok(false);

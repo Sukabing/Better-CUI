@@ -125,6 +125,48 @@ pub(super) struct Review {
     canvas: Option<Summary>,
     named: Option<Summary>,
     conflict: bool,
+    between: Vec<&'static str>,
+}
+
+/// 两份报告可以分别通过正文检查，但提示词长度、目录名或逐格描述仍不同。
+/// 仅在两份已解析的报告之间比较。中间行按原顺序逐行核对，不保存文本副本。
+fn compare_reports(left: (&str, &Summary), right: (&str, &Summary)) -> Vec<&'static str> {
+    let ((a, first), (b, second)) = (left, right);
+    let mut lines_a = a.lines();
+    let mut lines_b = b.lines();
+    let mut header_a = lines_a
+        .next()
+        .unwrap_or_default()
+        .split('｜')
+        .map(str::trim);
+    let mut header_b = lines_b
+        .next()
+        .unwrap_or_default()
+        .split('｜')
+        .map(str::trim);
+    let mut labels = Vec::new();
+    for label in ["角色或格数", "画风", "版面名", "画幅"] {
+        if header_a.next() != header_b.next() {
+            labels.push(label);
+        }
+    }
+    if lines_a.next() != lines_b.next() {
+        labels.push("采样参数行");
+    }
+    lines_a.next_back();
+    lines_b.next_back();
+    if !lines_a.eq(lines_b) {
+        labels.push("逐格记录");
+    }
+    if first.prompt != second.prompt {
+        labels.push("提示词字数");
+    }
+    match (first.negative, second.negative) {
+        (None, Some(_)) | (Some(_), None) => labels.push("一份未记负面词字数"),
+        (Some(x), Some(y)) if x != y => labels.push("负面词字数"),
+        _ => {}
+    }
+    labels
 }
 
 impl Review {
@@ -146,7 +188,12 @@ impl Review {
         let canvas = Summary::compare(raw, data);
         let other = named.filter(|s| *s != raw);
         let named = other.and_then(|s| Summary::compare(s, data));
+        let between = match (&canvas, &named, other) {
+            (Some(a), Some(b), Some(value)) => compare_reports((raw, a), (value, b)),
+            _ => Vec::new(),
+        };
         (canvas.is_some() || named.is_some()).then_some(Self {
+            between,
             canvas,
             named,
             conflict: other.is_some(),
@@ -155,7 +202,7 @@ impl Review {
 
     /// 独立对照脚本和编辑器只比较汇总计数，禁止打印私人提示词和报告。
     #[cfg(test)]
-    pub(super) fn counts(&self) -> [usize; 5] {
+    pub(super) fn counts(&self) -> [usize; 9] {
         [
             usize::from(
                 self.canvas
@@ -174,6 +221,10 @@ impl Review {
                     .is_some_and(|n| n.differences.is_empty()),
             ),
             usize::from(self.canvas.as_ref().is_some_and(|c| c.missing)),
+            usize::from(self.between.contains(&"提示词字数")),
+            usize::from(self.between.contains(&"逐格记录")),
+            usize::from(self.between.contains(&"版面名")),
+            usize::from(self.between.contains(&"画风")),
         ]
     }
 
@@ -209,6 +260,12 @@ impl Review {
                     );
                 }
             }
+            if !self.between.is_empty() {
+                ui.colored_label(
+                    C::LIGHT_YELLOW,
+                    format!("两份报告的差异 · {}", self.between.join("、")),
+                );
+            }
             if self.conflict {
                 ui.strong("两份报告不同。请在 ShowText 节点核对后手动选择。");
             }
@@ -241,6 +298,22 @@ mod tests {
         assert_eq!(doc, before);
         doc["nodes"][0]["widgets_values"] = json!([[SAMPLE, SAMPLE]]);
         assert!(Review::read(&doc, &node, &data()).is_none());
+    }
+
+    #[test]
+    fn report_pair_can_disagree_even_when_both_match_the_body() {
+        let other = SAMPLE
+            .replace("测试", "旧版")
+            .replace("远景", "近景")
+            .replace("932 字 ｜ negative 2", "551");
+        let a = Summary::compare(SAMPLE, &data()).unwrap();
+        let b = Summary::compare(&other, &data()).unwrap();
+        assert!(a.differences.is_empty() && b.differences.is_empty());
+        assert_eq!(
+            compare_reports((SAMPLE, &a), (&other, &b)),
+            ["版面名", "逐格记录", "提示词字数", "一份未记负面词字数"]
+        );
+        assert!(compare_reports((SAMPLE, &a), (&SAMPLE.replace('\n', "\r\n"), &a)).is_empty());
     }
 
     #[test]

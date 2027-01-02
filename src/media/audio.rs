@@ -82,6 +82,7 @@ struct Request {
 struct State {
     clock: AtomicU64,
     rate: AtomicU32,
+    // 设备端统一为百分比，避免历史结果和节点预览使用不同的满幅值。
     volume: AtomicU8,
     // 独立于 rate，设备可已就绪但视频仍在从关键帧解码。每次定位使用全新状态。
     started: AtomicBool,
@@ -354,7 +355,7 @@ impl Request {
 impl Sink {
     pub fn new(player: &mut Player) -> Result<Self> {
         let state = Arc::new(State {
-            volume: AtomicU8::new(player.volume),
+            volume: AtomicU8::new(player.gain_percent()),
             // 在启动方获取测试线程的观察者。设备线程没有设置该线程局部变量。
             #[cfg(all(test, windows, feature = "metrics"))]
             audit: device_clock::observer(),
@@ -493,7 +494,7 @@ impl Playback {
         channels: usize,
         volume: u8,
     ) -> (u64, bool) {
-        let gain = f32::from(volume) / 10.;
+        let gain = f32::from(volume) / 100.;
         buf.fill(T::from_sample(0.));
         let mut copied = 0usize;
         for sample in buf {
@@ -758,18 +759,18 @@ fn vfr_callback_counts_only_submitted_frames() {
     let (tx, rx) = std::sync::mpsc::sync_channel(2);
     let mut state = Playback::default();
     let mut buf = [1f32; 6];
-    assert_eq!(state.fill(&mut buf, &rx, 2, 10), (0, false));
+    assert_eq!(state.fill(&mut buf, &rx, 2, 100), (0, false));
     assert_eq!(buf, [0.; 6]);
     for chunk in [[0f32, 0., -2., 2.], [0.1, 0.2, 0.3, 0.4]] {
         tx.send(chunk.into_iter().flat_map(f32::to_le_bytes).collect())
             .unwrap();
     }
     drop(tx);
-    assert_eq!(state.fill(&mut buf, &rx, 2, 10), (3, false));
+    assert_eq!(state.fill(&mut buf, &rx, 2, 100), (3, false));
     assert_eq!(buf, [0., 0., -1., 1., 0.1, 0.2]);
-    assert_eq!(state.fill(&mut buf, &rx, 2, 10), (1, false));
+    assert_eq!(state.fill(&mut buf, &rx, 2, 100), (1, false));
     assert_eq!(buf, [0.3, 0.4, 0., 0., 0., 0.]);
-    assert_eq!(state.fill(&mut buf, &rx, 2, 10), (0, true));
+    assert_eq!(state.fill(&mut buf, &rx, 2, 100), (0, true));
 }
 
 /// 显式指定的三脉冲 Opus 样例。真实 FFmpeg 管道和设备回调间只替换输出端，
@@ -828,7 +829,7 @@ fn external_audio_waveform_and_playback() -> Result<()> {
         loop {
             let active = pipe.sample_audio(&mut meter, total == 0)?;
             meter.sample()?;
-            let (frames, ended) = playback.fill(&mut buf, &rx, 2, 10);
+            let (frames, ended) = playback.fill(&mut buf, &rx, 2, 100);
             let frames = frames as usize;
             for (i, pair) in buf[..2 * frames].chunks_exact(2).enumerate() {
                 assert!(pair[0].is_finite() && pair[0] == pair[1]);
@@ -875,7 +876,7 @@ fn speed_gain_changes_inside_pcm_block_without_clock_reset() {
     let (tx, rx) = std::sync::mpsc::channel();
     tx.send(
         [0.5f32, -0.5]
-            .repeat(11)
+            .repeat(101)
             .into_iter()
             .flat_map(f32::to_le_bytes)
             .collect(),
@@ -883,13 +884,94 @@ fn speed_gain_changes_inside_pcm_block_without_clock_reset() {
     .unwrap();
     drop(tx);
     let mut state = Playback::default();
-    for volume in 0..=10 {
+    for volume in 0..=100 {
         let mut buf = [1f32; 2];
         assert_eq!(state.fill(&mut buf, &rx, 2, volume), (1, false));
-        let expected = f32::from(volume) / 20.;
+        let expected = f32::from(volume) / 200.;
         assert_eq!(buf, [expected, -expected]);
     }
-    assert_eq!(state.fill(&mut [0f32; 2], &rx, 2, 10), (0, true));
+    assert_eq!(state.fill(&mut [0f32; 2], &rx, 2, 100), (0, true));
+}
+
+/// 用合成片的 AAC 音轨模拟展开的音频结果。拦截设备请求，不向系统输出。
+/// 验证静音时改音量不会意外开声，零增益仍消费 PCM，且更改增益不重建流。
+#[test]
+fn history_audio_volume_and_mute_are_independent() -> Result<()> {
+    let (_, mut source) =
+        super::local(&Path::new(env!("CARGO_MANIFEST_DIR")).join("examples/timing.mp4"))?;
+    source.media.as_mut().unwrap().video = false;
+    let mut p = Player::job_result(Arc::new(source), 160);
+    assert!(p.job_audio && p.gain_percent() == 100 && !p.muted && !p.playing);
+    let (tx, requests) = mpsc::channel();
+    p.audio_worker = Some(Worker(tx));
+    let ctx = egui::Context::default();
+    p.update(&ctx);
+    assert!(requests.try_recv().is_err());
+    p.set_muted(true);
+    p.toggle();
+    // 在静音播放中拖动同一条 egui 滑轨。用轨道起点和实际布局宽度取点，
+    // 验证最小值、半幅、最大值和释放后都不会隐式解除静音。
+    let drag = |player: &mut Player, events| {
+        let mut rail = egui::Rect::NOTHING;
+        let raw = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(360., 80.),
+            )),
+            events,
+            ..Default::default()
+        };
+        ctx.run_ui(raw, |ui| {
+            ui.horizontal(|ui| {
+                let start = ui.next_widget_position();
+                player.volume_slider(ui);
+                let size = egui::vec2(ui.spacing().slider_width, 0.);
+                rail = egui::Rect::from_min_size(start, size);
+            });
+        })
+        .textures_delta
+        .clear();
+        rail
+    };
+    let rail = drag(&mut p, vec![]);
+    let button = |pos, pressed| egui::Event::PointerButton {
+        pos,
+        button: egui::PointerButton::Primary,
+        pressed,
+        modifiers: egui::Modifiers::NONE,
+    };
+    let start = rail.left_center() + egui::vec2(2., 0.);
+    let end = rail.right_center() - egui::vec2(2., 0.);
+    drag(
+        &mut p,
+        vec![egui::Event::PointerMoved(start), button(start, true)],
+    );
+    assert!(p.muted && p.volume == 0);
+    drag(&mut p, vec![egui::Event::PointerMoved(rail.center())]);
+    assert!(p.muted && p.volume == 50);
+    drag(&mut p, vec![egui::Event::PointerMoved(end)]);
+    drag(&mut p, vec![button(end, false)]);
+    assert!(p.muted && p.volume == 100);
+    for value in [0, 1, 50, 100, 37] {
+        p.set_volume(value);
+        p.update(&ctx);
+        assert!(p.muted && requests.try_recv().is_err());
+    }
+    p.set_muted(false);
+    p.update(&ctx);
+    let first = requests.try_recv()?;
+    assert_eq!(first.state.volume.load(Ordering::Acquire), 37);
+    let (tx, rx) = mpsc::channel();
+    let mut playback = Playback::default();
+    for value in [0, 1, 37, 99, 100] {
+        p.set_volume(value);
+        assert!(!p.muted && requests.try_recv().is_err());
+        tx.send(0.5f32.to_le_bytes().to_vec()).unwrap();
+        let mut out = [0f32; 1];
+        assert_eq!(playback.render(&mut out, &rx, 1, &first.state), (1, false));
+        assert_eq!(out[0], f32::from(value) / 200.);
+    }
+    Ok(())
 }
 
 /// 用真实通道拦住打开设备的请求，不依赖物理声卡。迟到的回调和错误不能继续控制播放器。
@@ -928,7 +1010,7 @@ fn pending_device_switch_rejects_stale_clock_and_recovers() -> Result<()> {
     old.state.clock.store(48000, Ordering::Relaxed);
     p.set_volume(3);
     p.update(&ctx);
-    assert_eq!(current.state.volume.load(Ordering::Acquire), 3);
+    assert_eq!(current.state.volume.load(Ordering::Acquire), 30);
     assert!(p.error.is_empty() && !p.muted && p.position() == 0.5);
     current.state.rate.store(48000, Ordering::Release);
     current.state.clock.store(12000, Ordering::Release);
@@ -981,7 +1063,7 @@ fn default_output_change_settles_old_clock_and_respects_short_track() -> Result<
     assert!(old.state.cancelled.load(Ordering::Acquire));
     assert_eq!((p.position(), new.start, new.track), (0.5, 0.5, 1));
     assert_eq!(new.speed, Speed::Double);
-    assert_eq!(new.state.volume.load(Ordering::Acquire), 4);
+    assert_eq!(new.state.volume.load(Ordering::Acquire), 40);
     old.state.failed.store(true, Ordering::Release);
     old.state.clock.store(96000, Ordering::Release);
     new.state.rate.store(44100, Ordering::Release);
@@ -1004,7 +1086,7 @@ fn default_output_change_settles_old_clock_and_respects_short_track() -> Result<
 #[test]
 fn preroll_retains_pcm_and_uses_device_silence() {
     let state = State::default();
-    state.volume.store(10, Ordering::Relaxed);
+    state.volume.store(100, Ordering::Relaxed);
     state.rate.store(48000, Ordering::Release);
     let (tx, rx) = mpsc::channel();
     tx.send(

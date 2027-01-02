@@ -157,7 +157,8 @@ pub(super) fn show(e: &mut Editor, ui: &mut Ui) -> Option<Action> {
         );
         ui.weak("原标签和原文保留。新标签可用 Ctrl+Z 撤销，创建不会保存或提交。");
         ui.separator();
-        e.palette.show(ui, layout, panels.len(), e.selected);
+        e.palette
+            .show(ui, layout, panels.len(), e.selected, &e.numbers[0]);
         let ready = e.palette.fixed(layout, panels.len());
         if ready {
             ui.label(format!("副本版式 · {}", text(&layout["layout_id"])));

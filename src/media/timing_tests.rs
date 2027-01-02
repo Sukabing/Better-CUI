@@ -524,6 +524,26 @@ fn stalled_visible_frame_transport() -> Result<()> {
     Ok(())
 }
 
+/// 同一条带 AAC 的合成片在普通查看器中静音循环，在任务弹层只取第一帧。
+/// 从启动到暂停定位均不能分配声卡或解码预读队列。
+#[test]
+fn history_video_waits_for_playback() -> Result<()> {
+    let ctx = Context::default();
+    let source = load("reorder")?;
+    let preview = Player::new(source.clone(), 640);
+    assert!(preview.playing && preview.looping && preview.muted);
+    let mut player = Player::job_result(source, 640);
+    assert!(!player.playing && !player.looping && !player.muted && !player.job_audio);
+    assert_eq!(fetch(&mut player, &ctx), 0);
+    player.seek(1.65);
+    assert_eq!(fetch(&mut player, &ctx), 12);
+    player.update(&ctx);
+    assert!(!player.playing && player.position() == 1.65);
+    assert!(player.audio.is_none() && player.audio_worker.is_none() && player.clock.is_none());
+    assert!(player.decoder.is_none());
+    Ok(())
+}
+
 #[test]
 fn speed_volume_mute_and_clock_handoff() -> Result<()> {
     let mut p = Player::new(load("plain")?, 640);

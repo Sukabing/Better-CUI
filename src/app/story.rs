@@ -325,6 +325,15 @@ impl Editor {
         }
         // 原有出场名单也可能包含临时角色。新增角色后须能再次打开编辑器。
         check(&next)?;
+        if self.dirty() {
+            self.palette.verify_change(
+                app,
+                n,
+                &next["layout"],
+                self.order.len(),
+                &self.numbers[0],
+            )?;
+        }
         let source = text(&n["widgets_values"][0]);
         let body = render(&self.base, &next, &self.order)?;
         ensure!(body.len() <= MAX, "编辑后超过 256 KiB，请缩短内容");
@@ -575,8 +584,13 @@ impl Editor {
                 reports.show(ui);
             }
             let layout = &mut self.data["layout"];
-            self.palette
-                .show(ui, layout, self.order.len(), self.selected);
+            self.palette.show(
+                ui,
+                layout,
+                self.order.len(),
+                self.selected,
+                &self.numbers[0],
+            );
             field(ui, "风格", &mut layout["style"], 1);
             field(ui, "版式 ID", &mut layout["layout_id"], 1);
             for (j, caption) in ["种子", "步数", "CFG"].iter().enumerate() {

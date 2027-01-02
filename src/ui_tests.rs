@@ -812,6 +812,50 @@ fn audio_waveform_and_export() {
     assert_ne!(img[(512, 80)], img[(256, 80)]);
 }
 
+/// 任务历史中的 WAV 不自动播放。所有实际点播放的操作都先按下静音，
+/// 即使主机接着扬声器，这项回归也不需要打开音频设备。
+#[test]
+fn history_audio_transport_buttons() {
+    let ctx = Context::default();
+    let mut app = App::new(parse(crate::SAMPLE).unwrap(), None, String::new());
+    let (pixels, source) = crate::media::read("result.wav", &calibration()[..]).unwrap();
+    let viewer = crate::gallery::history::History::test_media(&ctx, pixels, source);
+    app.jobs.viewer = Some(Box::new(viewer));
+    let state = |a: &App| {
+        let p = a
+            .jobs
+            .viewer
+            .as_ref()
+            .unwrap()
+            .gallery
+            .player
+            .as_ref()
+            .unwrap();
+        assert!(p.error.is_empty(), "{}", p.error);
+        (p.playing, p.position())
+    };
+    let click = |app: &mut App, label| {
+        let pos = text_control(&ctx, app, label, 0.);
+        gesture(&ctx, app, pos, pos);
+    };
+    for _ in 0..3 {
+        tick(&ctx, &mut app, vec![]);
+    }
+    assert_eq!(state(&app), (false, 0.));
+    click(&mut app, "静音");
+    text_control(&ctx, &mut app, "开启声音", 0.);
+    click(&mut app, "跳到结尾");
+    assert_eq!(state(&app), (false, 1.));
+    click(&mut app, "回到开头");
+    assert_eq!(state(&app), (false, 0.));
+    click(&mut app, "播放");
+    assert!(state(&app).0);
+    click(&mut app, "回到开头");
+    assert!(state(&app).0);
+    click(&mut app, "跳到结尾");
+    assert_eq!(state(&app), (false, 1.));
+}
+
 fn calibration() -> Vec<u8> {
     // 固定一秒、单声道 8kHz，明确生成 little-endian PCM，不依赖本机媒体。
     let mut wav = b"RIFF".to_vec();

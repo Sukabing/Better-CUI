@@ -381,6 +381,7 @@ mod tests {
                 ..Default::default()
             },
             id: "id".into(),
+            base: String::new(),
             initial: item,
             manifest: Some(rx),
             files: None,

@@ -473,12 +473,12 @@ fn board_draw_direct_live() -> Result<()> {
         }
         let mut texts = Vec::new();
         let mut colors = Vec::new();
-        let mut queued = 0;
+        let mut queued = Vec::new();
         while app.working() {
             let event = app.rx.recv_timeout(Duration::from_secs(25))?;
             if let Event::Run(seq, ev) = &event {
                 match ev.as_ref() {
-                    Event::Queued(_) => queued += 1,
+                    Event::Queued(task) => queued.push(task.clone()),
                     Event::Text(id, t) if id == "3" => texts.push((*seq, t.clone())),
                     Event::Output(id, img, _, _) if id == "2" => {
                         colors.push((*seq, img.pixels()[0]))
@@ -490,7 +490,14 @@ fn board_draw_direct_live() -> Result<()> {
         }
         texts.sort_by_key(|(seq, _)| *seq);
         colors.sort_by_key(|(seq, _)| *seq);
-        assert_eq!(queued, 2, "{}", app.status);
+        assert_eq!(queued.len(), 2, "{}", app.status);
+        // 用后端保留的每轮快照和直连 PreviewAny 回执复核，不能误读当前已推进的种子 44。
+        for (task, seed, position) in [(&queued[0], 42, 2), (&queued[1], 43, 1)] {
+            let history = backend::get(&backend::http(), &format!("{base}/history/{task}"))?;
+            let summary = crate::board::draw::receipt::summarize(&history, task)?;
+            assert!(summary.contains(&format!("种子 {seed} · 2 选 1 · 顺序 {position}")));
+            assert!(summary.contains("与执行图选中项一致") && summary.contains("与重算文字一致"));
+        }
         assert_eq!(texts.len(), 2);
         assert_eq!(texts[0].1, r"test series, tree \(leaf\)");
         assert_eq!(texts[1].1, "test series, blue sky");
@@ -505,7 +512,9 @@ fn board_draw_direct_live() -> Result<()> {
         expected["nodes"][0]["widgets_values"][2] = json!(44);
         prompt::sync_named(&mut expected["nodes"][0], &cat[board::CLASS]);
         assert_eq!(app.doc, expected);
-        println!("board_direct prompt_only={prompts_only} tasks=2 seed=42,43 next=44 text=match");
+        println!(
+            "board_direct prompt_only={prompts_only} tasks=2 seed=42,43 next=44 text=match draw_receipts=2"
+        );
     }
     Ok(())
 }

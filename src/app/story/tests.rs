@@ -542,3 +542,38 @@ fn storyboard_layout_palette_click_report_undo() -> Result<()> {
     );
     Ok(())
 }
+
+#[test]
+fn storyboard_compat_count_changes_only_matching_modes() -> Result<()> {
+    let mut a = app()?;
+    a.catalog = json!({"MossJSONPage":{"category":"Better-CUI/compat","input":{"required":{
+        "json_text":["STRING",{}],"seed_override":["INT",{}],
+        "layout_override":["STRING",{"better_cui_seeded_layout":true}]
+    }}}});
+    let doc = a.doc.clone();
+    for (old, new) in [
+        ("page_3", "page_4"),
+        ("auto:3", "auto:4"),
+        ("seeded:3", "seeded:4"),
+        ("auto:2", "auto:2"),
+        ("catalog_3_straight_01", "catalog_3_straight_01"),
+    ] {
+        let mut e = Editor::new(&a, 0)?;
+        e.data["layout"]["layout_id"] = json!(old);
+        e.restructure(Change::CopyPanel)?;
+        assert_eq!(e.data["layout"]["layout_id"], new);
+        e.apply(&mut a)?;
+        let mut edited = Editor::new(&a, 0)?;
+        assert_eq!(edited.data["layout"]["layout_id"], new);
+        assert_eq!(edited.data["layout"]["seed"], 9007199254740993_u64);
+        edited.restructure(Change::DeletePanel)?;
+        assert_eq!(edited.data["layout"]["layout_id"], old);
+        a.history(false);
+        assert_eq!(a.doc, doc);
+    }
+    a.catalog = V::Null;
+    let mut e = Editor::new(&a, 0)?;
+    e.restructure(Change::CopyPanel)?;
+    assert_eq!(e.data["layout"]["layout_id"], "page_3");
+    Ok(())
+}

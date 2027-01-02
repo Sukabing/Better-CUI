@@ -81,11 +81,13 @@ fn aac_samples(track: &Value) -> Option<u64> {
 }
 
 /// 直接用视频轨道的整数刻度换算成音频采样数。ffprobe 的秒数字符串只保留
-/// 六位小数，遇到半个采样点时可能先被舍到另一侧。PCM 使用采样时基；
-/// 其它格式可能有编解码延迟、间隙或重采样，仍交由原来的时间戳滤镜处理。
-fn pcm_target(picture: &Value, sound: &Value, seconds: f64) -> Option<u64> {
+/// 六位小数，遇到半个采样点时可能先被舍到另一侧。仅在 PCM 和 FLAC 都能用
+/// 原始采样时基时按点裁尾，避免 ComfyUI 导出的 FLAC 比同源 WAV 少一个点。
+/// 其它格式可能有编解码延迟或重采样，仍交由原来的时间戳滤镜处理。
+fn sample_clock_target(picture: &Value, sound: &Value, seconds: f64) -> Option<u64> {
     let rate = sound["sample_rate"].as_str()?.parse::<u32>().ok()?;
-    if !sound["codec_name"].as_str()?.starts_with("pcm_")
+    let codec = sound["codec_name"].as_str()?;
+    if !(codec == "flac" || codec.starts_with("pcm_"))
         || !matches!(
             rate,
             8000 | 11025
@@ -265,9 +267,10 @@ pub(crate) fn write_with_cancel(
     }
     if options.fit_audio {
         filters.push(
-            if let Some(count) = pcm_target(&picture["streams"][0], &input["streams"][0], duration)
+            if let Some(count) =
+                sample_clock_target(&picture["streams"][0], &input["streams"][0], duration)
             {
-                // MOV 中的 PCM 也可能有时间戳间隙。按累计解出的样本数截取会把间隙
+                // 容器音轨可能有时间戳间隙。按累计解出的样本数截取会把间隙
                 // 额外加在目标时长上。只在已核实的采样时基上指定截止 PTS。
                 format!("apad,atrim=end_pts={count}")
             } else {
@@ -315,14 +318,25 @@ pub(crate) fn write_with_cancel(
 mod tests {
     use super::*;
     #[test]
-    fn pcm_fit_uses_the_video_clock_at_half_samples() {
+    fn pcm_and_flac_fit_use_the_video_clock_at_half_samples() {
         let picture = serde_json::json!({"duration_ts":35, "time_base":"1/24"});
         let audio = serde_json::json!({"sample_rate":"44100", "time_base":"1/44100", "codec_name":"pcm_s16le"});
-        assert_eq!(pcm_target(&picture, &audio, 1.458333), Some(64313));
-        assert_eq!(pcm_target(&picture, &audio, 1.5), None);
+        assert_eq!(sample_clock_target(&picture, &audio, 1.458333), Some(64313));
+        assert_eq!(sample_clock_target(&picture, &audio, 1.5), None);
+        // 十分钟 30000/1001 fps 长片的终点是 26_560_033.5，先取微秒会下舍。
+        let long = serde_json::json!({"duration_ts":18_050 * 1001, "time_base":"1/30000"});
+        let mut flac = audio.clone();
+        flac["codec_name"] = Value::from("flac");
+        flac["start_pts"] = Value::from(0);
+        assert_eq!(
+            sample_clock_target(&long, &flac, 602.268333),
+            Some(26_560_034)
+        );
+        flac["time_base"] = Value::from("1/1000");
+        assert_eq!(sample_clock_target(&long, &flac, 602.268333), None);
         for clock in ["0/24", "1/0", "1/-24", "invalid"] {
             let other = serde_json::json!({"duration_ts":35, "time_base":clock});
-            assert_eq!(pcm_target(&other, &audio, 1.458333), None);
+            assert_eq!(sample_clock_target(&other, &audio, 1.458333), None);
         }
         for (key, value) in [
             ("start_pts", Value::from(1)),
@@ -332,7 +346,7 @@ mod tests {
         ] {
             let mut other = audio.clone();
             other[key] = value;
-            assert_eq!(pcm_target(&picture, &other, 1.458333), None);
+            assert_eq!(sample_clock_target(&picture, &other, 1.458333), None);
         }
     }
 

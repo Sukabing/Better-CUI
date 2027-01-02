@@ -210,7 +210,9 @@ fn prepare_with(
     }
     if changes.is_empty() {
         match prompt::compile(source, catalog) {
-            Err(err) if err.is::<prompt::NoOutput>() => {
+            Err(err)
+                if err.is::<prompt::NoOutput>() || text_draft::missing_switch(source, catalog) =>
+            {
                 let (note, form) =
                     text_draft::connect_copy(original, &mut doc, catalog, requested)?;
                 changes.push(note);
@@ -531,6 +533,88 @@ mod tests {
         assert_eq!(api["3"]["inputs"]["text1"], json!(["2", 0]));
         app.activate(0)?;
         assert!(app.doc == source && app.undo.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn compatibility_text_missing_switch_uses_native_branch_only_in_copy() -> Result<()> {
+        use crate::app::output_tests::click;
+        use crate::graph::branch;
+        let (mut source, mut cat) = sample()?;
+        source["nodes"][2]["widgets_values_named"] = json!({"Input":2});
+        source["nodes"].as_array_mut().unwrap().swap(0, 1);
+        cat[branch::CLASS] = branch::META.clone();
+        let installed = cat.clone();
+        cat.as_object_mut().unwrap().remove("CR Text Input Switch");
+        assert!(prompt::compile(&source, &cat).is_err());
+        let plan = prepare(&source, &cat)?;
+        assert!(plan.changes[0].contains("BranchNode"));
+        assert_eq!(plan.api["3"]["class_type"], branch::CLASS);
+        assert_eq!(
+            plan.api["3"]["inputs"],
+            json!({
+                "autogrow.branch0":["1",0],"autogrow.branch1":["2",0],
+                "branch":"branch1","branch_names":{"__value__":["branch0","branch1"]}
+            })
+        );
+        assert_eq!(plan.api["4"]["inputs"]["source"], json!(["3", 0]));
+        let node = &plan.doc["nodes"][2];
+        assert_eq!(node["pos"], source["nodes"][2]["pos"]);
+        assert_eq!(node["inputs"][2]["name"], "autogrow.branch2");
+        assert_eq!(node["inputs"][3]["name"], "branch");
+        assert_eq!(node["widgets_values_named"]["branch"], "branch1");
+        assert_eq!(node["properties"]["Node name for S&R"], branch::CLASS);
+        let approval = Approval {
+            source: source.clone(),
+            plan,
+        };
+        let (doc, api) = (&approval.plan.doc, &approval.plan.api);
+        approval.verify(doc, api, &cat)?;
+        // 后端装回原插件后，旧确认必须失效，重新建副本恢复原开关。
+        assert!(approval.verify(doc, api, &installed).is_err());
+        assert_eq!(
+            prepare(&source, &installed)?.api["3"]["class_type"],
+            "CR Text Input Switch"
+        );
+
+        let mut app = App::new(source.clone(), None, String::new());
+        app.use_snapshot(cat)?;
+        let ctx = egui::Context::default();
+        app.offer_recovery();
+        click(&ctx, &mut app, "互换接线");
+        click(&ctx, &mut app, "输出 text1");
+        click(&ctx, &mut app, "在新标签创建副本");
+        verify_links(&app.doc)?;
+        let api = prompt::compile(&app.doc, &app.catalog)?;
+        assert_eq!(api["3"]["inputs"]["branch"], "branch0");
+        assert_eq!(api["3"]["inputs"]["autogrow.branch0"], json!(["2", 0]));
+        assert_eq!(api["3"]["inputs"]["autogrow.branch1"], json!(["1", 0]));
+        assert_eq!(app.serial, 0);
+        app.activate(0)?;
+        assert_eq!(app.doc, source);
+        Ok(())
+    }
+
+    #[test]
+    fn compatibility_text_native_branch_rejects_ambiguous_layouts() -> Result<()> {
+        use crate::graph::branch;
+        let (mut source, mut cat) = sample()?;
+        cat.as_object_mut().unwrap().remove("CR Text Input Switch");
+        assert!(prepare(&source, &cat).is_err());
+        cat[branch::CLASS] = branch::META.clone();
+        cat[branch::CLASS]["python_module"] = json!("custom_nodes.unknown");
+        assert!(prepare(&source, &cat).is_err());
+        cat[branch::CLASS] = branch::META.clone();
+        cat[branch::CLASS]["input"]["required"]["branch_names"][1]["socketless"] = json!(false);
+        assert!(prepare(&source, &cat).is_err());
+        cat[branch::CLASS] = branch::META.clone();
+        source["nodes"][2]["widgets_values_named"] = json!({"Input":1});
+        assert!(prepare(&source, &cat).is_err());
+        source["nodes"][2]["widgets_values_named"] = json!({"Input":2,"other":true});
+        assert!(prepare(&source, &cat).is_err());
+        source["nodes"][2]["widgets_values_named"] = V::Null;
+        source["nodes"][2]["outputs"][1]["name"] = json!("another_output");
+        assert!(prepare(&source, &cat).is_err());
         Ok(())
     }
 

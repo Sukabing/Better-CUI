@@ -169,12 +169,18 @@ impl Page {
     }
 }
 
+mod selection;
+use selection::Seed;
+
 #[derive(Default)]
 pub(super) struct Palette {
     pages: Vec<Page>,
     previous: Option<usize>,
     overridden: bool,
+    compatible: bool,
     seeded: bool,
+    seed: Seed,
+    invalid: bool,
     // 只随当前编辑器存活，不属于草稿、保存数据或后端的选版条件。
     query: String,
 }
@@ -183,26 +189,49 @@ impl Palette {
     pub(super) fn read(catalog: &V, doc: &V, node: &V) -> Self {
         let options = &catalog["MossJSONPage"]["input"]["required"]["layout_override"][1];
         let values = list(&options["better_cui_layouts"]);
-        if values.is_empty() || values.len() > 512 {
-            return Self::default();
+        // 漏掉一项就会改变种子取余和后续所有索引。不能用残缺目录预测。
+        let invalid = || Self {
+            invalid: true,
+            ..Self::default()
+        };
+        if values.len() > 512 {
+            return invalid();
         }
-        let pages: Vec<_> = values.iter().filter_map(Page::parse).collect();
+        let Some(pages) = values.iter().map(Page::parse).collect::<Option<Vec<_>>>() else {
+            return invalid();
+        };
         let mut ids = HashSet::new();
         if pages.iter().any(|page| !ids.insert(&page.id)) {
-            return Self::default();
+            return invalid();
         }
         let previous = Self::report(&pages, doc, node);
-        let overridden = !text(&node["widgets_values"][1]).trim().is_empty()
-            || list(&node["inputs"])
-                .iter()
-                .any(|p| p["name"] == "layout_override" && !p["link"].is_null());
+        let (overridden, seed) = Seed::read(node);
         Self {
             pages,
             previous,
             query: String::new(),
             overridden,
+            seed,
+            invalid: false,
             // 旧兼容包只接受固定目录 ID。仅凭有缩略图不能推断支持新语法。
+            compatible: catalog["MossJSONPage"]["category"] == "Better-CUI/compat",
             seeded: options["better_cui_seeded_layout"] == true,
+        }
+    }
+
+    /// 仅更新本兼容包认识且此前与格数一致的模式。固定 ID、未知扩展和
+    /// 原本就有冲突的记录由用户核对，不能靠相似的字符串推测其含义。
+    pub(super) fn resize_mode(&self, layout: &mut V, old: usize, new: usize) {
+        if old == new || self.overridden || !self.compatible {
+            return;
+        }
+        for prefix in ["auto:", "page_", "seeded:"] {
+            if (prefix != "seeded:" || self.seeded)
+                && layout["layout_id"] == format!("{prefix}{old}")
+            {
+                layout["layout_id"] = json!(format!("{prefix}{new}"));
+                return;
+            }
         }
     }
 
@@ -240,9 +269,27 @@ impl Palette {
             .is_some_and(|page| now.fixed_page(layout, count) == Some(page))
     }
 
-    pub(super) fn show(&mut self, ui: &mut Ui, layout: &mut V, count: usize, selected: usize) {
+    pub(super) fn show(
+        &mut self,
+        ui: &mut Ui,
+        layout: &mut V,
+        count: usize,
+        selected: usize,
+        seed: &str,
+    ) {
+        if self.invalid {
+            ui.colored_label(C::LIGHT_YELLOW, "版式目录损坏或超限，无法预览。");
+            return;
+        }
         if self.pages.is_empty() {
             return;
+        }
+        if self
+            .pages
+            .iter()
+            .any(|p| p.matches(text(&layout["layout_id"])) && p.panels.len() != count)
+        {
+            ui.colored_label(C::LIGHT_YELLOW, "固定版式与当前格数不符，请重新选版。");
         }
         let choices: Vec<_> = self
             .pages
@@ -263,16 +310,30 @@ impl Palette {
                 if ui
                     .add_enabled(available > 0, button)
                     .on_hover_text(format!(
-                        "按最终种子在 {available} 个匹配格数和尺寸的版式中选择，运行后查看报告。"
+                        "按最终种子在 {available} 个匹配格数和尺寸的版式中选择，以运行报告为准。"
                     ))
                     .clicked()
                 {
                     layout["layout_id"] = json!(token);
                 }
             }
+            if let Some(page) = self.straight(layout, count)
+                && ui
+                    .button("采用直格 01")
+                    .on_hover_text(format!(
+                        "固定为 {} · {}×{}。来自历史样本的直格选项，不能推断原插件规则。",
+                        page.id, page.width, page.height
+                    ))
+                    .clicked()
+            {
+                layout["layout_id"] = json!(page.id);
+            }
         });
         if self.overridden {
-            ui.colored_label(C::LIGHT_YELLOW, "外层版式覆盖优先，正文选择会保留。");
+            ui.colored_label(
+                C::LIGHT_YELLOW,
+                "版式受外层覆盖、接线或记录冲突影响，仅显示正文。",
+            );
         }
         if let Some(page) = self.previous.map(|i| &self.pages[i])
             && page.panels.len() == count
@@ -287,12 +348,14 @@ impl Palette {
         {
             layout["layout_id"] = json!(page.id);
         }
+        let predicted = self.preview(ui, layout, count, seed);
         if choices.is_empty() {
             return;
         }
-        let current = choices
-            .iter()
-            .find(|p| p.matches(text(&layout["layout_id"])));
+        let current = choices.iter().copied().find(|p| match predicted {
+            Some(page) => page.id == p.id,
+            None => p.matches(text(&layout["layout_id"])),
+        });
         let mut reset = false;
         ui.horizontal_wrapped(|ui| {
             reset = ui
@@ -342,7 +405,7 @@ impl Palette {
                             ui,
                             i,
                             selected,
-                            page.matches(text(&layout["layout_id"])),
+                            current.is_some_and(|p| p.id == page.id),
                             page.fits(layout),
                         ) {
                             layout["layout_id"] = json!(page.id);
@@ -351,10 +414,7 @@ impl Palette {
                 });
             });
         }
-        if let Some(page) = choices
-            .iter()
-            .find(|page| page.matches(text(&layout["layout_id"])))
-        {
+        if let Some(page) = current {
             ui.label(format!("{} × {} · {}", page.width, page.height, page.name));
         }
     }
@@ -455,7 +515,8 @@ fn history(story_only: bool) -> Result<()> {
     let mut names = std::collections::BTreeSet::new();
     let (mut reviews, mut direct_pages, mut direct_texts) = (0, 0, 0);
     let (mut editable, mut omitted, mut omitted_editable) = (0, 0, 0);
-    let mut audit = [0usize; 5];
+    let mut audit = [0usize; 9];
+    let (mut straight, mut same) = (0, 0);
     while let Some(dir) = dirs.pop() {
         for entry in std::fs::read_dir(dir)? {
             let entry = entry?;
@@ -525,6 +586,28 @@ fn history(story_only: bool) -> Result<()> {
                                         !editor.dirty() && editor.palette.previous == Some(index),
                                         "分镜编辑器改变了草稿或上次版式"
                                     );
+                                    // 仅在内存中点选直格并核对撤销。历史报告是否相同单独计数，
+                                    // 不能倒过来用报告筛选待选的直格或判定自动算法。
+                                    if story_only
+                                        && let Some(fixed) = editor
+                                            .palette
+                                            .straight(&data["layout"], editor.order.len())
+                                    {
+                                        let before = app.doc.clone();
+                                        let mut draft = Editor::new(&app, idx)?;
+                                        draft.data["layout"]["layout_id"] = json!(fixed.id);
+                                        draft.apply(&mut app)?;
+                                        ensure!(
+                                            Editor::new(&app, idx)?.data["layout"]["layout_id"]
+                                                == fixed.id
+                                        );
+                                        if app.doc != before {
+                                            app.history(false);
+                                        }
+                                        ensure!(app.doc == before && app.undo.is_empty());
+                                        straight += 1;
+                                        same += usize::from(page.id == fixed.id);
+                                    }
                                     if story_only {
                                         let before = app.doc.clone();
                                         editor.apply(&mut app)?;
@@ -569,7 +652,21 @@ fn history(story_only: bool) -> Result<()> {
     println!(
         "png_story editor={editable} omitted={omitted} omitted_editor={omitted_editable} submitted=0 written=0"
     );
-    let [compared, conflicts, different, ambiguous, missing] = audit;
+    if story_only {
+        println!("png_straight applied={straight} matches_report={same} written=0");
+    }
+    let [
+        compared,
+        conflicts,
+        different,
+        ambiguous,
+        missing,
+        prompt,
+        rows,
+        name,
+        style,
+    ] = audit;
+    println!("png_pair prompt={prompt} rows={rows} name={name} style={style}");
     println!(
         "png_report matched={compared} conflicts={conflicts} differing={different} ambiguous={ambiguous} missing={missing}"
     );

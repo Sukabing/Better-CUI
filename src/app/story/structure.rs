@@ -184,9 +184,14 @@ impl Editor {
             })?,
         };
         ensure!(body.len() <= MAX, "修改后超过 256 KiB，请缩短内容");
-        let next: V = serde_json::from_str(&body)?;
+        let mut next: V = serde_json::from_str(&body)?;
         check(&next)?;
-        self.order = (0..list(&next["panels"]).len()).collect();
+        // base 保留刚刚拼接的原文字节。模式的格数和其它草稿字段一样在下次
+        // render 时局部替换，不能为改一个数字而重新序列化整篇分镜。
+        let count = list(&next["panels"]).len();
+        self.palette
+            .resize_mode(&mut next["layout"], self.order.len(), count);
+        self.order = (0..count).collect();
         self.base = body;
         self.data = next;
         self.actor = actor;

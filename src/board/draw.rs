@@ -2,6 +2,8 @@
 //! 写入本次执行图。画布继续保留全部候选、原随机控件和策略，读取时不访问站点。
 use super::*;
 
+pub(crate) mod receipt;
+
 const KEY: &str = "better_cui_gallery_draw";
 const VERSION: &str = "list-v1";
 

@@ -318,6 +318,8 @@ pub struct Player {
     pub playing: bool,
     looping: bool,
     muted: bool,
+    // 原版任务纯音频结果使用展开波形控件，提供跳至起点和终点两种操作。
+    job_audio: bool,
     track: usize,
     volume: u8,
     speed: Speed,
@@ -368,6 +370,7 @@ impl Player {
             playing: true,
             looping: true,
             muted: true,
+            job_audio: false,
             track: info.tracks.default,
             volume: 10,
             speed: Speed::Normal,
@@ -388,6 +391,24 @@ impl Player {
             observed_child: false,
         }
     }
+    /// 原版任务结果的音视频控件默认等待用户播放。保留 waiting 以解码暂停首帧，
+    /// prepare_audio 只有在 playing 为真时才允许开设备。动图按原来的静音循环展示。
+    pub(crate) fn job_result(source: Arc<Original>, edge: usize) -> Self {
+        let mut player = Self::new(source, edge);
+        if !matches!(player.source.extension, "gif" | "webp" | "apng")
+            && player.info.codec != Codec::Animation
+        {
+            player.playing = false;
+            player.looping = false;
+            player.muted = false;
+            player.job_audio = !player.info.video;
+            if player.job_audio {
+                player.volume = 100;
+            }
+        }
+        player
+    }
+
     /// 导演台按逻辑帧映射接管循环，不能让普通播放器自动展示已被裁掉的片头。
     pub(crate) fn timeline(source: Arc<Original>) -> Self {
         let mut player = Self::new(source, 640);
@@ -649,14 +670,34 @@ impl Player {
             self.reset_clock();
         }
     }
+    /// 任务波形按百分比调节，普通预览沿用十档。只在进入设备层前统一单位，
+    /// 让初次开声卡、播放中调整、定位后重开都使用同一实际增益。
+    fn gain_percent(&self) -> u8 {
+        if self.job_audio {
+            self.volume
+        } else {
+            self.volume * 10
+        }
+    }
     fn set_volume(&mut self, volume: u8) {
-        self.volume = volume.min(10);
-        // 原版的零音量与显式静音独立。拖动到正值会解除静音。
-        if self.volume > 0 {
+        self.volume = volume.min(if self.job_audio { 100 } else { 10 });
+        // WaveAudioPlayer 的音量和静音完全独立；节点预览调到正值会解除静音。
+        if !self.job_audio && self.volume > 0 {
             self.set_muted(false);
         }
         if let Some(audio) = &self.audio {
-            audio.set_volume(self.volume);
+            audio.set_volume(self.gain_percent());
+        }
+    }
+    fn volume_slider(&mut self, ui: &mut Ui) {
+        let mut volume = self.volume;
+        let max = if self.job_audio { 100 } else { 10 };
+        ui.spacing_mut().slider_width = 104.;
+        if ui
+            .add(egui::Slider::new(&mut volume, 0..=max).text("音量"))
+            .changed()
+        {
+            self.set_volume(volume);
         }
     }
     /// 设备时钟和墙钟均以输出秒数计量，只在这里换算为媒体时间。
@@ -847,11 +888,21 @@ impl Player {
             }
         }
         ui.horizontal_centered(|ui| {
+            let jumps = self.job_audio && ui.available_width() >= 520.;
+            if jumps && ui.button("回到开头").clicked() {
+                // 对应 WaveAudioPlayer 的 seekToStart，保留原有播放状态。
+                self.seek(0.);
+            }
             if ui
                 .button(if self.playing { "暂停" } else { "播放" })
                 .clicked()
             {
                 self.toggle();
+            }
+            if jumps && ui.button("跳到结尾").clicked() {
+                // 原版 seekToEnd 会暂停。先停止播放，避免开着循环时立即回到开头。
+                self.playing = false;
+                self.seek(self.info.seconds);
             }
             if self.info.video && ui.available_width() >= 520. {
                 for (label, forward) in [("上一帧", false), ("下一帧", true)] {
@@ -887,7 +938,10 @@ impl Player {
             let mut value = self.at;
             // 多轨视频让当前轨号直接可见。窄面板保留同一入口，收起轨号给进度条让位。
             let show_track = !compact && self.info.video && self.info.tracks.count > 1;
+            // 展开音频控件直接露出音量，窄窗复用倍速菜单，避免挤掉进度条。
+            let inline_volume = self.job_audio && ui.available_width() >= 650.;
             let reserve = if compact { 128. } else { 230. }
+                + if inline_volume { 210. } else { 0. }
                 + if self.info.has_audio() { 80. } else { 0. }
                 + if show_track { 64. } else { 0. };
             ui.spacing_mut().slider_width = (ui.available_width() - reserve).max(36.);
@@ -917,6 +971,9 @@ impl Player {
             {
                 self.set_muted(!self.muted);
             }
+            if inline_volume {
+                self.volume_slider(ui);
+            }
             let label = if show_track {
                 egui::WidgetText::from(format!("{} · 音轨 {}", self.speed.label(), self.track + 1))
             } else {
@@ -937,21 +994,16 @@ impl Player {
                 });
                 if self.info.has_audio() {
                     self.track_choices(ui);
-                    ui.separator();
-                    let mut volume = self.volume;
-                    ui.spacing_mut().slider_width = 104.;
-                    if ui
-                        .add(egui::Slider::new(&mut volume, 0..=10).text("音量"))
-                        .changed()
-                    {
-                        self.set_volume(volume);
+                    if !inline_volume {
+                        ui.separator();
+                        self.volume_slider(ui);
                     }
                 }
             })
             .response
             .on_hover_text(if self.info.video && self.info.tracks.count > 1 {
                 "播放速度、音量与音轨切换"
-            } else if self.info.has_audio() {
+            } else if self.info.has_audio() && !inline_volume {
                 "播放速度与音量"
             } else {
                 "播放速度"

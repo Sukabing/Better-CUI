@@ -163,6 +163,9 @@ pub struct Gallery {
     // 原版任务弹层初次打开按图片固有逻辑尺寸显示，只有明确点「适应」才放大小图。
     // 与实际像素模式分开，避免高 DPI 下把 CSS 尺寸误作物理像素。
     history_fit: bool,
+    // 任务、独立素材索引和普通画布共用查看器。只有真正的任务输出采用原版
+    // ResultVideo/ResultAudio 的按需播放策略，不能把换项时会重置的适应状态当作来源。
+    job_results: bool,
     full_detail: bool,
     pan: Vec2,
     pending: Option<Pending>,
@@ -746,7 +749,11 @@ impl Gallery {
         };
         if source.media.is_some() {
             if !self.player.as_ref().is_some_and(|p| p.matches(source)) {
-                self.player = Some(crate::media::Player::new(source.clone(), 1920));
+                self.player = Some(if self.job_results {
+                    crate::media::Player::job_result(source.clone(), 1920)
+                } else {
+                    crate::media::Player::new(source.clone(), 1920)
+                });
             }
             let player = self.player.as_mut().unwrap();
             player.update(ctx);
@@ -907,6 +914,9 @@ impl Gallery {
                 target_index = Some((self.index + 1) % length);
             }
             ui.separator();
+            if let Some(check) = files.as_mut().and_then(|files| files.draw_check.as_mut()) {
+                check.toggle(ui);
+            }
             if let Some(files) = &mut files
                 && files.is_text(self.index)
             {
@@ -1010,6 +1020,9 @@ impl Gallery {
             self.close();
             ctx.request_repaint();
             return None;
+        }
+        if let Some(check) = files.as_mut().and_then(|files| files.draw_check.as_mut()) {
+            check.show(ui);
         }
         if reset {
             self.reset_view();

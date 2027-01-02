@@ -1,6 +1,18 @@
 //! 仅对已核实的三节点草稿提供本地接线试选。输入内容绑定文本节点，
 //! 交换接线只改变端口映射，未确认的变化不会写回当前工作流。
 use super::*;
+use crate::graph::branch;
+
+const SWITCH: &str = "CR Text Input Switch";
+
+/// 缺少插件时原图会先报节点不存在，尚未走到无输出检查。只为整张空白接线图
+/// 开放恢复入口，已安装但声明不匹配的同名插件仍走正常的编译报错。
+pub(super) fn missing_switch(doc: &V, catalog: &V) -> bool {
+    catalog.get(SWITCH).is_none()
+        && list(&doc["nodes"]).len() == 3
+        && list(&doc["links"]).is_empty()
+        && list(&doc["nodes"]).iter().any(|n| n["type"] == SWITCH)
+}
 
 #[derive(Clone, PartialEq)]
 pub(super) struct Draft {
@@ -9,6 +21,8 @@ pub(super) struct Draft {
     original: std::sync::Arc<V>,
     ids: [String; 2],
     body: [String; 2],
+    // 核对期间目录刷新时，不能悄悄切换开关实现。
+    native: bool,
     reverse: bool,
     selected: usize,
 }
@@ -92,7 +106,7 @@ pub(super) fn connect_copy(
         );
         match text(&n["type"]) {
             "PrimitiveStringMultiline" => sources.push(i),
-            "CR Text Input Switch" => switch = Some(i),
+            SWITCH => switch = Some(i),
             _ => anyhow::bail!("未知的草稿结构，请手动选择预览端口"),
         }
     }
@@ -131,10 +145,12 @@ pub(super) fn connect_copy(
             .all(|&idx| nodes[idx]["widgets_values"][0].is_string()),
         "文本草稿内容格式不匹配"
     );
+    let native = catalog.get(SWITCH).is_none();
     let ids = sources.map(|idx| key(&nodes[idx]["id"]));
     let draft = if let Some(choice) = requested {
         ensure!(
             choice.original.as_ref() == original
+                && choice.native == native
                 && choice.ids == ids
                 && matches!(choice.selected, 1 | 2),
             "草稿节点已变化，请重新选择"
@@ -146,6 +162,7 @@ pub(super) fn connect_copy(
             ids,
             body: sources.map(|idx| text(&nodes[idx]["widgets_values"][0]).to_owned()),
             selected: selected as usize,
+            native,
             reverse: false,
         }
     };
@@ -158,7 +175,7 @@ pub(super) fn connect_copy(
             .context("开关缺少空闲的文本输入")?;
         links.push(((sources[draft.source(i)], 0), (target, slot)));
     }
-    let note = format!(
+    let mut note = format!(
         "原图未记录连线和输出。副本连接开关 #{}，新增 PreviewAny。初始顺序按画布从上到下建议。",
         key(&nodes[target]["id"])
     );
@@ -168,13 +185,77 @@ pub(super) fn connect_copy(
             node["widgets_values"][0] = json!(draft.body[i]);
             prompt::sync_fields(node, &["value".to_owned()]);
         }
-        let node = &mut doc["nodes"][target];
-        node["widgets_values"][0] = json!(draft.selected);
-        prompt::sync_fields(node, &["Input".to_owned()]);
     }
-    for (source, dest) in links {
-        connect(doc, source, dest)?;
+    if native {
+        replace_switch(doc, catalog, target, &draft, sources)?;
+        note.push_str(" 目录缺少 CR Text Input Switch，副本改用内置 BranchNode。text1 对应 branch0，text2 对应 branch1。");
+    } else {
+        if requested.is_some() {
+            let node = &mut doc["nodes"][target];
+            node["widgets_values"][0] = json!(draft.selected);
+            prompt::sync_fields(node, &["Input".to_owned()]);
+        }
+        for (source, dest) in links {
+            connect(doc, source, dest)?;
+        }
     }
     partial::append_preview(doc, catalog, target, 0)?;
     Ok((note, draft))
+}
+
+/// 只在无连线的副本中替换已识别的两路文本开关。沿用编号和画布位置，
+/// 不将原插件的端口、来源或帮助输出照搬到原版节点。两路原文都保留。
+fn replace_switch(
+    doc: &mut V,
+    catalog: &V,
+    target: usize,
+    draft: &Draft,
+    sources: [usize; 2],
+) -> Result<()> {
+    let meta = &catalog[branch::CLASS];
+    ensure!(
+        meta["python_module"] == "comfy_extras.nodes_logic"
+            && branch::schema(meta)
+            && meta["output_node"] != true,
+        "后端缺少 {SWITCH}，也没有匹配的内置 BranchNode"
+    );
+    let old = &doc["nodes"][target];
+    let inputs = list(&old["inputs"]);
+    ensure!(
+        inputs.len() == 3
+            && inputs
+                .iter()
+                .any(|p| p["name"] == "Input" && p["type"] == "INT" && p["link"].is_null())
+            && list(&old["outputs"]).len() == 2
+            && old["outputs"][1]["name"] == "show_help"
+            && old["outputs"][1]["type"] == "STRING"
+            && old["widgets_values_named"]
+                .as_object()
+                .is_none_or(|fields| fields.len() == 1)
+            && list(&doc["floatingLinks"]).is_empty(),
+        "开关布局不匹配或含悬空线，无法安全替换为内置分支"
+    );
+    let mut node = prompt::create(branch::CLASS, meta, pair(&old["pos"]));
+    ensure!(branch::active(&node), "内置分支端口布局不匹配");
+    for field in ["id", "order", "pos", "flags", "title", "color", "bgcolor"] {
+        if let Some(value) = old.get(field) {
+            node[field] = value.clone();
+        }
+    }
+    doc["nodes"][target] = node;
+    // 新建节点有两个空槽。两路接完后按画布相同路径扩展第三个空槽，
+    // 由真实连接派生隐藏的 branch_names，避免重开时选项或槽号改变。
+    let before = doc.clone();
+    for port in 0..2 {
+        connect(doc, (sources[draft.source(port)], 0), (target, port))?;
+    }
+    crate::autogrow::after_links(doc, &before, catalog);
+    let node = &mut doc["nodes"][target];
+    ensure!(
+        branch::choices(node) == ["branch0", "branch1"] && node["outputs"][0]["type"] == "STRING",
+        "内置分支未生成预期的两个文本选项"
+    );
+    node["widgets_values"][0] = json!(format!("branch{}", draft.selected - 1));
+    prompt::sync_named(node, meta);
+    Ok(())
 }

@@ -141,7 +141,7 @@ mod tests {
         let (tx, rx) = mpsc::channel();
         tx.send(sample.to_le_bytes().repeat(8)).unwrap();
         let state = Arc::new(State::default());
-        state.volume.store(10, Ordering::Relaxed);
+        state.volume.store(100, Ordering::Relaxed);
         state.started.store(true, Ordering::Release);
         Feed::new(rx, state)
     }
