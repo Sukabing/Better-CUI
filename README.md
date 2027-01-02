@@ -1,7 +1,7 @@
 # Better-CUI
 
 > [!WARNING]
-> **开发中，尚未完成（Work in Progress）**
+> **开发暂停，整体验收尚未通过。** 见[停工交接报告](docs/project-handoff.md)和[阶段验收记录](docs/validation.md)。
 >
 > 当前公开的是开发版源码，并非稳定发行版。部分第三方节点和浏览器插件尚未完全兼容。现支持[创建兼容副本、本地 MP4 混流](docs/compat-copies.md)与[可选的后端时间线节点](docs/mmaudio-mux.md)。建议先用工作流副本测试，运行前核对节点参数和输出路径。
 
