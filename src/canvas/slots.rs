@@ -47,6 +47,19 @@ pub(super) fn socket_y(index: usize) -> f32 {
     TITLE + 0.7 * SLOT + SLOT * index as f32
 }
 
+/// rgthree 的单端口位于各边中点，向内缩进 5，右侧沿用 LiteGraph 的一格补偿。
+pub(super) fn rg_route(n: &V, rect: Rect, out: bool) -> Pos2 {
+    let sides = &n["properties"]["connections_layout"];
+    let side = text(&sides[usize::from(out)]);
+    match side {
+        "Top" => pos2(rect.center().x, rect.top() + 5.),
+        "Bottom" => pos2(rect.center().x, rect.bottom() - 5.),
+        "Left" => pos2(rect.left() + 5., rect.center().y),
+        side if side == "Right" || out => pos2(rect.right() - 4., rect.center().y),
+        _ => pos2(rect.left() + 5., rect.center().y),
+    }
+}
+
 /// 标准控件与定制插件共用同一份行基线供控件、接线和预览定位。
 /// 自绘表单、触发词和时间线等有独立行高，仍由各自的布局管理器决定。
 #[derive(Clone, Copy)]

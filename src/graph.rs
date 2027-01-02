@@ -16,6 +16,7 @@ mod png_metadata;
 #[cfg(test)]
 pub(crate) use png_metadata::read_png_pair;
 pub(crate) mod presentation;
+pub(crate) mod rg_route;
 mod video;
 mod webp;
 

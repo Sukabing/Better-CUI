@@ -269,6 +269,9 @@ pub fn bounds(n: &V) -> Rect {
 /// 给折叠节点使用与标题绘制相同的插件目录和子图定义。离线计算也能还原内置译名。
 fn bounds_with(n: &V, catalog: &V, definitions: &[V]) -> Rect {
     let [x, y] = pair(&n["pos"]);
+    if !collapsed(n) && rg_route::compact(n, catalog) {
+        return Rect::from_min_size(pos2(x, y), Vec2::from(rg_route::size(n)));
+    }
     let [w, h] = crate::board::size(n);
     // 旧版分线节点没有标题栏，pos 指向整个胶囊的左上角。
     if n["type"] == "Reroute" && !collapsed(n) {
@@ -750,6 +753,8 @@ impl Geometry {
                     } else if let Some(delta) = local {
                         let [x, y] = pair(&n["pos"]);
                         pos2(x, y) + delta
+                    } else if rg_route::compact(n, catalog) {
+                        slots::rg_route(n, rect, out)
                     } else if n["type"] == "Reroute" {
                         pos2(
                             if out {
@@ -1824,7 +1829,7 @@ impl Canvas {
                 continue;
             }
             let (header, body, unknown) = layout.styles[idx];
-            if n["type"] == "Reroute" && !collapsed(n) {
+            if !collapsed(n) && (n["type"] == "Reroute" || rg_route::compact(n, catalog)) {
                 flush(&mut blocks);
                 p.rect_filled(rect, (rect.height() * 0.5) as u8, body);
                 if pinned(n) {
@@ -3532,7 +3537,9 @@ impl Canvas {
                 } else if res.double_clicked() {
                     actions.push(Action::Open(idx));
                 } else if res.clicked()
-                    && (nodes[idx]["type"] != "Reroute" || collapsed(&nodes[idx]))
+                    && (collapsed(&nodes[idx])
+                        || (nodes[idx]["type"] != "Reroute"
+                            && !rg_route::compact(&nodes[idx], catalog)))
                     && (pos - rects[idx].min).length() < 28. * z
                 {
                     actions.push(Action::State(StateChange::One(idx)));

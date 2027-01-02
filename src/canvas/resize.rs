@@ -145,6 +145,9 @@ fn minimum(n: &V, meta: &V, title: &str, keys: &[String]) -> Vec2 {
 /// 批量适应内容也能调整折叠节点。它们在本帧的绘制缓存中没有控件，
 /// 所以显式操作需要从文档和目录重新读取键序。
 pub(crate) fn fit_size(n: &V, catalog: &V, defs: &[V]) -> [f32; 2] {
+    if rg_route::compact(n, catalog) {
+        return rg_route::size(n);
+    }
     let meta = crate::controls::editor_meta(n, catalog);
     let name = instance_title(n, defs).unwrap_or_else(|| title(n, meta));
     let keys = defs
@@ -188,7 +191,12 @@ impl Hold {
             .get(&index)
             .map_or_else(|| title(node, meta), String::as_str);
         // 预览或多行控件可能扩展了显示区域。从可见边缘起拖不能跳回文件的旧尺寸。
-        let header = if node["type"] == "Reroute" { 0. } else { 30. };
+        let rg = rg_route::compact(node, catalog);
+        let header = if rg || node["type"] == "Reroute" {
+            0.
+        } else {
+            30.
+        };
         Self {
             index,
             corner,
@@ -196,7 +204,11 @@ impl Hold {
             start,
             origin: pos2(x, y),
             size: layout.rects[index].size() - vec2(0., header),
-            minimum: minimum(node, meta, label, &layout.widget_names[index]),
+            minimum: if rg {
+                vec2(20., 20.)
+            } else {
+                minimum(node, meta, label, &layout.widget_names[index])
+            },
         }
     }
 

@@ -83,6 +83,8 @@ mod release_tests;
 mod relink_probe;
 pub(crate) mod reuse;
 mod reuse_probe;
+#[cfg(test)]
+mod rg_route_tests;
 mod sections;
 pub(crate) mod segments;
 mod settings;
@@ -1860,11 +1862,15 @@ impl App {
                 }
                 // 左侧或顶部拖动需要在同一条历史记录中同步位置。右下角只改尺寸，
                 // 不应顺带转换高精度坐标、整数表示或扩展保存的对象型 pos。
+                let rg = rg_route::compact(node, &self.catalog);
                 let n = &mut self.edit()["nodes"][i];
                 if pair(&n["pos"]) != [origin.x, origin.y] {
                     set_pair(&mut n["pos"], [origin.x, origin.y]);
                 }
                 set_pair(&mut n["size"], [size.x, size.y]);
+                if rg && (n["properties"].is_object() || n["properties"].is_null()) {
+                    set_pair(&mut n["properties"]["size"], [size.x, size.y]);
+                }
             }
             Action::Ports(input, index) => {
                 ensure!(self.sub.is_some(), "请先进入子图");

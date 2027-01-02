@@ -517,7 +517,8 @@ pub(crate) fn virtual_node(class: &str, catalog: &V) -> bool {
     matches!(
         class,
         "Note" | "MarkdownNote" | "Reroute" | "PrimitiveNode" | crate::switches::CLASS
-    ) || (matches!(class, "SetNode" | "GetNode") && catalog.get(class).is_none())
+    ) || rg_route::is_virtual(class, catalog)
+        || (matches!(class, "SetNode" | "GetNode") && catalog.get(class).is_none())
 }
 
 /// 目录诊断和编译共用跳过规则。禁用和旁路仍保留在文档，旁路连线由 source 解析。
@@ -804,6 +805,9 @@ impl<'a> Compiler<'a> {
                 n
             };
             return self.source(path, &setter["inputs"][0]["link"], depth + 1);
+        }
+        if rg_route::is_virtual(class, self.catalog) {
+            return self.source(path, rg_route::upstream(g, n, port)?, depth + 1);
         }
         if mode == 4 || class == "Reroute" {
             let inputs = list(&n["inputs"]);
